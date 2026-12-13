@@ -26,7 +26,7 @@ import (
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // Summary describes a finished export: the exploration it covers and the row count per table.
@@ -110,10 +110,18 @@ func build(runDir string, rec *runRecord, dbPath string) (Summary, error) {
 	return sum, nil
 }
 
+// uriEscaper escapes the characters that end or alter the path of a SQLite `file:` URI: `?` starts the
+// query, `#` the fragment, and `%` an escape.
+var uriEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
+// uriPath returns path escaped for use after `file:` in a SQLite URI, so the database opened is exactly
+// the file named.
+func uriPath(path string) string { return uriEscaper.Replace(path) }
+
 // open opens the database with foreign keys enabled and a fixed page size and journal mode, so two exports
 // of the same run produce the same bytes.
 func open(path string) (*sql.DB, error) {
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=page_size(4096)&_pragma=journal_mode(DELETE)&_txlock=immediate"
+	dsn := "file:" + uriPath(path) + "?_pragma=foreign_keys(1)&_pragma=page_size(4096)&_pragma=journal_mode(DELETE)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -215,6 +223,13 @@ func (w *writer) exec(query string, args ...any) {
 	}
 }
 
+// fail records err as the writer's first error.
+func (w *writer) fail(err error) {
+	if w.err == nil {
+		w.err = err
+	}
+}
+
 // writeAll writes every table in a fixed dependency order, which both the foreign keys and deterministic
 // output require.
 func (w *writer) writeAll() {
@@ -279,14 +294,34 @@ func (w *writer) registerParticipants() {
 		for _, ch := range c.Challenges {
 			add(ch.By, "explorer")
 		}
+		for _, r := range c.Rejected {
+			add(r.Challenge.By, "explorer")
+		}
+		for _, a := range c.Absent {
+			add(a.Explorer, "explorer")
+		}
+		for _, ic := range c.IdentityCaveats {
+			add(ic.Explorer, "explorer")
+		}
+		for _, m := range c.Contested {
+			for _, by := range m.RaisedBy {
+				add(by, "explorer")
+			}
+			for _, ae := range m.AlternativeEntities {
+				for _, ct := range ae.Contributions {
+					add(ct.SourceExplorer, "explorer")
+				}
+			}
+		}
 		for _, cl := range c.Revision.Canonicalizers {
 			add(cl.Identity, "canonicalizer")
 		}
 	}
-	if g := w.rec.Governance; g != nil {
-		for _, m := range g.Panel.Members {
-			add(m, "explorer")
-		}
+	for _, m := range w.panel().Members {
+		add(m, "explorer")
+	}
+	for _, cc := range w.rec.CanonCalls {
+		add(cc.Identity, "canonicalizer")
 	}
 	if d := w.rec.Decision; d != nil {
 		for _, b := range d.Ballots {
@@ -309,12 +344,8 @@ func roleOf(role string) string {
 func (w *writer) writeExploration() {
 	m := w.rec.Manifest
 	task, _ := json.Marshal(w.rec.Task)
-	var policy govern.CountingPolicy
-	panel := govern.Panel{}
-	if w.rec.Governance != nil {
-		panel = w.rec.Governance.Panel
-		policy = panel.Policy
-	}
+	panel := w.panel()
+	policy := panel.Policy
 	rulesVersion := ""
 	claimsHash := ""
 	if w.rec.Governance != nil {
@@ -336,12 +367,26 @@ func (w *writer) writeExploration() {
 		string(policy.MissingResponse), string(task))
 }
 
+// panel returns the run's frozen panel: the governance report's when claims were emitted, otherwise the
+// one panel.json records, otherwise the zero panel of a run that froze none.
+func (w *writer) panel() govern.Panel {
+	switch {
+	case w.rec.Governance != nil:
+		return w.rec.Governance.Panel
+	case w.rec.Panel != nil:
+		return *w.rec.Panel
+	default:
+		return govern.Panel{}
+	}
+}
+
 // writeModeContract records which stages the run performed, derived from the run directory rather than the
 // current mode registry.
 func (w *writer) writeModeContract() {
 	canonicalized := len(w.rec.Ledger) > 0
 	confirmed := w.rec.Confirmation != nil
-	balloted := w.rec.Decision != nil
+	// A decision is recorded once its inputs are frozen, before the ballot round; only a tally has entries.
+	balloted := w.rec.Decision != nil && len(w.rec.Decision.Entries) > 0
 	terminal := "collate"
 	switch {
 	case balloted:
@@ -380,8 +425,8 @@ func (w *writer) writeRuleVersions() {
 	}
 	if w.rec.Governance != nil {
 		put("governance", w.rec.Governance.RulesVersion)
-		put("counting_policy", w.rec.Governance.Panel.Policy.RulesVersion)
 	}
+	put("counting_policy", w.panel().Policy.RulesVersion)
 	put("canonicalization_agreement", m.AgreementRuleVersion)
 	put("confirmation", m.ConfirmationRule)
 	put("decision", m.DecisionRule)
@@ -403,11 +448,8 @@ func (w *writer) writeParticipants() {
 			VALUES (?,?,?,?,?,?)`, w.id, p.id, strings.Join(sortedBoolKeys(p.roles), ","), p.adapter, p.model, p.effort)
 	}
 	// The frozen panel, in recorded order.
-	if w.rec.Governance == nil {
-		return
-	}
 	seen := map[string]bool{}
-	for i, m := range w.rec.Governance.Panel.Members {
+	for i, m := range w.panel().Members {
 		key := participantID(m)
 		if seen[key] || w.participants[key] == nil {
 			continue
@@ -439,17 +481,25 @@ func (w *writer) writeRounds() {
 // writeCalls records the model calls the run directory shows: pre-flight probes, one call per envelope, and
 // the collation if its output exists.
 func (w *writer) writeCalls() {
-	for _, p := range w.rec.Preflight {
+	// A substituted seat records one probe per candidate under the same role, so every probe after a role's
+	// first is numbered.
+	probes := map[string]int{}
+	for i, p := range w.rec.Preflight {
 		key := participantID(p.Requested)
 		if w.participants[key] == nil {
-			continue
+			w.fail(fmt.Errorf("evidence export: pre-flight record %d (role %q) names no participant", i, p.Role))
+			return
 		}
+		probes[p.Role]++
 		callID := "preflight:" + p.Role
+		if n := probes[p.Role]; n > 1 {
+			callID += "#" + strconv.Itoa(n)
+		}
 		w.exec(`INSERT INTO calls (exploration_id, call_id, role, phase, round_index, participant_id)
 			VALUES (?,?,?,?,NULL,?)`, w.id, callID, roleOf(p.Role), schema.PhasePreflight, key)
 		w.exec(`INSERT INTO identity_records (exploration_id, call_id, participant_id, requested_model,
 			resolved_model, status, evidence_tier, caveat) VALUES (?,?,?,?,?,?,?,?)`,
-			w.id, callID, key, p.Requested.Model, p.ResolvedModel, string(p.Status), "", p.Caveat)
+			w.id, callID, key, p.Requested.Model, p.ResolvedModel, string(p.Status), p.EvidenceTier, p.Caveat)
 	}
 	for _, r := range w.rec.Rounds {
 		phase := schema.PhaseExplore
@@ -468,11 +518,27 @@ func (w *writer) writeCalls() {
 				string(env.IdentityEvidence), env.IdentityCaveat)
 		}
 	}
-	// Record the collate call only if its output was captured.
-	collator := participantID(w.rec.Manifest.Collator)
+	// Every canonicalizer call, in call order, with its identity verdict.
+	for i, cc := range w.rec.CanonCalls {
+		key := participantID(cc.Identity)
+		callID := fmt.Sprintf("call:canonicalize#%d:%s", i, cc.Role)
+		w.exec(`INSERT INTO calls (exploration_id, call_id, role, phase, round_index, participant_id)
+			VALUES (?,?,?,?,NULL,?)`, w.id, callID, "canonicalizer", schema.PhaseCanonicalize, key)
+		w.exec(`INSERT INTO identity_records (exploration_id, call_id, participant_id, requested_model,
+			resolved_model, status, evidence_tier, caveat) VALUES (?,?,?,?,?,?,?,?)`,
+			w.id, callID, key, cc.Identity.Model, "", string(cc.Status), "", cc.Caveat)
+	}
+	// Record the collate call only if its output was captured, with its identity verdict when recorded.
+	m := w.rec.Manifest
+	collator := participantID(m.Collator)
 	if w.participants[collator] != nil && w.hasArtifact("raw-synthesis.txt", "synthesis.json") {
 		w.exec(`INSERT INTO calls (exploration_id, call_id, role, phase, round_index, participant_id)
 			VALUES (?,?,?,?,NULL,?)`, w.id, "call:collate", "collator", schema.PhaseSynthesize, collator)
+		if m.CollatorStatus != "" {
+			w.exec(`INSERT INTO identity_records (exploration_id, call_id, participant_id, requested_model,
+				resolved_model, status, evidence_tier, caveat) VALUES (?,?,?,?,?,?,?,?)`,
+				w.id, "call:collate", collator, m.Collator.Model, "", string(m.CollatorStatus), "", m.CollatorCaveat)
+		}
 	}
 }
 
@@ -516,13 +582,16 @@ func (w *writer) writeDropped() {
 	for i, d := range w.rec.Manifest.Dropped {
 		key := participantID(schema.ExplorerIdentity{Adapter: d.Adapter, Model: d.Model, Effort: d.Effort})
 		if w.participants[key] == nil {
-			continue
+			w.fail(fmt.Errorf("evidence export: dropped record %d names no participant", i))
+			return
 		}
 		w.exec(`INSERT INTO dropped_responses (exploration_id, seq, participant_id, reason, raw_path,
-			captured_len, full_len, truncated, sha256, full_sha256, exit_code, stderr_excerpt)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			captured_len, full_len, truncated, sha256, full_sha256, exit_code, stderr_excerpt,
+			identity_status, served_model, identity_evidence)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			w.id, i, key, d.Reason, d.RawPath, d.CapturedLen, d.FullLen, b2i(d.Truncated),
-			d.SHA256, d.FullSHA256, d.ExitCode, d.StderrExcerpt)
+			d.SHA256, d.FullSHA256, d.ExitCode, d.StderrExcerpt,
+			string(d.IdentityStatus), d.ServedModel, string(d.IdentityEvidence))
 		for j, rep := range d.Repairs {
 			w.exec(`INSERT INTO parse_repairs (exploration_id, subject_kind, subject_id, seq, repair)
 				VALUES (?,?,?,?,?)`, w.id, "dropped", strconv.Itoa(i), j, rep)
@@ -546,7 +615,12 @@ func (w *writer) writeCanonicalization() {
 	register := func(rows []canon.LedgerRow) {
 		for _, row := range rows {
 			k := mentionKey{row.EnvelopeRef, row.RawNomination}
-			if _, seen := w.mentions[k]; seen || !envelopeRefs[row.EnvelopeRef] {
+			if !envelopeRefs[row.EnvelopeRef] {
+				w.fail(fmt.Errorf("evidence export: ledger row %q maps nomination %q from envelope %s, which the run directory does not record",
+					row.CanonicalID, row.RawNomination, row.EnvelopeRef))
+				return
+			}
+			if _, seen := w.mentions[k]; seen {
 				continue
 			}
 			id := fmt.Sprintf("mention:%04d", next)
@@ -595,7 +669,8 @@ func (w *writer) writeRevision(revision int, hash, prior string, confirmed bool,
 	for i, row := range rows {
 		mention := w.mentions[mentionKey{row.EnvelopeRef, row.RawNomination}]
 		if mention == "" {
-			continue // the nomination's envelope was not recorded
+			w.fail(fmt.Errorf("evidence export: revision %d row %d has no recorded mention", revision, i))
+			return
 		}
 		w.exec(`INSERT INTO canonical_map_entries (exploration_id, revision, seq, mention_id, canonical_id,
 			decided_by_call, decided_by_adapter, decided_by_model, agreed_by_count) VALUES (?,?,?,?,?,?,?,?,?)`,
@@ -652,12 +727,39 @@ func (w *writer) writeConfirmation() {
 		w.exec(`INSERT INTO resolutions (exploration_id, seq, challenge_seq, action, detail, rule_version)
 			VALUES (?,?,?,?,?,?)`, w.id, i, challengeSeq, r.Action, r.Detail, r.RuleVersion)
 	}
+	for i, r := range c.Rejected {
+		ch := r.Challenge
+		w.exec(`INSERT INTO rejected_challenges (exploration_id, seq, challenge_type, canonical_id,
+			other_canonical_id, raw_nomination, reason, participant_id, rejection_reason) VALUES (?,?,?,?,?,?,?,?,?)`,
+			w.id, i, string(ch.Type), ch.CanonicalID, ch.OtherCanonicalID, ch.RawNomination, ch.Reason,
+			participantID(ch.By), r.Reason)
+	}
+	for i, a := range c.Absent {
+		w.exec(`INSERT INTO confirmation_absences (exploration_id, seq, participant_id, reason) VALUES (?,?,?,?)`,
+			w.id, i, participantID(a.Explorer), a.Reason)
+	}
+	for i, ic := range c.IdentityCaveats {
+		w.exec(`INSERT INTO confirmation_identity_caveats (exploration_id, seq, participant_id, identity_status,
+			identity_evidence, caveat) VALUES (?,?,?,?,?,?)`,
+			w.id, i, participantID(ic.Explorer), string(ic.IdentityStatus), string(ic.IdentityEvidence), ic.Caveat)
+	}
 	for i, m := range c.Contested {
 		w.exec(`INSERT INTO contested_mappings (exploration_id, seq, direction, source, reason, rule_version)
 			VALUES (?,?,?,?,?,?)`, w.id, i, string(m.Direction), string(m.Source), m.Reason, m.RuleVersion)
 		for j, id := range m.HeldCanonicalIDs {
 			w.exec(`INSERT INTO contested_mapping_entities (exploration_id, seq, position, canonical_id)
 				VALUES (?,?,?,?)`, w.id, i, j, id)
+		}
+		for j, by := range m.RaisedBy {
+			w.exec(`INSERT INTO contested_mapping_raisers (exploration_id, seq, position, participant_id)
+				VALUES (?,?,?,?)`, w.id, i, j, participantID(by))
+		}
+		for e, ae := range m.AlternativeEntities {
+			for j, ct := range ae.Contributions {
+				w.exec(`INSERT INTO contested_alternative_contributions (exploration_id, seq, entity_position,
+					entity_label, position, participant_id, envelope_ref) VALUES (?,?,?,?,?,?,?)`,
+					w.id, i, e, ae.Label, j, participantID(ct.SourceExplorer), ct.EnvelopeRef)
+			}
 		}
 	}
 }
@@ -782,7 +884,7 @@ func (w *writer) writeClaims() {
 			low, high = c.Sensitivity.Low, c.Sensitivity.High
 			direction, note = c.Sensitivity.Direction, c.Sensitivity.Note
 		}
-		w.exec(`INSERT OR IGNORE INTO governance_claims (exploration_id, claim_id, seq, query, subject,
+		w.exec(`INSERT INTO governance_claims (exploration_id, claim_id, seq, query, subject,
 			subject_label, value, k_panel, m_panel, k_respondents, m_respondents, label, definitive,
 			formulation_hash, partition_revision_hash, rules_version, policy_hash, baseline_round_id,
 			sensitivity_low, sensitivity_high, sensitivity_direction, sensitivity_note)
@@ -793,7 +895,8 @@ func (w *writer) writeClaims() {
 			c.RulesVersion, c.PolicyHash, c.BaselineRoundID, low, high, direction, note)
 		for _, ref := range c.ContributingSourceIDs {
 			if !envelopeRefs[ref] {
-				continue // the envelope was not recorded
+				w.fail(fmt.Errorf("evidence export: claim %q cites envelope %s, which the run directory does not record", claimID, ref))
+				return
 			}
 			w.exec(`INSERT OR IGNORE INTO governance_claim_sources (exploration_id, claim_id, envelope_ref)
 				VALUES (?,?,?)`, w.id, claimID, ref)

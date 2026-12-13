@@ -10,6 +10,7 @@ package schema
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -348,8 +349,9 @@ func numericValue(v any) (float64, bool) {
 	case int64:
 		return float64(t), true
 	case string:
+		// ParseFloat also accepts "NaN" and "Inf"; a non-finite score is not a usable value.
 		f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, false
 		}
 		return f, true

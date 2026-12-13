@@ -3,19 +3,19 @@
     "index": 1,
     "id": "round-1",
     "blind": true,
-    "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+    "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
     "envelopes": [
       {
-        "id": "env-d768f874387c56dd",
+        "id": "env-cf5a5b564616102f",
         "identity": {
           "adapter": "fake",
           "model": "fake-a",
           "effort": "high"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 0,
-        "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+        "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
         "response": {
           "assumptions": [
             "assumption-A"
@@ -37,64 +37,64 @@
         }
       },
       {
-        "id": "env-719be15071a13114",
+        "id": "env-948a8226596631b8",
         "identity": {
           "adapter": "fake",
           "model": "fake-b",
           "effort": "medium"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 1,
-        "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+        "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
         "response": {
           "assumptions": [
-            "assumption-A"
+            "assumption-B"
           ],
           "claims": [
-            "claim from A"
+            "claim from B"
           ],
           "confidence": 0.75,
-          "evidence": "evidence from explorer A",
+          "evidence": "evidence from explorer B",
           "sources": [
-            "source-A"
+            "source-B"
           ],
           "tradeoffs": [
-            "tradeoff-A"
+            "tradeoff-B"
           ],
           "uncertainties": [
-            "open question from A"
+            "open question from B"
           ]
         }
       },
       {
-        "id": "env-60414a7b990568b8",
+        "id": "env-540866b66e7907ce",
         "identity": {
           "adapter": "fake",
           "model": "fake-c",
           "effort": "low"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 2,
-        "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+        "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
         "response": {
           "assumptions": [
-            "assumption-A"
+            "assumption-C"
           ],
           "claims": [
-            "claim from A"
+            "claim from C"
           ],
           "confidence": 0.75,
-          "evidence": "evidence from explorer A",
+          "evidence": "evidence from explorer C",
           "sources": [
-            "source-A"
+            "source-C"
           ],
           "tradeoffs": [
-            "tradeoff-A"
+            "tradeoff-C"
           ],
           "uncertainties": [
-            "open question from A"
+            "open question from C"
           ]
         }
       }

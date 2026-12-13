@@ -9,12 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // Guards that fire before config is read or anything is launched: an unknown action, a probe with no
 // binary, and a remove with no name.
 func TestSetupACP_ShapeGuards(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+
 	cases := []struct {
 		name string
 		args []string
@@ -27,6 +29,12 @@ func TestSetupACP_ShapeGuards(t *testing.T) {
 		{"acp with adapter", []string{"setup", "--acp", "remove", "--name", "x", "--adapter", "claude-code"}, "cannot be combined"},
 		{"acp with interactive", []string{"setup", "--acp", "detect", "--path", "/bin/true", "--interactive"}, "cannot be combined"},
 		{"orphan acp flags", []string{"setup", "--name", "x"}, "apply only with --acp"},
+		// Each action refuses the flags it would not read.
+		{"remove with path", []string{"setup", "--acp", "remove", "--name", "x", "--path", "/bin/true"}, "takes only --name"},
+		{"remove with title", []string{"setup", "--acp", "remove", "--name", "x", "--title", "T"}, "takes only --name"},
+		{"remove with acp-arg", []string{"setup", "--acp", "remove", "--name", "x", "--acp-arg", "--acp"}, "takes only --name"},
+		{"detect with name", []string{"setup", "--acp", "detect", "--path", "/bin/true", "--name", "x"}, "takes no --name/--title"},
+		{"detect with title", []string{"setup", "--acp", "detect", "--path", "/bin/true", "--title", "T"}, "takes no --name/--title"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,6 +52,8 @@ func TestSetupACP_ShapeGuards(t *testing.T) {
 // --path is shared with adapter capture, so "--path requires --adapter" must not fire for the ACP
 // actions, but must still fire otherwise.
 func TestSetupACP_PathNoLongerRequiresAdapter(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+
 	code, _, errs := run(t, "setup", "--path", "/bin/true")
 	if code != int(fault.Usage) || !strings.Contains(errs, "--path requires --adapter") {
 		t.Fatalf("a bare --path must still be a usage error, got %d: %s", code, errs)
@@ -53,8 +63,8 @@ func TestSetupACP_PathNoLongerRequiresAdapter(t *testing.T) {
 	if strings.Contains(errs, "--path requires --adapter") {
 		t.Errorf("the adapter-path guard must not apply to --acp:\n%s", errs)
 	}
-	if code == int(fault.OK) {
-		t.Error("removing an unsaved ACP adapter should not succeed")
+	if code != int(fault.Config) || !strings.Contains(errs, "acp-nope") {
+		t.Errorf("removing an unsaved ACP adapter should be a config refusal naming it, got %d: %s", code, errs)
 	}
 }
 

@@ -84,6 +84,7 @@ func CanonicalizeDual(ctx context.Context, nominations []Nomination, first, seco
 		Clusters:              partitionView(nominations, agreed),
 		ProposedDimensions:    mergeDimensions(propA.ProposedDimensions, propB.ProposedDimensions),
 		CoverageNotes:         mergeCoverageNotes(propA.CoverageNotes, propB.CoverageNotes),
+		CoverageNotesBy:       append(attributedNotes(propA), attributedNotes(propB)...),
 		PartitionRevisionHash: led.RevisionHash(),
 		Ledger:                led,
 		Canonicalizers:        []Attribution{attrA, attrB},
@@ -149,12 +150,23 @@ func intersect(noms []Nomination, a, b []ProposedCluster, assignA, assignB []int
 	for _, k := range order {
 		splits[k.ai]++
 	}
+	// taken holds every A ID and every split ID allocated so far, so a split ID never collides with an
+	// entity A named, however that entity's ID is spelled.
+	taken := map[string]bool{}
+	for _, c := range a {
+		taken[c.CanonicalID] = true
+	}
 	out := make([]ProposedCluster, 0, len(order))
 	for _, k := range order {
 		ac, bc := a[k.ai], b[k.bi]
 		id, name := ac.CanonicalID, ac.Name
 		if splits[k.ai] > 1 {
-			id = ac.CanonicalID + "~" + bc.CanonicalID
+			base := ac.CanonicalID + "~" + bc.CanonicalID
+			id = base
+			for n := 1; taken[id]; n++ {
+				id = fmt.Sprintf("%s#%d", base, n)
+			}
+			taken[id] = true
 			name = ac.Name + " / " + bc.Name
 		}
 		out = append(out, ProposedCluster{CanonicalID: id, Name: name, Members: members[k]})

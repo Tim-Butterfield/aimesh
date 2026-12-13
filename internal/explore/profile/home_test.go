@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // componentDir is where explore's config lives under a given base: <base>/.aimesh/explore.

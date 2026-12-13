@@ -32,6 +32,23 @@ type Nomination struct {
 	EnvelopeRef    string                  `json:"envelopeRef"`
 }
 
+// DistinctNominations returns noms without repeats of the same raw text from the same envelope, keeping the
+// first. A nomination is identified by its raw text and envelope wherever it is matched or exported, so an
+// explorer naming one candidate twice is one nomination.
+func DistinctNominations(noms []Nomination) []Nomination {
+	seen := make(map[[2]string]bool, len(noms))
+	out := make([]Nomination, 0, len(noms))
+	for _, n := range noms {
+		k := [2]string{n.Raw, n.EnvelopeRef}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, n)
+	}
+	return out
+}
+
 // CanonicalizerCall proposes a partition over nominations. The pipeline implements it with a model call
 // separate from the collate call; tests use a fake.
 type CanonicalizerCall interface {
@@ -63,6 +80,20 @@ type Attribution struct {
 	Identity schema.ExplorerIdentity `json:"identity"`
 }
 
+// AttributedNotes is one canonicalizer's own coverage notes and the call that wrote them.
+type AttributedNotes struct {
+	By    Attribution `json:"by"`
+	Notes string      `json:"notes"`
+}
+
+// attributedNotes returns prop's coverage notes attributed to its call, or nil when it wrote none.
+func attributedNotes(prop Proposal) []AttributedNotes {
+	if strings.TrimSpace(prop.CoverageNotes) == "" {
+		return nil
+	}
+	return []AttributedNotes{{By: Attribution{Call: prop.DecidedByCall, Identity: prop.DecidedByIdentity}, Notes: prop.CoverageNotes}}
+}
+
 // LedgerRow records one nomination's mapping to a canonical ID and the call that decided it. Rows are
 // never updated; a later revision is a new ledger.
 type LedgerRow struct {
@@ -73,7 +104,8 @@ type LedgerRow struct {
 	DecidedByCall     string                  `json:"decidedByCall"`
 	DecidedByIdentity schema.ExplorerIdentity `json:"decidedByIdentity"`
 	// AgreedBy names the canonicalizer calls that proposed this mapping. It is set when a host rule decided
-	// the row (dual path or confirmation), in which case DecidedByCall names the rule.
+	// the row (dual path or confirmation), in which case DecidedByCall names the rule. A confirmation row
+	// in an entity the rule split out carries none: no canonicalizer proposed that grouping.
 	AgreedBy []Attribution `json:"agreedBy,omitempty"`
 	// Revision is the ledger revision, set only from revision 2 onward.
 	Revision int `json:"revision,omitempty"`
@@ -184,14 +216,18 @@ type Cluster struct {
 // Result is a canonicalization that passed the surjectivity gate: the ledger, the partition view, the
 // proposed dimensions and notes, and the partition revision hash.
 type Result struct {
-	Clusters              []Cluster `json:"clusters"`
-	ProposedDimensions    []string  `json:"proposedDimensions"`
-	CoverageNotes         string    `json:"coverageNotes"`
-	PartitionRevisionHash string    `json:"partitionRevisionHash"`
-	Ledger                *Ledger   `json:"ledger"`
+	Clusters           []Cluster `json:"clusters"`
+	ProposedDimensions []string  `json:"proposedDimensions"`
+	CoverageNotes      string    `json:"coverageNotes"`
+	// CoverageNotesBy holds each canonicalizer's notes with the call that wrote them, in call order;
+	// CoverageNotes is their labeled merge.
+	CoverageNotesBy       []AttributedNotes `json:"coverageNotesBy,omitempty"`
+	PartitionRevisionHash string            `json:"partitionRevisionHash"`
+	Ledger                *Ledger           `json:"ledger"`
 	// Canonicalizers names the calls that proposed this partition, when a host rule combined proposals.
 	Canonicalizers []Attribution `json:"canonicalizers,omitempty"`
-	// AgreementRuleVersion names the host rule that produced the partition; empty for a single proposal.
+	// AgreementRuleVersion names the host rule that combined the canonicalizers' proposals; empty for a
+	// single proposal. A confirmation revision keeps it, and names its own rule on Confirmation.RuleVersion.
 	AgreementRuleVersion string `json:"agreementRuleVersion,omitempty"`
 	// Nominations are the inputs the partition was computed over, kept so a confirmation revision can
 	// re-partition them and counts can trace entities to their sources.
@@ -219,6 +255,7 @@ func Canonicalize(ctx context.Context, nominations []Nomination, canonicalizer C
 		Clusters:              partitionView(nominations, prop.Clusters),
 		ProposedDimensions:    prop.ProposedDimensions,
 		CoverageNotes:         prop.CoverageNotes,
+		CoverageNotesBy:       attributedNotes(prop),
 		PartitionRevisionHash: led.RevisionHash(),
 		Ledger:                led,
 	}, nil

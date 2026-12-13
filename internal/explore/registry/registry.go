@@ -1,5 +1,5 @@
-// Package registry builds the adapter registry for a roster plan. A name matching one of meshcore's shell
-// recipes or a user-defined ACP instance resolves to that adapter. The `fake` test adapter resolves only
+// Package registry builds the adapter registry for a roster plan. A name matching one of modelcall's shell
+// or hosted-API recipes or a user-defined ACP instance resolves to that adapter. The `fake` test adapter resolves only
 // when the internal test gate is on. Any other name is reported as unknown rather than registered.
 package registry
 
@@ -9,19 +9,29 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/model/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
-	corefake "github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	corefake "github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/httpident"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 // ResolveACPInstances loads the user-defined ACP adapters effective for cwd, from the user and project
 // shared adapters.yaml, as acpagent instances for Build. Detect is the binary's basename when a path is set.
+// An instance under a shipped adapter's name is refused (adapterlocations.CheckACPNames), so an instance
+// never shadows a recipe in Build.
 func ResolveACPInstances(cwd string) (map[string]acpagent.Instance, error) {
-	locs, err := adapterlocations.ResolveACPInstances(cwd)
+	return ResolveACPInstancesForRemoval(cwd, "")
+}
+
+// ResolveACPInstancesForRemoval is ResolveACPInstances for a command that removes the instance named
+// removing (adapterlocations.ResolveACPInstancesForRemoval). An empty removing exempts nothing.
+func ResolveACPInstancesForRemoval(cwd, removing string) (map[string]acpagent.Instance, error) {
+	locs, err := adapterlocations.ResolveACPInstancesForRemoval(cwd, removing)
 	if err != nil {
 		return nil, err
 	}
@@ -45,6 +55,7 @@ const FakeAdapter = "fake"
 // returned, sorted, as unknown, so a typo is a configuration error the caller reports before any model call.
 func Build(plan roster.Plan, paths map[string]string, acpInsts map[string]acpagent.Instance, timeout time.Duration) (pipeline.Registry, []string) {
 	real := shell.Registry(paths, timeout)
+	maps.Copy(real, httpapi.Registry(timeout, httpident.Options()...))
 	maps.Copy(real, acpagent.Registry(acpInsts, timeout)) // user-defined ACP-client adapters
 	reg := pipeline.Registry{}
 	unknown := map[string]bool{}

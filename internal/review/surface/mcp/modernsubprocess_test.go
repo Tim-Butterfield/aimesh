@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // These tests drive the real reviewmesh mcp binary over stdio on the 2026-07-28 era.

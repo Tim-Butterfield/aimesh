@@ -1,7 +1,7 @@
 package roster
 
 import (
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // Explore's persisted state lives in `.aimesh/explore/`, a component directory under the shared `.aimesh/`

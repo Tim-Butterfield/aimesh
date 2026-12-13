@@ -41,7 +41,7 @@ func TestRepairGuidance_AdapterIssueMapsToSetupCommand(t *testing.T) {
 	if g.WritesConfig {
 		t.Error("doctor --fix guidance must not write config")
 	}
-	if g.Command != "reviewmesh setup --adapter claude-code --path /full/path/to/claude" {
+	if g.Command != "aimesh review setup --adapter claude-code --path /full/path/to/claude" {
 		t.Errorf("adapter command = %q", g.Command)
 	}
 	if !strings.Contains(g.Message, "adapter: claude-code") {
@@ -49,8 +49,20 @@ func TestRepairGuidance_AdapterIssueMapsToSetupCommand(t *testing.T) {
 	}
 	// no BinHint → falls back to the adapter name
 	g2 := e.RepairGuidance(RepairIssue{Name: "adapter: devin-cli", Detail: "x"})
-	if g2.Command != "reviewmesh setup --adapter devin-cli --path /full/path/to/devin-cli" {
+	if g2.Command != "aimesh review setup --adapter devin-cli --path /full/path/to/devin-cli" {
 		t.Errorf("fallback hint command = %q", g2.Command)
+	}
+}
+
+// A hosted API has no binary, so its repair names the key as guidance and carries no command: Command
+// is reserved for a runnable command.
+func TestRepairGuidance_HostedAPINamesTheKey(t *testing.T) {
+	g := New().RepairGuidance(RepairIssue{Name: "adapter: openrouter", Detail: "OPENROUTER_API_KEY is not set", KeyEnv: "OPENROUTER_API_KEY"})
+	if g.Command != "" {
+		t.Errorf("hosted-API command = %q, want none", g.Command)
+	}
+	if strings.Contains(g.Message, "--path") || !strings.Contains(g.Message, "set OPENROUTER_API_KEY") {
+		t.Errorf("hosted-API message = %q", g.Message)
 	}
 }
 

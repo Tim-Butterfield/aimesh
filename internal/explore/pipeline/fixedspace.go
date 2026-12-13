@@ -8,14 +8,14 @@ package pipeline
 //	               →  the mode's output view
 //
 // The user declares the space, so there is no canonicalization, confirmation or mediation. Every number is
-// computed before the collator is called.
+// computed before the collator is called, so a failed narrative leaves the result complete.
 
 import (
+	"errors"
 	"fmt"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -62,43 +62,9 @@ func (r *runner) fixedSpacePath(primary []schema.Envelope, payloadHash string) (
 		"partition": govern.FixedSpaceNoPartition,
 	})
 
-	prompt, perr := r.spec.FixedSpace.CollatorPrompt(in, view)
-	if perr != nil {
-		return *res, fault.Wrap(fault.Internal, "fixed-space collator prompt", perr)
-	}
-	res.SynthesizePrompt = prompt
-	work, cleanup, werr := isolatedWorkDir()
-	if werr != nil {
-		return *res, fault.Wrap(fault.Internal, "isolated work dir (synthesize)", werr)
-	}
-	sres, serr := r.collAdapter.Invoke(r.ctx, model.Call{
-		Role: "collator", Phase: schema.PhaseSynthesize,
-		Model: r.plan.Collator.Model, ModelArg: core.ModelArg(r.plan.Collator.Model), Effort: r.plan.Collator.Effort,
-		WorkDir: work, Prompt: prompt,
-	})
-	cleanup()
-	res.RawSynthesis = append([]byte(nil), responseBody(sres)...) // captured even on serr / parse failure
-	if serr != nil {
-		herr := fault.Wrap(fault.Internal, "collator narrative call failed (the HOST-COMPUTED result is preserved in the degraded artifact)", serr)
-		emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		res.Degraded = r.degrade(schema.DegradedCollatorUnavailable, serr.Error())
+	narrative, herr := r.fixedSpaceNarrative(in, view)
+	if herr != nil {
 		return *res, herr
-	}
-	// The collator's identity status is recorded but does not gate the run.
-	status, _ := classify(r.collAdapter, sres, r.plan.Collator.Model, r.plan.Collator.Adapter)
-	res.CollatorStatus = status
-	res.CollatorCaveat = collatorIdentityCaveat(status)
-	// The collator must resolve to the model pinned at pre-flight.
-	if ierr := r.ids.observe("collator", sres.ActualModel); ierr != nil {
-		emit(r.onEvent, "error", "halt", ierr.Error(), map[string]any{"haltClass": haltClassOf(ierr)})
-		res.Degraded = r.degrade(schema.DegradedIdentityHalt, ierr.Error())
-		return *res, ierr
-	}
-
-	// An unusable narrative does not halt; the contract records a host note instead.
-	narrative, nerr := r.spec.FixedSpace.ParseNarrative(responseBody(sres), r.plan.Collator.Identity())
-	if nerr != nil {
-		return *res, fault.Wrap(fault.Internal, "fixed-space narrative", nerr)
 	}
 	folded := govern.NewReport(res.Panel, ledger, narrative)
 	res.Governance = &folded
@@ -115,4 +81,68 @@ func (r *runner) fixedSpacePath(primary []schema.Envelope, payloadHash string) (
 		"mode": r.spec.Name, "summary": out.Summary(),
 	})
 	return *res, nil
+}
+
+// fixedSpaceNarrative asks the collator for the narrative over the computed view. Every value is computed
+// before this call, so a failure of the narrative alone (the prompt contract, the call, a non-zero exit,
+// or output the contract cannot read) does not halt: it returns a host note in place of the narrative
+// and records the reason in Result.NarrativeUnavailable. A non-nil error is a halt: a proven identity
+// mismatch or change on the collator, or a cancelled run.
+func (r *runner) fixedSpaceNarrative(in mode.FixedSpaceInput, view mode.FixedSpaceView) ([]govern.Narrative, error) {
+	res := r.res
+	prompt, perr := r.spec.FixedSpace.CollatorPrompt(in, view)
+	if perr != nil {
+		return r.narrativeUnavailable("the collator prompt could not be built: " + perr.Error())
+	}
+	res.SynthesizePrompt = prompt
+	scall, sres, serr := invoke(r.ctx, r.collAdapter, "collator", schema.PhaseSynthesize, r.plan.Collator.Model, r.plan.Collator.Effort, prompt)
+	res.RawSynthesis = append([]byte(nil), responseBody(sres)...) // captured even on serr / parse failure
+	if errors.Is(serr, modelcall.ErrMismatch) {
+		res.CollatorStatus, _ = classify(scall, sres, r.plan.Collator.Adapter)
+		herr := mismatchFault("collator", serr)
+		emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+		res.Degraded = r.degrade(schema.DegradedIdentityHalt, herr.Error())
+		return nil, herr
+	}
+	if serr != nil {
+		reason := "the collator call failed: " + serr.Error()
+		if errors.Is(serr, modelcall.ErrModelUnavailable) {
+			reason = unavailableFault("collator", serr).Error()
+		}
+		return r.narrativeUnavailable(reason)
+	}
+	if sres.ExitCode != 0 {
+		return r.narrativeUnavailable(exitFault("collator", sres).Error())
+	}
+	// A proven mismatch halted above; a weaker identity status is recorded but does not gate the run.
+	status, tier := classify(scall, sres, r.plan.Collator.Adapter)
+	res.CollatorStatus = status
+	res.CollatorCaveat = collatorIdentityCaveat(status)
+	// The collator must resolve to the model pinned at pre-flight.
+	if ierr := observeIdentity(r.ids, res, "collator", sres.Identity.Served(), tier); ierr != nil {
+		emit(r.onEvent, "error", "halt", ierr.Error(), map[string]any{"haltClass": haltClassOf(ierr)})
+		res.Degraded = r.degrade(schema.DegradedIdentityHalt, ierr.Error())
+		return nil, ierr
+	}
+	narrative, nerr := r.spec.FixedSpace.ParseNarrative(responseBody(sres), r.plan.Collator.Identity())
+	if nerr != nil {
+		return r.narrativeUnavailable("the collator's narrative was unusable: " + nerr.Error())
+	}
+	return narrative, nil
+}
+
+// narrativeUnavailable records that a fixed-space run has no collator narrative and returns the host note
+// that takes its place. A run whose context has ended halts as cancelled instead.
+func (r *runner) narrativeUnavailable(reason string) ([]govern.Narrative, error) {
+	if c := r.cancelled(); c != nil {
+		return nil, r.haltAfterFanout("", c, "")
+	}
+	r.res.NarrativeUnavailable = reason
+	emit(r.onEvent, "warn", "narrative_unavailable", "narrative unavailable: "+reason+" — the host-computed result is complete", map[string]any{
+		"mode": r.spec.Name, "reason": reason,
+	})
+	return []govern.Narrative{{
+		Source: r.plan.Collator.Identity(), Phase: schema.PhaseSynthesize,
+		Prose: "[host note] narrative unavailable: " + reason + ". Every value in this result was computed by the host before the collator was called, so the RESULT is unaffected — only its explanation is missing.",
+	}}, nil
 }

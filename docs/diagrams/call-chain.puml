@@ -1,5 +1,5 @@
 @startuml
-' reviewmesh — core use-case call chain (IDesign sequence-diagram grammar).
+' aimesh review — core use-case call chain (IDesign sequence-diagram grammar).
 ' Render: plantuml -tsvg docs/diagrams/call-chain.puml
 title Call chain — core use case (review & remediate)
 
@@ -12,28 +12,45 @@ skinparam sequenceLifeLineBorderColor #181818
 skinparam noteBackgroundColor #FFF8DC
 skinparam noteBorderColor #C9B458
 
-participant "Client\n(surface)" as C #5CB85C
+participant "Client\n(CLI / ACP / MCP)" as C #5CB85C
 participant "ReviewManager" as RM #F5D33A
 participant "AdjudicationEngine" as ADJ #E8961E
 participant "RemediationEngine" as REM #E8961E
-participant "ModelAccess" as MA #CFCFCF
+participant "ModelAccess\n(modelcall)" as MA #CFCFCF
+participant "modelteam\nTeam.Run" as MT #CFCFCF
 participant "WorkspaceAccess" as WA #CFCFCF
 participant "AuditAccess" as AA #CFCFCF
-participant "model CLIs /\ngateways" as MODELS #3BB8B0
+participant "model CLIs /\nHTTP APIs / ACP agents" as MODELS #3BB8B0
 participant "workspace" as WS #3BB8B0
 participant "run\ndirectory" as RUN #3BB8B0
 
 C  ->  RM : initiate review (one Manager entry)
-RM ->  WA : provide isolated copy
+RM ->  WA : provide isolated copy (per seat)
 WA --> RM : copy ready
-RM ->  MA : invoke reviewer / cross-check
+RM ->  MA : invoke reviewer seats (blind, parallel)
 MA ->  MODELS : run model
 MODELS --> MA : findings
-MA --> RM : findings (identity classified)
-note over MA: identity is a confidence dimension\n(strong-evidence mismatch = Class E;\nunknown/weak self-report = caveat)
+MA --> RM : findings (identity judged)
+note over MA: a proven mismatch halts (Class E);\nanything weaker is a recorded caveat
 RM ->  ADJ : judge findings
 ADJ --> RM : decisions
-RM ->  REM : propose edit (accepted findings)
+opt cross_check / verifier
+  RM -> MA : invoke lane
+  MA --> RM : findings
+end
+RM ->  REM : remediation prompt (each accepted finding)
+alt remediation_worker named
+  REM -> MT : brief (worker, then lead check)
+  loop each call, in a fresh isolated copy
+    MT -> MA : worker draft / lead check / lead takeover
+    MA --> MT : output (identity judged)
+  end
+  note over MT: aimesh's hooks: fresh copy per call,\nM5 check, identity record; parse before\nthe lead sees a draft
+  MT --> REM : accepted fix or decline
+else author_remediator alone
+  REM -> MA : invoke author_remediator
+  MA --> REM : fix
+end
 REM --> RM : edit
 RM ->  WA : apply | patch | report
 WA ->  WS : write (apply mode)

@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -23,14 +24,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/rootfile"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // Reason codes for the fromRun remediation path.
@@ -70,6 +73,13 @@ const (
 	// ReasonDiffFailed — the copy could not be diffed against the live tree, so what would be
 	// committed is not knowable.
 	ReasonDiffFailed = "remediation_diff_failed"
+	// ReasonCopyFileMissing — a file the isolated copy held when it was made is missing from it, so
+	// the copy no longer describes the staged edits and neither a patch nor a commit is made from it.
+	ReasonCopyFileMissing = "remediation_copy_file_missing"
+	// ReasonCopyFileWithheld — the isolated copy stages a file it could not have shown (a read-denied
+	// path, or one whose live file was withheld from the copy or appeared after it), so neither the
+	// live content nor its replacement was reviewed.
+	ReasonCopyFileWithheld = "remediation_copy_file_withheld"
 	// ReasonStageRollbackFailed — a finding's partially applied hunks could not be rolled back out
 	// of the copy, so the copy matches no recorded intent.
 	ReasonStageRollbackFailed = "remediation_stage_rollback_failed"
@@ -78,14 +88,17 @@ const (
 )
 
 // BaseHashAbsent is the recorded digest of a file that did not exist when the decision set was
-// captured, so a file that appears later is a mismatch. It is meshcore's pin sentinel, shared with
+// captured, so a file that appears later is a mismatch. It is internal/workspace's pin sentinel, shared with
 // workspace.CommitExpecting.
 const BaseHashAbsent = workspace.ContentAbsent
 
 // IntendedHunk is one write-journal entry: an edit about to be attempted, recorded before any write.
 type IntendedHunk struct {
 	FindingID string `json:"findingId"`
-	File      string `json:"file"`
+	// Fingerprint is the finding's host-computed fingerprint, its stable identity: a full cycle
+	// renumbers finding ids after its write window, so the id alone does not join to the run's result.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	File        string `json:"file"`
 	// Anchor is the edit's anchor text ("" = prepend), Occurrence which match it targets.
 	Anchor     string `json:"anchor,omitempty"`
 	Occurrence int    `json:"occurrence,omitempty"`
@@ -110,7 +123,7 @@ type Journal struct {
 	IntentSHA256 string `json:"intentSha256"`
 }
 
-// hunkDigest returns a replacement's digest in meshcore's sha256:<hex> pin format.
+// hunkDigest returns a replacement's digest in internal/workspace's sha256:<hex> pin format.
 func hunkDigest(s string) string { return workspace.ContentPin([]byte(s)) }
 
 // intentDigest hashes each hunk's length-prefixed JSON encoding in order; order is part of the intent.
@@ -132,7 +145,9 @@ func intentDigest(hs []IntendedHunk) string {
 // AppliedFinding is one finding's write outcome.
 type AppliedFinding struct {
 	FindingID string `json:"findingId"`
-	File      string `json:"file,omitempty"`
+	// Fingerprint is the finding's host-computed fingerprint; see IntendedHunk.Fingerprint.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	File        string `json:"file,omitempty"`
 	// State is the finding's terminal decision state (applied | reported_valid | skipped).
 	State string `json:"state"`
 	// Reason is the reason code when the finding was not applied.
@@ -149,7 +164,10 @@ type Receipt struct {
 	// Status is complete | halted | cancelled.
 	Status     string `json:"status"`
 	ReasonCode string `json:"reasonCode,omitempty"`
-	// BaseHashesVerified is how many files' base hashes were re-verified before the window opened.
+	// BaseHashesVerified is how many files' base hashes were compared against the live tree and
+	// matched: every pin of a stored decision set before the window opened, a patch's changed files
+	// before it was published, or the destinations a commit replaced. A refusal leaves it at the count
+	// reached before the refusing check.
 	BaseHashesVerified int              `json:"baseHashesVerified"`
 	Intended           []IntendedHunk   `json:"intended"`
 	Applied            []AppliedFinding `json:"applied"`
@@ -188,6 +206,11 @@ type RemediateRequest struct {
 	ReviewerPanel []review.SeatSpec
 	// ComposedRoles are the source run's composed role seats, carried for the same reason.
 	ComposedRoles map[review.Role]review.SeatSpec
+	// AdapterOverride and ModelOverride are the source run's per-role overrides
+	// (StoredDecisionSet.AdapterOverride and ModelOverride), so the remediation lanes resolve as the
+	// report run disclosed them.
+	AdapterOverride map[review.Role]string
+	ModelOverride   map[review.Role]string
 	// TrustedRoots are an agent surface's roots (see Request.TrustedRoots); the workspace must resolve
 	// inside the roots in force at apply time.
 	TrustedRoots []string
@@ -210,12 +233,19 @@ type RemediateRequest struct {
 	// copy before and after the edits and recorded. See verify.go.
 	VerifyCommands []string
 	VerifyTimeout  time.Duration
-	// AllowProtectedPaths waives the protected-config half of containment, never secrets; see
-	// Request.AllowProtectedPaths. A fromRun apply needs it whenever its report run had it.
-	AllowProtectedPaths bool
-	OnEvent             func(audit.EventLine)
+	// ProtectedWaivers are the operator's per-path waivers; see Request.ProtectedWaivers. A fromRun
+	// apply needs one covering every protected target its report run was admitted under.
+	ProtectedWaivers []string
+	// WorkspaceOverrides are the source run's recorded workspace overrides
+	// (StoredDecisionSet.WorkspaceOverrides), so the remediation's copy and commit exclude what the
+	// review excluded. They are validated against the workspace again before anything is written.
+	WorkspaceOverrides workspace.Overrides
+	OnEvent            func(audit.EventLine)
 	// Trace is the apply turn's own W3C trace context, not the report run's; nil records nothing.
 	Trace *review.Trace
+	// CallTimeout is the time limit for each remediator call; 0 means calltimeout.Default. See
+	// Request.CallTimeout.
+	CallTimeout time.Duration
 }
 
 // RemediateOutcome is the result of a fromRun remediation, populated on every path including a halt.
@@ -236,6 +266,12 @@ type RemediateOutcome struct {
 	// Verification is what the operator's commands did before and after the edits; nil when none were
 	// supplied. Nothing branches on it.
 	Verification *review.VerificationReport
+	// IdentityCaveats are the remediator calls whose edits were used and whose model identity is short
+	// of verified.
+	IdentityCaveats []review.IdentityCaveat
+	// RemediationTeam records the remediation team's calls; nil unless the source run's seats name a
+	// remediation_worker.
+	RemediationTeam *review.RemediationTeam
 }
 
 // Applied is how many findings reached the live tree (apply) or the diff (patch), counted from the
@@ -293,8 +329,9 @@ func StaleBaseHashes(workspaceRoot string, want map[string]string) []string {
 }
 
 // AcceptedForApply reports whether a decision is in the accepted set a fromRun remediation may write:
-// valid, not refused by the write-path rule, and reported_valid, the state report mode gives every
-// actionable finding.
+// valid, not refused by a write rule, and reported_valid, the state report mode gives every actionable
+// finding. A finding from a report-only pass (verifier, host self-review, final self-critique) is
+// reported_valid too, so it is the persisted Applyable=false and report_only_lane reason that refuse it.
 func AcceptedForApply(d review.Decision) bool {
 	if !d.Valid || d.ApplyRefusalReason != "" {
 		return false
@@ -459,15 +496,30 @@ func writeDurableJSON(runDir, rel string, v any) error {
 	return writeDurable(runDir, rel, append(b, '\n'))
 }
 
-// writeDurable writes data to a run-relative path and fsyncs the file. The parent directory is also
-// synced where the platform allows it; Windows cannot sync a directory handle.
+// writeDurable writes data to a run-relative path and fsyncs the file, then syncs the directory that
+// holds it and the parent of every directory it had to create, so the new entries are reachable from
+// the run directory after a crash. A directory sync failure is returned, except where the platform or
+// filesystem does not support syncing a directory: Windows cannot sync a directory handle, and some
+// filesystems answer EINVAL or "not supported".
 func writeDurable(runDir, rel string, data []byte) error {
 	p := filepath.Join(runDir, filepath.FromSlash(rel))
 	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// Record which ancestors do not exist yet, deepest last, so each new entry's parent is synced.
+	var created []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Lstat(d); err == nil {
+			break
+		}
+		created = append(created, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	// Journals, receipts and patches carry source text, so they are private to the user.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -482,11 +534,40 @@ func writeDurable(runDir, rel string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync() // best effort: not supported on every platform
-		d.Close()
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	// created runs from the deepest new directory up to the shallowest; each one's parent holds its
+	// entry.
+	for _, d := range created {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// syncDir fsyncs a directory so its entries are durable. It is a no-op on Windows, and a filesystem
+// that does not support syncing a directory is not an error (see dirSyncUnsupported).
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open %s to sync it: %w", dir, err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil && !dirSyncUnsupported(err) {
+		return fmt.Errorf("sync %s: %w", dir, err)
+	}
+	return nil
+}
+
+// dirSyncUnsupported reports a directory-sync error that means the filesystem cannot sync a directory
+// rather than that the sync failed.
+func dirSyncUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL)
 }
 
 // --- the write window ---
@@ -518,6 +599,10 @@ func (w *writeWindow) enter(ctx context.Context) bool {
 // test can inject a late cancellation deterministically. It is nil outside tests.
 var testHookInsideWriteWindow func()
 
+// testHookBeforeDiff runs after every finding is staged in the copy and before the copy is diffed,
+// with the copy's root. It is nil outside tests.
+var testHookBeforeDiff func(copyRoot string)
+
 // Remediate applies an already-adjudicated decision set to the workspace. See the file comment.
 func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (RemediateOutcome, error) {
 	var out RemediateOutcome
@@ -529,6 +614,20 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 			req.Mode, review.ModePatch, review.ModeApply, review.ModeReport)).
 			WithReason(ReasonRemediateModeInvalid)
 	}
+	waivers, werr := ValidateWaivers(req.ProtectedWaivers, nil)
+	if werr != nil {
+		return out, werr
+	}
+	req.ProtectedWaivers = waivers
+	exclusions, xerr := ValidateWorkspaceOverrides(req.Workspace, req.WorkspaceOverrides)
+	if xerr != nil {
+		return out, xerr
+	}
+	req.WorkspaceOverrides = exclusions
+	m, cerr := m.forCall(req.CallTimeout)
+	if cerr != nil {
+		return out, cerr
+	}
 
 	available := make(map[string]bool, len(m.Adapters))
 	for name, a := range m.Adapters {
@@ -538,6 +637,7 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 	plan, err := m.Cfg.Resolve(config.ResolveRequest{
 		Profile: req.Profile, Mode: req.Mode, Surface: req.Surface,
 		Available: available, ReviewerPanel: req.ReviewerPanel, ComposedRoles: req.ComposedRoles,
+		AdapterOverride: req.AdapterOverride, ModelOverride: req.ModelOverride,
 	})
 	if err != nil {
 		return out, err
@@ -545,22 +645,45 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 	// The mode ceiling is re-resolved here rather than trusted from the surface.
 	if plan.Mode != req.Mode {
 		return out, fault.New(fault.Policy, fmt.Sprintf(
-			"remediation refused: the %q surface's write-authority ceiling resolves %q down to %q — grant the capability in config (`surfaces.capabilitiesBySurface.%s: [%s]`) rather than expecting the ceiling to be bypassed",
-			req.Surface, req.Mode, plan.Mode, req.Surface, config.CapabilityAllowRemediate)).
+			"remediation refused: the %q surface's write ceiling resolves %q down to %q — raise it in config (`surfaces.defaultModeBySurface.%s: %s`) rather than expecting the ceiling to be bypassed",
+			req.Surface, req.Mode, plan.Mode, req.Surface, req.Mode)).
 			WithReason(ReasonRemediateModeRefused)
+	}
+	// Preflight the lanes this write calls, as a review run does, so a remediator or worker that cannot
+	// run refuses before any run work instead of quietly writing markers or dropping the worker.
+	preflightAdapter := m.adapterPreflight()
+	for _, role := range []review.Role{review.RoleAuthorRemediator, review.RoleRemediationWorker} {
+		if lane, ok := plan.Lanes[role]; ok {
+			if aerr := preflightAdapter(lane.Adapter, fmt.Sprintf("role %q", role)); aerr != nil {
+				return out, aerr
+			}
+		}
 	}
 
 	startedAt := m.now()
-	run, rerr := audit.NewRun(m.artifactDirFor(req.Workspace), "", startedAt)
+	// As in RunContext: an apply into a tree without version control keeps its undo patch in a durable
+	// run directory rather than the OS temp directory. The state directory is created only for a
+	// workspace governedWrite would not refuse before writing (trusted roots, identity, admission and
+	// confinement); a refused call records its receipt in the default run directory instead.
+	artifactDir := m.artifactDirFor(req.Workspace)
+	if remediationAdmissible(req) {
+		if durable, ok := EnsureDurableRunDir(req.Workspace, string(plan.Mode), artifactDir); ok {
+			artifactDir = durable
+		}
+	}
+	run, rerr := audit.NewRun(artifactDir, "", startedAt)
 	if rerr != nil {
 		return out, fault.Wrap(fault.Internal, "create run dir", rerr).WithReason("remediation_run_dir_failed")
 	}
+	defer run.Finish()
 	run.OnEvent = req.OnEvent
 	out.RunID, out.RunDir = run.ID, run.Dir
 	_ = run.WriteJSON("resolved-plan.json", plan)
 	_ = run.Event(startedAt, "info", "remediation_started", "from-run remediation started", map[string]any{
 		"mode": string(req.Mode), "sourceRunId": req.SourceRunID, "findings": len(req.Findings),
 	})
+	recordWaivers(run, m.now(), req.ProtectedWaivers)
+	recordWorkspaceOverrides(run, m.now(), req.WorkspaceOverrides)
 
 	// governedWrite does all writing (see writepath.go). This path supplies pins from the report run,
 	// accepts its reported_valid set, and enforces the trusted roots in force at apply time.
@@ -573,13 +696,16 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 		Shown: req.Shown, Pins: req.BaseHashes, TrustedRoots: req.TrustedRoots,
 		OnJournal:      req.OnJournal,
 		VerifyCommands: req.VerifyCommands, VerifyTimeout: req.VerifyTimeout,
-		AllowProtectedPaths: req.AllowProtectedPaths,
+		ProtectedWaivers: req.ProtectedWaivers,
+		Exclusions:       req.WorkspaceOverrides,
 	})
 	out.Journal, out.Receipt, out.Cancelled = res.Journal, res.Receipt, res.Cancelled
 	out.Verification = res.Verification
 	out.Withheld = appendWithheld(out.Withheld, res.Withheld...)
 	out.Refusals = res.Refusals
 	out.Selection = res.Selection
+	out.IdentityCaveats = res.IdentityCaveats
+	out.RemediationTeam = res.Team
 	if werr != nil {
 		return out, werr
 	}
@@ -592,13 +718,20 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 	})
 	// Record outcome and refusals in run-state too, so they can be read without the response.
 	runState := map[string]any{
-		"schemaVersion": 1, "runId": run.ID, "kind": "remediation", "sourceRunId": req.SourceRunID,
+		"schemaVersion": RunStateSchemaVersion, "runId": run.ID, "kind": "remediation", "sourceRunId": req.SourceRunID,
 		"mode": string(req.Mode), "status": out.Receipt.Status, "committed": out.Receipt.Committed,
 		"outcome": out.Outcome(), "applied": out.Applied(), "refused": out.Refused(),
 		"startedAt": startedAt.UTC().Format(time.RFC3339), "completedAt": m.now().UTC().Format(time.RFC3339),
+		"callTimeoutSeconds": int(m.callTimeout / time.Second),
 	}
 	if out.Selection.Selective() {
 		runState["selection"] = out.Selection
+	}
+	if len(out.IdentityCaveats) > 0 {
+		runState["identityCaveats"] = out.IdentityCaveats
+	}
+	if out.RemediationTeam != nil {
+		runState["remediationTeam"] = out.RemediationTeam
 	}
 	// The apply turn's own trace context, carried verbatim. Absent when the caller sent none.
 	if req.Trace != nil {
@@ -606,6 +739,36 @@ func (m *Manager) Remediate(ctx context.Context, req RemediateRequest) (Remediat
 	}
 	_ = run.WriteJSON("run-state.json", runState)
 	return out, nil
+}
+
+// rootAdmissible reports whether a workspace root passes root admission and root confinement, the
+// free checks a write run applies before it writes.
+func rootAdmissible(workspaceRoot string, waivers []string) bool {
+	if workspace.AdmitRootWith(workspaceRoot, waivers) != nil {
+		return false
+	}
+	_, err := scope.NewWith(scope.Options{Waivers: waivers}, workspaceRoot)
+	return err == nil
+}
+
+// remediationAdmissible reports whether a fromRun remediation passes the workspace checks
+// governedWrite makes before it reads the workspace: the trusted roots in force, the identity binding,
+// and root admission and confinement. It decides only whether the run record may live in the
+// workspace; governedWrite makes the same checks again and records any refusal.
+func remediationAdmissible(req RemediateRequest) bool {
+	if len(req.TrustedRoots) > 0 {
+		trust, err := scope.NewWith(scope.Options{Waivers: req.ProtectedWaivers}, req.TrustedRoots...)
+		if err != nil {
+			return false
+		}
+		if _, derr := trust.ResolveWrite(req.Workspace); derr != nil {
+			return false
+		}
+	}
+	if !req.WorkspaceIdentity.Bound() || req.WorkspaceIdentity.verifyAgainst(req.Workspace) != nil {
+		return false
+	}
+	return rootAdmissible(req.Workspace, req.ProtectedWaivers)
 }
 
 // authorizeEditTarget checks what root confinement cannot: whether a model-proposed edit targets what

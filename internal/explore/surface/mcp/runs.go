@@ -110,11 +110,20 @@ func (rg *registry) existing(key string) *record {
 	return nil
 }
 
-// admit registers a new run. It currently always succeeds.
-func (rg *registry) admit(id, tool, modeName, key string, cancel func()) (*record, error) {
+// admit registers a new run. When key already names a run, it registers nothing and returns that run as
+// prior; the lookup and the insert share one lock, so two calls with one key cannot both start a run. It
+// currently never returns an error.
+func (rg *registry) admit(id, tool, modeName, key string, cancel func()) (rec, prior *record, err error) {
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
-	rec := &record{ID: id, Tool: tool, Mode: modeName, Key: key, Start: time.Now(), done: make(chan struct{}), cancel: cancel, state: StateRunning}
+	if key != "" {
+		if pid, ok := rg.byKey[key]; ok {
+			if p := rg.byID[pid]; p != nil {
+				return nil, p, nil
+			}
+		}
+	}
+	rec = &record{ID: id, Tool: tool, Mode: modeName, Key: key, Start: time.Now(), done: make(chan struct{}), cancel: cancel, state: StateRunning}
 	rg.byID[id] = rec
 	rg.order = append(rg.order, id)
 	if key != "" {
@@ -122,7 +131,7 @@ func (rg *registry) admit(id, tool, modeName, key string, cancel func()) (*recor
 	}
 	rg.active++
 	rg.started++
-	return rec, nil
+	return rec, nil, nil
 }
 
 // release marks a run finished and evicts stale finished runs.
@@ -147,7 +156,8 @@ func (rg *registry) evictLocked() {
 			continue
 		}
 		state, _, _, _ := rec.snapshot()
-		if state != StateRunning && now.Sub(rec.End) > finishedTTL {
+		_, end := rec.timestamps()
+		if state != StateRunning && now.Sub(end) > finishedTTL {
 			rg.dropLocked(rec)
 			continue
 		}
@@ -194,19 +204,32 @@ func (rg *registry) get(id string) *record {
 	return rg.byID[id]
 }
 
-// cancelAll cancels every running run. The server calls it when its transport closes.
-func (rg *registry) cancelAll() {
+// cancelAll cancels every running run and waits up to wait for each to finish, so its model CLIs are
+// stopped and its record written before the caller returns. It reports whether every run finished in time.
+func (rg *registry) cancelAll(wait time.Duration) bool {
 	rg.mu.Lock()
 	recs := make([]*record, 0, len(rg.byID))
 	for _, rec := range rg.byID {
 		recs = append(recs, rec)
 	}
 	rg.mu.Unlock()
+	var running []*record
 	for _, rec := range recs {
 		if state, _, _, _ := rec.snapshot(); state == StateRunning && rec.cancel != nil {
 			rec.cancel()
+			running = append(running, rec)
 		}
 	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for _, rec := range running {
+		select {
+		case <-rec.done:
+		case <-deadline.C:
+			return false
+		}
+	}
+	return true
 }
 
 // counts returns the number of running runs and of runs started, as reported by explore_list.

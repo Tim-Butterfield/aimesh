@@ -10,13 +10,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // cleanComponents are the state components this command manages. They are listed rather than
@@ -48,6 +49,7 @@ type cleanRt struct {
 	Modified string `json:"modified,omitempty"`
 	Removed  bool   `json:"removed,omitempty"`
 	Skipped  string `json:"skipped,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 // runClean removes or inventories prior run directories.
@@ -60,10 +62,24 @@ func runClean(args []string, out, errw io.Writer) int {
 	olderThan := fs.String("older-than", "", "remove runs last modified longer ago than this (a Go duration such as 168h, or a day count such as 7d)")
 	dryRun := fs.Bool("dry-run", false, "report exactly what would be removed and remove nothing")
 	asJSON := fs.Bool("json", false, "emit a machine-readable projection")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.ParseNoOperands(fs, args, out, "aimesh clean"); stop {
+		return exit
 	}
 
+	if *keep < 0 {
+		fmt.Fprintf(errw, "aimesh clean: invalid --keep %d (want a positive count)\n", *keep)
+		return int(fault.Usage)
+	}
+	keepSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "keep" {
+			keepSet = true
+		}
+	})
+	if keepSet && *keep == 0 {
+		fmt.Fprintln(errw, "aimesh clean: invalid --keep 0 (want a positive count; --all removes every run)")
+		return int(fault.Usage)
+	}
 	sel := localstate.CleanSelector{All: *all, Keep: *keep}
 	if strings.TrimSpace(*olderThan) != "" {
 		d, err := parseCleanDuration(*olderThan)
@@ -81,6 +97,7 @@ func runClean(args []string, out, errw io.Writer) int {
 
 	now := time.Now()
 	rep := cleanReport{SchemaVersion: 1, DryRun: *dryRun, Selector: selectorLabel(sel)}
+	failed := 0
 	for _, component := range cleanComponents {
 		for _, root := range localstate.CleanTargets(component) {
 			loc, err := localstate.CleanRuns(root, component, sel, *dryRun, now)
@@ -88,15 +105,21 @@ func runClean(args []string, out, errw io.Writer) int {
 				fmt.Fprintf(errw, "aimesh clean: %v\n", err)
 				return int(fault.Internal)
 			}
-			removed, freed := loc.Removed()
+			// In a dry run the selected runs are the ones that would be removed.
+			removed, freed := loc.Selected()
 			total, _ := loc.Total()
 			rep.RemovedRuns += removed
 			rep.FreedBytes += freed
 			rep.RemainingRuns += total - removed
+			failed += loc.Failed()
 			rep.Locations = append(rep.Locations, projectLocation(loc))
 		}
 	}
 
+	code := int(fault.OK)
+	if failed > 0 {
+		code = int(fault.Internal)
+	}
 	if *asJSON {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -104,16 +127,19 @@ func runClean(args []string, out, errw io.Writer) int {
 			fmt.Fprintln(errw, "aimesh clean:", err)
 			return int(fault.Internal)
 		}
-		return int(fault.OK)
+		return code
 	}
 	printClean(out, rep, sel)
-	return int(fault.OK)
+	if failed > 0 {
+		fmt.Fprintf(errw, "aimesh clean: %d run(s) could not be removed\n", failed)
+	}
+	return code
 }
 
 func projectLocation(loc localstate.CleanLocation) cleanLocation {
 	o := cleanLocation{Root: loc.Root, Component: loc.Component, Exists: loc.Exists, Runs: []cleanRt{}}
 	for _, r := range loc.Runs {
-		row := cleanRt{Name: r.Name, Bytes: r.Bytes, Removed: r.Removed, Skipped: r.Skipped}
+		row := cleanRt{Name: r.Name, Bytes: r.Bytes, Removed: r.Removed, Skipped: r.Skipped, Error: r.Error}
 		if !r.Modified.IsZero() {
 			row.Modified = r.Modified.UTC().Format(time.RFC3339)
 		}
@@ -145,18 +171,21 @@ func selectorLabel(s localstate.CleanSelector) string {
 	}
 }
 
-// parseCleanDuration accepts a Go duration or a day count such as 7d.
+// maxCleanDays is the largest day count a time.Duration can hold.
+const maxCleanDays = int64(math.MaxInt64 / int64(24*time.Hour))
+
+// parseCleanDuration accepts a positive Go duration or a positive day count such as 7d.
 func parseCleanDuration(raw string) (time.Duration, error) {
 	s := strings.TrimSpace(raw)
 	if days, ok := strings.CutSuffix(s, "d"); ok {
-		n, err := strconv.Atoi(days)
-		if err != nil || n < 0 {
+		n, err := strconv.ParseInt(days, 10, 64)
+		if err != nil || n <= 0 || n > maxCleanDays {
 			return 0, fmt.Errorf("invalid --older-than %q (want a day count like 7d, or a Go duration like 168h)", raw)
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil || d < 0 {
+	if err != nil || d <= 0 {
 		return 0, fmt.Errorf("invalid --older-than %q (want a day count like 7d, or a Go duration like 168h)", raw)
 	}
 	return d, nil
@@ -172,6 +201,9 @@ func printClean(w io.Writer, rep cleanReport, sel localstate.CleanSelector) {
 		}
 		count, bytes := 0, int64(0)
 		for _, r := range loc.Runs {
+			if r.Skipped == localstate.SkipNotADirectory {
+				continue
+			}
 			count++
 			bytes += r.Bytes
 		}
@@ -185,8 +217,11 @@ func printClean(w io.Writer, rep cleanReport, sel localstate.CleanSelector) {
 			case r.Skipped == localstate.SkipInProgress:
 				fmt.Fprintf(w, "  kept     %-28s %s — modified within the last %s, so it may be a run in progress\n",
 					r.Name, humanBytes(r.Bytes), localstate.CleanGrace)
+			case r.Skipped == localstate.SkipActive:
+				fmt.Fprintf(w, "  kept     %-28s %s — marked as a run in progress and modified within the last %s\n",
+					r.Name, humanBytes(r.Bytes), localstate.ActiveRunGrace)
 			case r.Skipped == localstate.SkipRemoveFailed:
-				fmt.Fprintf(w, "  FAILED   %-28s %s — could not be removed\n", r.Name, humanBytes(r.Bytes))
+				fmt.Fprintf(w, "  FAILED   %-28s %s — could not be removed: %s\n", r.Name, humanBytes(r.Bytes), r.Error)
 			case r.Skipped == localstate.SkipNotADirectory:
 				fmt.Fprintf(w, "  ignored  %-28s (not a run directory)\n", r.Name)
 			}

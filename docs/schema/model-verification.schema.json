@@ -8,13 +8,13 @@
   "required": ["schemaVersion", "role", "adapter", "requestedModel", "actualModel", "identityEvidence", "verificationStatus", "success", "rawIdentityText", "verifiedAt"],
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
-    "role": { "type": "string", "enum": ["author_remediator", "reviewer", "cross_check", "verifier"] },
+    "role": { "type": "string", "enum": ["author_remediator", "reviewer", "cross_check", "verifier", "remediation_worker"] },
     "adapter": { "type": "string" },
     "requestedModel": { "type": "string" },
     "actualModel": { "type": "string", "description": "the model the adapter reported actually answered ('' if none)" },
     "identityEvidence": { "type": "string", "enum": ["envelope", "trace", "cli_status", "invocation_tag", "self_report", "none"] },
-    "verificationStatus": { "type": "string", "enum": ["verified", "self_reported", "unknown", "mismatch", "unverified"], "description": "verified (strong evidence matches), self_reported (weak self-report matches — never promoted to verified), unknown (no/weak evidence or a self-report that doesn't clearly match), mismatch (a different model under STRONG evidence). All four are RECORDED and none of them halts a run or suppresses the response — identity is provenance metadata for the reader, not a gate. unverified is the fifth value and is set by a non-identity halt: containment/cancel/invocation." },
-    "success": { "type": "boolean", "description": "true ONLY when verificationStatus is verified (strong identity verification). A weak self_reported identity is accepted but is success=false (never conflated with verified); unknown/mismatch/unverified are also false. verificationStatus carries the precise disposition." },
+    "verificationStatus": { "type": "string", "enum": ["verified", "self_reported", "unknown", "observed", "ambiguous", "accepted", "reported", "mismatch", "unverified"], "description": "verified (proving evidence that the requested model served the call), self_reported (the model named itself and the name agrees with the request — never promoted to verified), unknown (no usable evidence, or a self-report that does not agree), observed (proving evidence with nothing to judge it against: a selector with no constraint), ambiguous (proving evidence lists several producing models and the request can be neither confirmed nor ruled out), accepted (the executor accepted the requested selector and reported nothing else), reported (a non-proving executor or service report). These are RECORDED and do not halt a run. mismatch (proving evidence that a different model served the call) halts the run with Class E. unverified is set by a non-identity halt: containment/cancel/invocation." },
+    "success": { "type": "boolean", "description": "true ONLY when verificationStatus is verified. Every other status, including a weak self_reported identity, is success=false; verificationStatus carries the precise disposition." },
     "rawIdentityText": { "type": "string", "description": "sanitized identity text (model string only; never secrets)" },
     "verifiedAt": { "type": "string", "format": "date-time" }
   }

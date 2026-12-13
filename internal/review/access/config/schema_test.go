@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	store "github.com/Tim-Butterfield/aimesh/meshcore/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
+	store "github.com/Tim-Butterfield/aimesh/internal/config"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 )
 
 // docs/schema/config.schema.json is not loaded at runtime; the strict decoder is what the binary
@@ -70,10 +70,11 @@ func TestConfigSchema_AcceptsWhateverTheDecoderAccepts(t *testing.T) {
 		"a profile with no lanes at all": "profiles:\n  panelled:\n    reviewers:\n      - execution: adapter\n        adapter: fake\n        model: fake-model\n",
 		"one lane, no schemaVersion":     "profiles:\n  p:\n    lanes:\n      verifier:\n        execution: adapter\n        adapter: fake\n        model: fake-model\n",
 		"a cloud catalog entry":          "modelCatalog:\n  hosted:\n    provider: anthropic\n    runtime: cloud\n    canonicalModel: claude-sonnet\n    adapters:\n      claude-code:\n        modelArg: sonnet\n",
-		"surfaces policy in full":        "surfaces:\n  defaultModeBySurface:\n    mcp: report\n  capabilitiesBySurface:\n    mcp: [allowRemediate]\n  degradeWhenModeUnavailable: false\n",
-		"defaults":                       "defaults:\n  adapterPreference: [fake]\n  profileForAdapter:\n    \"*\": default\n",
+		"surfaces policy in full":        "surfaces:\n  defaultModeBySurface:\n    mcp: report\n  degradeWhenModeUnavailable: false\n",
 		"review caps":                    "review:\n  maxInnerIterations: 2\n  maxOuterCycles: 1\n  maxPanelRounds: 3\n",
 		"an adapter entry":               "adapters:\n  fake:\n    modelIdentity: self_report\n    enabled: false\n",
+		"workspace overrides":            "workspace:\n  include: [internal/build, cmd/dist]\n  exclude: [testdata/large]\n",
+		"an emptied workspace list":      "workspace:\n  include: []\n",
 	}
 	for name, yaml := range layers {
 		t.Run(name, func(t *testing.T) {
@@ -107,12 +108,16 @@ func TestConfigSchema_AcceptsWhateverTheDecoderAccepts(t *testing.T) {
 func TestConfigSchema_RefusesWhateverTheDecoderRefuses(t *testing.T) {
 	schema := configSchema(t)
 	layers := map[string]string{
-		"a removed reserved section":      "policy:\n  providerDiversity: true\n",
-		"a misspelled top-level key":      "defaultProfiles: default\n",
-		"the removed defaults.autoDetect": "defaults:\n  autoDetect: true\n",
-		"the removed lane optional flag":  "profiles:\n  p:\n    lanes:\n      verifier:\n        execution: adapter\n        optional: true\n",
-		"a stray key inside review":       "review:\n  maxInnerIterations: 2\n  timeoutSeconds: 30\n",
-		"a stray key inside a seat":       "profiles:\n  p:\n    reviewers:\n      - adapter: fake\n        model: fake-model\n        effort: deep\n",
+		"a removed reserved section":     "policy:\n  providerDiversity: true\n",
+		"a misspelled top-level key":     "defaultProfiles: default\n",
+		"the removed defaults section":   "defaults:\n  adapterPreference: [fake]\n  profileForAdapter:\n    \"*\": default\n",
+		"the removed surface capability": "surfaces:\n  capabilitiesBySurface:\n    ci: [allowRemediate]\n",
+		"the removed lane optional flag": "profiles:\n  p:\n    lanes:\n      verifier:\n        execution: adapter\n        optional: true\n",
+		"a stray key inside review":      "review:\n  maxInnerIterations: 2\n  timeoutSeconds: 30\n",
+		"a stray key inside a seat":      "profiles:\n  p:\n    reviewers:\n      - adapter: fake\n        model: fake-model\n        effort: deep\n",
+		"a stray key inside workspace":   "workspace:\n  include: [internal/build]\n  exlude: [docs]\n",
+		"a workspace entry not a string": "workspace:\n  include: [{path: internal/build}]\n",
+		"an empty workspace entry":       "workspace:\n  exclude: [\"\"]\n",
 	}
 	for name, yaml := range layers {
 		t.Run(name, func(t *testing.T) {

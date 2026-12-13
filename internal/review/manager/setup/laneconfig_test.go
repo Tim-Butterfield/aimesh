@@ -3,7 +3,7 @@ package setup
 import (
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 // Adapter-owned lane model/effort projection + validation (Area: the model/effort/query

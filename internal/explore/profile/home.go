@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // The profiles file is `.aimesh/explore/profiles.yaml`, found at project scope before user scope. The

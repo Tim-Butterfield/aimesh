@@ -9,7 +9,7 @@ package cli
 //
 // HERMETIC: every test runs under profileEnv (AIMESH_HOME + AIMESH_HOME in a temp dir, cwd in a
 // non-repo temp dir) on the all-`fake` panel. --probe is covered on that panel deliberately: the fake
-// harness has no Prober capability, so meshcore reports it honestly as "no probe" and NOTHING is ever
+// harness has no Prober capability, so internal/doctor reports it honestly as "no probe" and NOTHING is ever
 // spawned by the test suite.
 
 import (
@@ -22,7 +22,7 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // runCLI runs the surface and returns (exit code, stdout, stderr).
@@ -127,6 +127,24 @@ func TestExitCodes_FollowTheSharedTaxonomy(t *testing.T) {
 
 // TestExitCodes_SuccessIsStillZero guards the other half of the exit-code contract: a success
 // never reports a failure class.
+// The deep probe covers every required adapter, including one only an explicit canonicalizer uses.
+func TestPlanDeepSeats_IncludesExplicitCanonicalizers(t *testing.T) {
+	plan := roster.Plan{
+		Explorers:      []roster.Explorer{{Adapter: "a", Model: "m"}},
+		Collator:       roster.Collator{Adapter: "c", Model: "m"},
+		Canonicalizers: []roster.Explorer{{Adapter: "k1", Model: "x"}, {Adapter: "k2", Model: "y", Effort: "high"}},
+	}
+	got := map[string]bool{}
+	for _, s := range planDeepSeats(plan) {
+		got[s.Adapter+"/"+s.ModelArg+"/"+s.Effort] = true
+	}
+	for _, want := range []string{"a/m/", "c/m/", "k1/x/", "k2/y/high"} {
+		if !got[want] {
+			t.Errorf("deep seats %v miss %s", got, want)
+		}
+	}
+}
+
 func TestExitCodes_SuccessIsStillZero(t *testing.T) {
 	writeProfiles(t, profileEnv(t))
 	for _, args := range [][]string{
@@ -229,7 +247,7 @@ func TestDoctor_JSONVerdictMatchesTheExitCode(t *testing.T) {
 }
 
 // TestDoctor_ProbeIsReportedPerAdapter: --probe adds a per-adapter probe row to BOTH renderings. On the
-// hermetic fake panel the harness has no Prober capability, so meshcore reports "no probe" honestly —
+// hermetic fake panel the harness has no Prober capability, so internal/doctor reports "no probe" honestly —
 // which is exactly the case that proves nothing is spawned and nothing is spent.
 func TestDoctor_ProbeIsReportedPerAdapter(t *testing.T) {
 	writeProfiles(t, profileEnv(t))
@@ -276,13 +294,11 @@ func TestDoctor_ProbeIsReportedPerAdapter(t *testing.T) {
 	}
 }
 
-// TestDoctor_ProbeFailureCarriesStageAndSignal: a probe that cannot even resolve a binary reports the
-// STAGE it reached. Stage is the field a meshcore Check cannot carry, and the single most useful thing
-// to know when a probe fails — this is the test that would fail if the recording wrapper were dropped.
+// TestDoctor_UnavailableAdapterFailsAvailabilityAndIsNotProbed: an adapter whose binary cannot be
+// resolved fails its availability check, fails doctor, and is not probed again.
 //
-// It is hermetic and starts nothing: the adapter's configured path points at a file that does not exist,
-// so the probe fails at `resolve` without ever spawning a process.
-func TestDoctor_ProbeFailureCarriesStageAndSignal(t *testing.T) {
+// It is hermetic and starts nothing: the adapter's configured path points at a file that does not exist.
+func TestDoctor_UnavailableAdapterFailsAvailabilityAndIsNotProbed(t *testing.T) {
 	home := profileEnv(t)
 
 	set := profile.Set{
@@ -312,7 +328,7 @@ func TestDoctor_ProbeFailureCarriesStageAndSignal(t *testing.T) {
 		t.Fatalf("doctor --probe --json is not valid JSON: %v\n%s", err, out)
 	}
 	// An UNAVAILABLE required adapter is reported by the availability check and deliberately skipped by
-	// the probe (meshcore's rule) — so the probe list holds only the fake, and the availability check is
+	// the probe (internal/doctor's rule) — so the probe list holds only the fake, and the availability check is
 	// the one that names devin-cli.
 	unavailable := false
 	for _, c := range got.Checks {

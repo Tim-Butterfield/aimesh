@@ -183,10 +183,9 @@ func TestNormalizeLocation_PunctuationIsNotIdentity(t *testing.T) {
 	}
 }
 
-// TestNormalizeLocation_LineRangesStillDiffer states the LIMIT of this change, so nobody reads the
-// two tests above as "duplicate findings are solved". Reconciling different ranges for the same
-// place is range arithmetic — deliberately NOT done here — and these pairs, all measured on the
-// same real run, remain distinct identities.
+// TestNormalizeLocation_LineRangesStillDiffer: NormalizeLocation is the identity of a finding with
+// no anchor, and it does no range arithmetic. Overlapping ranges are reconciled by engine/locate's
+// anchors (its tests cover these pairs); without one, these pairs stay distinct.
 func TestNormalizeLocation_LineRangesStillDiffer(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"StoredDecisionSet.BindWorkspace (lines 177-181, 210-216)", "StoredDecisionSet.BindWorkspace (lines 177-217)"},
@@ -198,14 +197,56 @@ func TestNormalizeLocation_LineRangesStillDiffer(t *testing.T) {
 	}
 }
 
-func TestFingerprint_DedupSameLocationBucket(t *testing.T) {
+func TestFingerprint_AnchorIsTheIdentity(t *testing.T) {
 	a := review.Finding{Kind: review.KindFail, File: "main.go", Location: "1"}
-	b := review.Finding{Kind: review.KindFail, File: "main.go", Location: "5"} // same 0-9 bucket
-	c := review.Finding{Kind: review.KindFail, File: "main.go", Location: "42"}
+	b := review.Finding{Kind: review.KindFail, File: "main.go", Location: "lines 1-4"}
+	c := review.Finding{Kind: review.KindFail, File: "main.go", Location: "5"}
 	if Fingerprint(a) != Fingerprint(b) {
-		t.Error("findings in the same line bucket should share a fingerprint")
+		t.Error("unanchored locations that start on the same line share a fingerprint")
 	}
 	if Fingerprint(a) == Fingerprint(c) {
-		t.Error("findings in different line buckets should differ")
+		t.Error("unanchored locations on different lines differ; only an anchor merges them")
+	}
+	c.Anchor, a.Anchor = "L1", "L1"
+	if Fingerprint(a) != Fingerprint(c) {
+		t.Error("findings with one anchor share a fingerprint whatever their location text")
+	}
+}
+
+// An unanchored line location never shares an identity with a host anchor: "1-500" is too long to
+// group, and must not become the group locate formed at line 1.
+func TestFingerprint_UnanchoredLineIsNotAnAnchor(t *testing.T) {
+	long := review.Finding{File: "main.go", Location: "1-500"}
+	grouped := review.Finding{File: "main.go", Location: "1", Anchor: "L1"}
+	if Fingerprint(long) == Fingerprint(grouped) {
+		t.Error("an unanchored line range shares the fingerprint of the anchored group at its first line")
+	}
+}
+
+// Findings that name no location are told apart by title, so they are not one finding per file.
+func TestFingerprint_NoLocationFallsBackToTitle(t *testing.T) {
+	a := review.Finding{File: "main.go", Title: "Missing licence header"}
+	b := review.Finding{File: "main.go", Title: "Unused import"}
+	if Fingerprint(a) == Fingerprint(b) {
+		t.Error("two location-less findings with different titles share a fingerprint")
+	}
+	if Fingerprint(a) != Fingerprint(review.Finding{File: "main.go", Title: "  missing LICENCE header"}) {
+		t.Error("a re-cased, re-spaced title is the same finding")
+	}
+	if Fingerprint(review.Finding{Title: "x"}) == Fingerprint(review.Finding{Title: "y"}) {
+		t.Error("file-less findings with different titles share a fingerprint")
+	}
+	if Fingerprint(a) == Fingerprint(review.Finding{File: "main.go", Location: "title missing licence header"}) {
+		t.Error("a location text collides with a title key")
+	}
+}
+
+func TestParseReviewerResult_ClearsAModelAuthoredAnchor(t *testing.T) {
+	r, err := ParseReviewerResult([]byte(`{"schemaVersion":1,"role":"reviewer","phase":"semantic_iterate","verdict":"request_changes","findings":[{"id":"f1","title":"t","kind":"risk","severity":"high","file":"a.go","location":"3","anchor":"L99"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Findings[0].Anchor != "" {
+		t.Errorf("a model must not set the anchor, got %q", r.Findings[0].Anchor)
 	}
 }

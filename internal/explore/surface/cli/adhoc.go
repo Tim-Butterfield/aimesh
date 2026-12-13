@@ -5,10 +5,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
-	corefake "github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	corefake "github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/registry"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -109,14 +110,17 @@ func buildCanonicalizers(specs []string) ([]roster.Explorer, error) {
 	return out, nil
 }
 
-// configuredAdapterNames returns the sorted adapter names a roster may reference: every shell recipe and
-// configured ACP instance, plus `fake` only when the test-harness gate is enabled.
+// configuredAdapterNames returns the sorted adapter names a roster may reference: every shell and
+// hosted-API recipe and configured ACP instance, plus `fake` only when the test-harness gate is enabled.
 func configuredAdapterNames(acpInsts map[string]acpagent.Instance) []string {
 	set := map[string]bool{}
 	if corefake.Enabled() {
 		set[registry.FakeAdapter] = true
 	}
 	for n := range shell.Recipes() {
+		set[n] = true
+	}
+	for n := range httpapi.Recipes() {
 		set[n] = true
 	}
 	for n := range acpInsts {

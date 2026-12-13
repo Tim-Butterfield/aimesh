@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 func sha256Hex(s string) string {
@@ -75,12 +76,21 @@ func TestCLIAuthority_ProjectionAlwaysPresent(t *testing.T) {
 func TestCLIAuthority_HashMismatchHalts(t *testing.T) {
 	hermeticReview(t, "valid")
 	ws, specPath := authorityWorkspace(t, "current\n")
-	code, _, errs := run(t, "review", "--report", "--profile", "fake-smoke",
+	code, out, errs := run(t, "review", "--report", "--json", "--profile", "fake-smoke",
 		"--authority", specPath, "--authority-hash", "spec.md="+sha256Hex("stale\n"), ws)
 	if code != int(fault.Policy) {
 		t.Errorf("exit = %d, want %d", code, fault.Policy)
 	}
-	if !strings.Contains(errs, authority.ReasonHashMismatch) && !strings.Contains(errs, "expectedHash") {
+	// The reason code is the contract a caller branches on, carried by the projection; the prose on
+	// stderr is not a substitute for it.
+	var view runview.View
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("a refused run must still emit the projection: %v\nstdout:\n%s", err, out)
+	}
+	if view.HaltRecord == nil || view.HaltRecord.ReasonCode != authority.ReasonHashMismatch {
+		t.Errorf("haltRecord = %+v, want reasonCode %s", view.HaltRecord, authority.ReasonHashMismatch)
+	}
+	if !strings.Contains(errs, "expectedHash") {
 		t.Errorf("the refusal must explain the pin mismatch:\n%s", errs)
 	}
 }
@@ -97,7 +107,10 @@ func TestCLIAuthority_DenylistedPathRefused(t *testing.T) {
 	if code != int(fault.Containment) {
 		t.Errorf("exit = %d, want %d (containment)", code, fault.Containment)
 	}
-	if !strings.Contains(errs, "scope_read_denied") && !strings.Contains(errs, "protected path rule") {
+	if !strings.Contains(errs, string(scope.ReasonReadDenied)) {
+		t.Errorf("the refusal must carry the machine reason code %s:\n%s", scope.ReasonReadDenied, errs)
+	}
+	if !strings.Contains(errs, "protected path rule") {
 		t.Errorf("the refusal must name the rule:\n%s", errs)
 	}
 }
@@ -153,6 +166,30 @@ func TestCLIAuthority_ManifestRanges(t *testing.T) {
 	}
 }
 
+// A manifest is exactly one JSON value: content after it would carry declarations the run never sees,
+// so it is refused before the review starts.
+func TestCLIAuthority_ManifestTrailingContentRefused(t *testing.T) {
+	hermeticReview(t, "valid")
+	ws, specPath := authorityWorkspace(t, "spec\n")
+	one := `{"name":"spec","path":` + strconvQuote(specPath) + `}`
+	for name, body := range map[string]string{
+		"two arrays":  `[` + one + `] [` + one + `]`,
+		"two objects": `{"authority":[` + one + `]}{"authority":[]}`,
+		"junk":        `[` + one + `] junk`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := filepath.Join(t.TempDir(), "authority.json")
+			if err := os.WriteFile(manifest, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, _, errs := run(t, "review", "--report", "--profile", "fake-smoke", "--authority-manifest", manifest, ws)
+			if code != int(fault.Usage) || !strings.Contains(errs, "after the JSON value") {
+				t.Errorf("exit = %d, want %d with a trailing-content refusal; stderr=%s", code, fault.Usage, errs)
+			}
+		})
+	}
+}
+
 // The two declaration forms do not mix, and a pin that names no declared document is refused.
 func TestCLIAuthority_UsageGuards(t *testing.T) {
 	hermeticReview(t, "valid")
@@ -166,6 +203,7 @@ func TestCLIAuthority_UsageGuards(t *testing.T) {
 		{"hash without authority", []string{"--authority-hash", "spec.md=" + sha256Hex("x")}, "applies only with --authority"},
 		{"malformed hash flag", []string{"--authority", specPath, "--authority-hash", "no-equals-sign"}, "want <name>=<sha256>"},
 		{"unmatched pin", []string{"--authority", specPath, "--authority-hash", "other.md=" + sha256Hex("x")}, "which is not one of the declared"},
+		{"conflicting pins", []string{"--authority", specPath, "--authority-hash", "spec.md=" + sha256Hex("x"), "--authority-hash", "spec.md=" + sha256Hex("spec\n")}, "twice with different hashes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -17,9 +17,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -32,7 +32,7 @@ import (
 // canonicalizingPath runs the terminal path for a mode that sets Canonicalizing.
 func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash string, rounds int) (Result, error) {
 	res := r.res
-	noms := r.spec.Canonicalizing.Nominations(primary)
+	noms := canon.DistinctNominations(r.spec.Canonicalizing.Nominations(primary))
 	ranked := r.spec.Canonicalization.Dual || r.spec.Canonicalization.Confirm
 	emit(r.onEvent, "info", "canonicalize_start", fmt.Sprintf("canonicalizing %d nomination(s) from %d explorer(s)", len(noms), len(primary)), map[string]any{
 		"nominations": len(noms), "primary": len(primary),
@@ -41,14 +41,11 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 
 	calls := make([]*canonicalizerCall, 0, len(r.canonicalizers))
 	for i, c := range r.canonicalizers {
-		a, ok := r.reg[c.explorer.Adapter]
-		if !ok {
-			return *res, fault.New(fault.Config, fmt.Sprintf("canonicalizer adapter %q not registered", c.explorer.Adapter))
+		call, err := r.newCanonicalizerCall(c, i == 0)
+		if err != nil {
+			return *res, err
 		}
-		calls = append(calls, &canonicalizerCall{
-			contract: r.spec.Canonicalizing, adapter: a, role: c.role, identity: c.explorer,
-			ids: r.ids, res: res, primary: i == 0,
-		})
+		calls = append(calls, call)
 	}
 
 	var cres canon.Result
@@ -58,7 +55,12 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 			return *res, fault.New(fault.Internal, "dual canonicalization requires two canonicalizer calls")
 		}
 		// Only merges both canonicalizers propose are held; a merge only one proposes is contested and split.
-		cres, cerr = canon.CanonicalizeDual(r.ctx, noms, calls[0], calls[1])
+		// A host-derived slot b may be replaced when its provider is unavailable; an explicit one never is.
+		var second canon.CanonicalizerCall = calls[1]
+		if r.res.CanonicalizerProvenance == ProvenanceDerived {
+			second = &substitutingCall{r: r, call: calls[1]}
+		}
+		cres, cerr = canon.CanonicalizeDual(r.ctx, noms, calls[0], second)
 	} else {
 		cres, cerr = canon.Canonicalize(r.ctx, noms, calls[0])
 	}
@@ -67,8 +69,7 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 		if _, ok := errors.AsType[*fault.Fault](cerr); !ok {
 			cerr = fault.Wrap(fault.Internal, "canonicalization failed (raw explorer nominations preserved)", cerr)
 		}
-		emit(r.onEvent, "error", "halt", "canonicalization halt: "+cerr.Error(), map[string]any{"haltClass": haltClassOf(cerr)})
-		res.Degraded = r.degrade(schema.DegradedIdentityHalt, cerr.Error())
+		cerr = r.haltAfterFanout("canonicalization halt", r.cancelledOr(cerr), "")
 		return *res, cerr
 	}
 	// A ranking-grade path keeps the nominations so a confirmation revision can re-partition the same inputs.
@@ -85,8 +86,7 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 	if r.spec.Canonicalization.Confirm {
 		conf, herr := r.confirmationRound(cres, payloadHash)
 		if herr != nil {
-			emit(r.onEvent, "error", "halt", "confirmation halt: "+herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-			res.Degraded = r.degrade(schema.DegradedCollatorUnavailable, herr.Error())
+			herr = r.haltAfterFanout("confirmation halt", herr, "")
 			return *res, herr
 		}
 		provisional := cres
@@ -94,9 +94,9 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 		res.Confirmation = conf
 		confirmed = conf.Revision
 		res.Canonicalization = &confirmed
-		emit(r.onEvent, "info", "confirm_done", fmt.Sprintf("confirmation round: %d challenge(s), %d resolution(s) → revision %s (%d contested mapping(s))",
-			len(conf.Challenges), len(conf.Resolutions), confirmed.PartitionRevisionHash, len(conf.Contested)), map[string]any{
-			"challenges": len(conf.Challenges), "resolutions": len(conf.Resolutions),
+		emit(r.onEvent, "info", "confirm_done", fmt.Sprintf("confirmation round: %d challenge(s), %d resolution(s), %d explorer(s) without a usable reply → revision %s (%d contested mapping(s))",
+			len(conf.Challenges), len(conf.Resolutions), len(conf.Absent), confirmed.PartitionRevisionHash, len(conf.Contested)), map[string]any{
+			"challenges": len(conf.Challenges), "resolutions": len(conf.Resolutions), "absent": len(conf.Absent),
 			"contested": len(conf.Contested), "ruleVersion": conf.RuleVersion,
 			"priorRevisionHash": conf.PriorRevisionHash, "partitionRevisionHash": confirmed.PartitionRevisionHash,
 		})
@@ -110,14 +110,14 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 	// candidate it favors.
 	if r.spec.Ballot != nil {
 		if herr := r.freezeDecision(confirmed, pres); herr != nil {
-			emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+			herr = r.haltAfterFanout("", herr, "")
 			return *res, herr
 		}
 	}
 
 	// Later rounds add depth, never counts. For a ballot-bearing mode the final round is the ballot.
 	for k := 2; k <= rounds; k++ {
-		if herr := r.laterRound(k, confirmed, pres); herr != nil {
+		if herr := r.laterRound(k, k == rounds, confirmed, pres); herr != nil {
 			return *res, herr
 		}
 	}
@@ -125,23 +125,24 @@ func (r *runner) canonicalizingPath(primary []schema.Envelope, payloadHash strin
 	// The ranking is tallied by the host from the recorded ballots.
 	if r.spec.Ballot != nil {
 		if herr := r.tallyBallots(confirmed, payloadHash); herr != nil {
-			emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+			herr = r.haltAfterFanout("", herr, "")
 			return *res, herr
 		}
 	}
 
-	// Governance claims are emitted only for a ranking-grade policy.
+	// Governance claims are emitted only for a ranking-grade policy. RunSpec admits a Ballot only with
+	// one, so a tallied ballot always reaches the claim ledger here.
 	if ranked {
 		if herr := r.emitClaims(confirmed, payloadHash); herr != nil {
+			herr = r.haltAfterFanout("", herr, "")
 			return *res, herr
 		}
 	}
 
 	out, oerr := r.collate(confirmed)
 	if oerr != nil {
-		herr := fault.Wrap(fault.Internal, "terminal collate output invalid (merge-ledger preserved)", oerr)
-		emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		res.Degraded = r.degrade(schema.DegradedCollatorUnavailable, "terminal collate output invalid: "+oerr.Error())
+		herr := r.haltAfterFanout("", fault.Wrap(fault.Internal, "terminal collate output invalid (merge-ledger preserved)", oerr),
+			"terminal collate output invalid: "+oerr.Error())
 		return *res, herr
 	}
 	res.Output = out
@@ -171,7 +172,9 @@ func (r *runner) collate(confirmed canon.Result) (mode.ModeOutput, error) {
 
 // confirmationRound shows every explorer the provisional partition with attribution, collects typed
 // challenges, and resolves them with the versioned host rule. The canonicalizer does not judge challenges
-// to its own partition. A failed or unparseable reply is recorded as no objection and does not halt.
+// to its own partition. A failed or unparseable reply counts as no objection and does not halt; the
+// member and the reason are recorded on the confirmation as absent. An invalid challenge in a usable reply
+// is recorded as rejected, and the reply's valid challenges still apply.
 func (r *runner) confirmationRound(prov canon.Result, payloadHash string) (*canon.Confirmation, error) {
 	pres := canon.Present(prov, payloadHash+"\x00"+prov.PartitionRevisionHash)
 	prompt, perr := canon.ConfirmationPrompt(prov, pres)
@@ -190,8 +193,13 @@ func (r *runner) confirmationRound(prov canon.Result, payloadHash string) (*cano
 
 	type reply struct {
 		challenges []canon.Challenge
-		resolved   string
+		rejected   []canon.RejectedChallenge
+		resolved   string        // set only for a completed call
+		tier       identity.Tier // the evidence tier behind resolved
+		status     schema.IdentityStatus
 		note       string
+		halt       error
+		record     *Dropped // the judged identity of a call that halted on a proven mismatch
 	}
 	replies := make([]reply, len(r.plan.Explorers))
 	var wg sync.WaitGroup
@@ -207,43 +215,92 @@ func (r *runner) confirmationRound(prov canon.Result, payloadHash string) (*cano
 				replies[i].note = "adapter not registered"
 				return
 			}
-			work, cleanup, werr := isolatedWorkDir()
-			if werr != nil {
-				replies[i].note = "isolated work dir: " + werr.Error()
+			ccall, cres, ierr := invoke(r.ctx, a, "explorer", schema.PhaseConfirm, ex.Model, ex.Effort, prompt)
+			if errors.Is(ierr, modelcall.ErrMismatch) {
+				replies[i].halt = mismatchFault("explorer "+identityString(ex.Identity()), ierr)
+				replies[i].record = mismatchRecord(ccall, cres, ex, "confirmation round: identity mismatch: the evidence proves a different model served the call")
 				return
 			}
-			cres, ierr := a.Invoke(r.ctx, model.Call{
-				Role: "explorer", Phase: schema.PhaseConfirm,
-				Model: ex.Model, ModelArg: core.ModelArg(ex.Model), Effort: ex.Effort,
-				WorkDir: work, Prompt: prompt,
-			})
-			cleanup()
-			replies[i].resolved = cres.ActualModel
+			if errors.Is(ierr, modelcall.ErrModelUnavailable) {
+				replies[i].halt = unavailableFault("explorer "+identityString(ex.Identity()), ierr)
+				return
+			}
 			if ierr != nil {
 				replies[i].note = "confirmation call failed: " + ierr.Error()
 				return
 			}
-			chs, cperr := canon.ParseChallenges(responseBody(cres), ex.Identity(), known)
+			// A non-zero exit is a refused or failed call (see exitFault), so its output is not a reply.
+			if cres.ExitCode != 0 {
+				replies[i].note = "confirmation call exited non-zero" + failureContext(cres)
+				return
+			}
+			replies[i].resolved = cres.Identity.Served()
+			replies[i].status, replies[i].tier = classify(ccall, cres, ex.Adapter)
+			chs, rejected, cperr := canon.ParseChallenges(responseBody(cres), ex.Identity(), known)
 			if cperr != nil {
 				replies[i].note = "confirmation response unusable: " + cperr.Error()
 				return
 			}
-			replies[i].challenges = chs
+			replies[i].challenges, replies[i].rejected = chs, rejected
 		}(i, ex)
 	}
 	wg.Wait()
 
-	var challenges []canon.Challenge
+	// A seat's own halt outranks any cross-round identity change, as in fanout, so every reply is
+	// scanned for one before the ledger is consulted. Every halting seat's mismatch record is kept; a
+	// proven mismatch outranks any other seat halt, and panel order breaks ties.
+	halts := make([]error, len(replies))
 	for i, rep := range replies {
-		if ierr := r.ids.observe("explorer["+identityString(r.plan.Explorers[i].Identity())+"]", rep.resolved); ierr != nil {
-			return nil, ierr
-		}
-		if rep.note != "" {
-			emit(r.onEvent, "warn", "confirm_no_reply", "no usable confirmation reply from "+identityString(r.plan.Explorers[i].Identity())+": "+rep.note, map[string]any{
-				"adapter": r.plan.Explorers[i].Adapter, "model": r.plan.Explorers[i].Model, "reason": rep.note,
-			})
+		if rep.halt == nil {
 			continue
 		}
+		if rep.record != nil {
+			r.res.Dropped = append(r.res.Dropped, *rep.record)
+		}
+		halts[i] = rep.halt
+	}
+	if halt := strongestHalt(halts); halt != nil {
+		return nil, halt
+	}
+	// Every completed reply is evidence of its seat's model, so a proven change is found before a
+	// cancellation is reported.
+	for i, rep := range replies {
+		ex := r.plan.Explorers[i]
+		if ierr := observeIdentity(r.ids, r.res, "explorer["+identityString(ex.Identity())+"]", rep.resolved, rep.tier); ierr != nil {
+			return nil, ierr
+		}
+	}
+	// A run whose context ended has no confirmation to record: its failed calls are not silence.
+	if c := r.cancelled(); c != nil {
+		return nil, c
+	}
+	var challenges []canon.Challenge
+	var absent []canon.Absence
+	var rejected []canon.RejectedChallenge
+	var weak []canon.ReplyIdentity
+	for i, rep := range replies {
+		ex := r.plan.Explorers[i]
+		if rep.note != "" {
+			emit(r.onEvent, "warn", "confirm_no_reply", "no usable confirmation reply from "+identityString(ex.Identity())+": "+rep.note, map[string]any{
+				"adapter": ex.Adapter, "model": ex.Model, "reason": rep.note,
+			})
+			absent = append(absent, canon.Absence{Explorer: ex.Identity(), Reason: rep.note})
+			continue
+		}
+		// A usable reply's challenges are applied whatever its identity evidence; weaker evidence is a
+		// recorded caveat.
+		if rep.status != "" && rep.status.IsWeak() {
+			weak = append(weak, canon.ReplyIdentity{
+				Explorer: ex.Identity(), IdentityStatus: rep.status, IdentityEvidence: schema.IdentityEvidence(rep.tier),
+				Caveat: identityCaveat(rep.status, ex.Model, rep.resolved),
+			})
+		}
+		for _, rc := range rep.rejected {
+			emit(r.onEvent, "warn", "confirm_challenge_rejected", "confirmation challenge from "+identityString(ex.Identity())+" rejected: "+rc.Reason, map[string]any{
+				"adapter": ex.Adapter, "model": ex.Model, "type": string(rc.Challenge.Type), "reason": rc.Reason,
+			})
+		}
+		rejected = append(rejected, rep.rejected...)
 		challenges = append(challenges, rep.challenges...)
 	}
 
@@ -251,6 +308,9 @@ func (r *runner) confirmationRound(prov canon.Result, payloadHash string) (*cano
 	if cerr != nil {
 		return nil, fault.Wrap(fault.Internal, "confirmation host rule", cerr)
 	}
+	conf.Absent = absent
+	conf.Rejected = rejected
+	conf.IdentityCaveats = weak
 	return &conf, nil
 }
 
@@ -260,32 +320,42 @@ func (r *runner) confirmationRound(prov canon.Result, payloadHash string) (*cano
 //     output;
 //  2. validate the round edge against the contract before any model call;
 //  3. render the artifact as delimited untrusted data inside the mode's prompt;
-//  4. record the digest shown to each explorer, then fan out.
-func (r *runner) laterRound(k int, confirmed canon.Result, pres canon.Presentation) error {
+//  4. fan out, then record the digest shown to each explorer the prompt reached and the round's
+//     participation.
+//
+// final marks the last round, which is the ballot in a ballot-bearing mode.
+func (r *runner) laterRound(k int, final bool, confirmed canon.Result, pres canon.Presentation) error {
 	res := r.res
-	prior := res.Rounds[len(res.Rounds)-1]
+	// Every later round is shown the confirmed partition of the blind round, so the blind round is the
+	// artifact's producer whichever round consumes it.
+	prior := res.Rounds[0]
 	items, refs := pooledUniques(confirmed, pres.Order)
 	art, aerr := round.NewArtifact(
 		round.Discriminant{Mode: r.spec.Name, RoundIndex: prior.Index(), Kind: round.KindCanonicalUniques},
 		prior.ID(), round.TrustHostDerived, refs, items, round.DefaultCaps())
 	if aerr != nil {
-		return fault.Wrap(fault.Internal, "build round artifact", aerr)
+		return r.haltAfterFanout("", fault.Wrap(fault.Internal, "build round artifact", aerr), "")
 	}
 	if gerr := round.AssertNoRawPeerOutput(art, res.Rounds[0].Envelopes()); gerr != nil {
-		herr := fault.Wrap(fault.Internal, "mediation guard", gerr)
-		emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		return herr
+		return r.haltAfterFanout("", fault.Wrap(fault.Internal, "mediation guard", gerr), "")
 	}
 	if verr := round.ValidateEdge(art, r.spec.LaterRound.Accepts()); verr != nil {
-		herr := fault.Wrap(fault.Config, fmt.Sprintf("round %d→%d edge rejected before any model call", prior.Index(), k), verr)
-		emit(r.onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		return herr
+		return r.haltAfterFanout("", fault.Wrap(fault.Config, fmt.Sprintf("round %d→%d edge rejected before any model call", prior.Index(), k), verr), "")
+	}
+	// A ballot must show every frozen candidate: one the projection omitted could not be ranked, yet the
+	// tally would score it as unplaced.
+	if final && res.Decision != nil {
+		if missing := missingOptions(art, res.Decision.Frozen.Inputs.Presentation.Order); len(missing) > 0 {
+			return r.haltAfterFanout("", fault.New(fault.Config, fmt.Sprintf(
+				"round %d: the ballot cannot show %d of the %d frozen candidate(s) within the projection caps (%d omitted); no ballot was requested",
+				k, len(missing), len(res.Decision.Frozen.Inputs.Presentation.Order), art.Payload.OmittedItems)), "")
+		}
 	}
 	prompt := r.spec.LaterRound.Prompt(r.raw, art.RenderAsUntrustedData())
-	// A ballot round starts with the frozen decision header, added by the host outside both the untrusted
-	// block and the mode's prompt, so a contract cannot reword the framing a vote is cast under.
+	// The ballot round starts with the frozen decision header, added by the host outside both the
+	// untrusted block and the mode's prompt, so a contract cannot reword the framing a vote is cast under.
 	phase := schema.PhaseExplore
-	if res.Decision != nil {
+	if final && res.Decision != nil {
 		prompt = res.Decision.Frozen.Render() + "\n" + prompt
 		phase = schema.PhaseBallot
 	}
@@ -293,25 +363,64 @@ func (r *runner) laterRound(k int, confirmed canon.Result, pres canon.Presentati
 	payloadHash, _ := payload.Hash()
 	res.LaterRoundPrompts = append(res.LaterRoundPrompts, prompt)
 
-	med := round.Mediation{RoundIndex: k, Artifact: art}
-	for _, ex := range r.plan.Explorers {
-		med.ShownTo = append(med.ShownTo, round.Shown{Explorer: ex.Identity(), RoundIndex: k, ContentHash: art.ContentHash})
-	}
-	res.Mediations = append(res.Mediations, med)
 	emit(r.onEvent, "info", "mediate", fmt.Sprintf("round %d: redistributing %d confirmed-canonical unique(s) as untrusted data (digest %s)", k, len(art.Payload.Items), art.ContentHash[:12]), map[string]any{
 		"round": k, "items": len(art.Payload.Items), "contentHash": art.ContentHash,
 		"kind": string(art.Discriminant.Kind), "schemaVersion": art.SchemaVersion,
 	})
 
-	envs, drops, halt := r.fanout(k, phase, payload, payloadHash)
+	envs, drops, sent, halt := r.fanout(k, phase, payload, payloadHash)
 	res.Dropped = append(res.Dropped, drops...)
+	// ShownTo lists only the explorers the prompt reached; a seat refused before the prompt saw nothing.
+	med := round.Mediation{RoundIndex: k, Artifact: art}
+	for i, ex := range r.plan.Explorers {
+		if sent[i] {
+			med.ShownTo = append(med.ShownTo, round.Shown{Explorer: ex.Identity(), RoundIndex: k, ContentHash: art.ContentHash})
+		}
+	}
+	eligible, abstained := 0, 0
+	for _, e := range envs {
+		if schema.IsAbstention(e.Response) {
+			abstained++
+			continue
+		}
+		eligible++
+	}
+	med.Participation = &round.Participation{
+		Dispatched: len(r.plan.Explorers), Eligible: eligible,
+		TechnicalAbsence: len(drops), DeliberateAbstention: abstained,
+	}
+	res.Mediations = append(res.Mediations, med)
+	// A halted round keeps the replies it collected, outside Rounds so nothing counts them.
+	if halt != nil || eligible < minResponding {
+		hr := round.NewRound(k, false, payloadHash, envs, &art)
+		res.HaltedRound = &hr
+	}
 	if halt != nil {
-		emit(r.onEvent, "error", "halt", "explorer identity halt: "+halt.Error(), map[string]any{"haltClass": haltClassOf(halt)})
-		res.Degraded = r.degrade(schema.DegradedIdentityHalt, halt.Error())
-		return halt
+		return r.haltAfterFanout("explorer halt", halt, "")
+	}
+	// Every round meets the same participation floor as the blind round.
+	if eligible < minResponding {
+		return r.haltAfterFanout("", fault.New(fault.Config, fmt.Sprintf(
+			"round %d requires >=%d responding explorers, have %d (abstained: %d, dropped: %d) — a one-response panel is not a panel",
+			k, minResponding, eligible, abstained, len(drops))), "")
 	}
 	res.Rounds = append(res.Rounds, round.NewRound(k, false, payloadHash, envs, &art))
 	return nil
+}
+
+// missingOptions returns the ids in order that art carries no item for.
+func missingOptions(art round.Artifact, order []string) []string {
+	carried := map[string]bool{}
+	for _, it := range art.Payload.Items {
+		carried[it.Ref] = true
+	}
+	var out []string
+	for _, id := range order {
+		if !carried[id] {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // pooledUniques builds the mediation payload from the confirmed partition: one item per canonical entity
@@ -394,9 +503,17 @@ func (r *runner) emitClaims(confirmed canon.Result, formulationHash string) erro
 	if berr != nil {
 		return fault.Wrap(fault.Internal, "governance claims", berr)
 	}
+	// Without a confirmation round, the merges a dual agreement refused still make dependent counts
+	// conditional.
 	var contested []canon.ContestedMapping
 	if res.Confirmation != nil {
 		contested = res.Confirmation.Contested
+	} else {
+		dual, derr := canon.DualContested(confirmed)
+		if derr != nil {
+			return fault.Wrap(fault.Internal, "governance claims: dual contested mappings", derr)
+		}
+		contested = dual
 	}
 	ledger := &govern.ClaimLedger{}
 	for _, c := range confirmed.Clusters {
@@ -419,14 +536,9 @@ func (r *runner) emitClaims(confirmed canon.Result, formulationHash string) erro
 		}
 	}
 	var narrative []govern.Narrative
-	if notes := confirmed.CoverageNotes; notes != "" {
-		src := schema.ExplorerIdentity{}
-		if len(confirmed.Canonicalizers) > 0 {
-			// Slot a labels the note's source; on the dual path the merged note already names both authors
-			// inline. Nothing is selected here.
-			src = confirmed.Canonicalizers[0].Identity
-		}
-		narrative = append(narrative, govern.Narrative{Source: src, Phase: schema.PhaseCanonicalize, Prose: notes})
+	// Each canonicalizer's notes are attributed to the call that wrote them.
+	for _, n := range confirmed.CoverageNotesBy {
+		narrative = append(narrative, govern.Narrative{Source: n.By.Identity, Phase: schema.PhaseCanonicalize, Prose: n.Notes})
 	}
 	narrative = append(narrative, res.BallotNarrative...)
 	report := govern.NewReport(res.Panel, ledger, narrative)

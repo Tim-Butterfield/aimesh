@@ -1,6 +1,6 @@
 // Package mcp serves reviewmesh as a local MCP (Model Context Protocol) stdio server, so an agent can
 // run a governed, blind, multi-model review and, when the operator allows it, apply the accepted
-// findings. The protocol lives in meshcore/mcp; this package owns the tools, schemas, run registry and
+// findings. The protocol lives in internal/mcp; this package owns the tools, schemas, run registry and
 // write window. It mirrors the exploremesh MCP surface where the two overlap.
 //
 // One tool writes to the user's filesystem on a model's request, which shapes the design:
@@ -32,16 +32,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
+	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 	// The per-call scope builder is shared with the ACP surface, so both enforce one confinement model.
 	"github.com/Tim-Butterfield/aimesh/internal/agentguide"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/acp"
@@ -64,12 +66,10 @@ const (
 // maxArgumentBytes bounds one tool call's arguments before decoding.
 const maxArgumentBytes = 1 << 20 // 1 MiB
 
-// Inline-workspace bounds. Inline content is model-authored and written to disk, so it is bounded per
-// entry, in total and in count.
+// Inline-workspace bounds, shared with ACP (see acp.MaterializeInline).
 const (
-	maxInlineEntries    = 200
-	maxInlineEntryBytes = 256 << 10
-	maxInlineTotalBytes = 768 << 10
+	maxInlineEntries    = acp.MaxInlineEntries
+	maxInlineEntryBytes = acp.MaxInlineEntryBytes
 )
 
 // defaultTurnTimeout is the wall-clock budget for one run when none is configured, matching
@@ -84,6 +84,9 @@ type Reviewer interface {
 	// recorded, verifying the handle against the workspace's run-record locations rather than trusting it
 	// as a path. It returns the set and the canonical run directory.
 	ReadDecisionSetByID(workspace, runID string) (*run.StoredDecisionSet, string, error)
+	// ReviewedBasis returns the digests of a completed report run's accepted targets and its root
+	// identity, both as the panel was shown them.
+	ReviewedBasis(runDir string) (map[string]string, run.WorkspaceIdentity, error)
 	Remediate(ctx context.Context, r run.RemediateRequest) (run.RemediateOutcome, error)
 }
 
@@ -115,10 +118,11 @@ type Server struct {
 	VerifyCommands []string
 	VerifyTimeout  time.Duration
 	VerifyBaseline bool
-	// AllowProtectedPaths admits a workspace under a protected configuration path (.git, .claude, .vscode,
-	// …) and permits writes there. Secrets stay refused. It is a launch setting because those paths execute
-	// code on a later command.
-	AllowProtectedPaths bool
+	// ProtectedWaivers are the operator's per-path protected-write waivers (canonical, from
+	// run.ValidateWaivers): a workspace at or under one may sit inside agent or IDE configuration
+	// (.claude, .vscode, …) and writes there are permitted. Secrets, .git and the state directory stay
+	// refused. It is a launch setting because those paths execute code on a later command.
+	ProtectedWaivers []string
 
 	// WaitSeconds overrides the inline wait default. TurnTimeout bounds one run's wall clock (0 means 10
 	// minutes). There are no admission bounds; callers state concurrency per call with maxParallel.
@@ -180,12 +184,21 @@ func (s *Server) applyClientRoots(roots []proto.Root) {
 		len(roots), skipped)
 }
 
-// Serve builds the tool set and serves MCP on in and out until EOF. On return every in-flight run is
-// cancelled, so a disconnected client leaves no model CLIs running.
+// Serve builds the tool set and serves MCP on in and out until EOF. Before it returns, every in-flight
+// run is cancelled and waited for (see Shutdown).
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	s.build()
-	defer s.runs.cancelAll()
+	defer s.Shutdown()
 	return s.core.Serve(in, out)
+}
+
+// Shutdown cancels every in-flight run and waits until each has finished its teardown, so a
+// disconnected client leaves no model CLIs running and every receipt persisted. Serve calls it; a
+// composer that attached this server to its own core must call it once that core's Serve returns.
+func (s *Server) Shutdown() {
+	if s.runs != nil {
+		s.runs.drain()
+	}
 }
 
 // Core returns the underlying protocol server, for tests that drive it over an explicit framer.
@@ -335,7 +348,7 @@ func (s *Server) registerTools() {
 	s.core.Register(proto.Tool{
 		Name:         toolList,
 		Title:        "Report the launched adapters and write posture",
-		Description:  "Reports what this server can run: the adapters it was launched with and whether each can be started now, the review modes, who performs writes (writes: aimesh|agent, diffAvailable), how many --root ceiling directories bound calls, and the admission limits in force. Read-only. Reports no binary paths, launch arguments, root paths or environment detail, and cannot change any configuration. Call this before composing a panel.",
+		Description:  "Reports what this server can run: the adapters it was launched with and whether each can be started now, the review modes, who performs writes (writes: aimesh|agent, diffAvailable), how many --root ceiling directories bound calls, the run counters and the per-call bounds it enforces (reviewer seats, authority documents, wait time, argument size, turn timeout). Read-only. Reports no binary paths, launch arguments, root paths or environment detail, and cannot change any configuration. Call this before composing a panel.",
 		InputSchema:  raw(emptyInputSchema),
 		OutputSchema: raw(listOutputSchema),
 		Annotations:  readOnlyAnnotations("List configuration"),
@@ -414,6 +427,8 @@ type panelArg struct {
 	CrossCheck       *seatArg  `json:"cross_check"`
 	Verifier         *seatArg  `json:"verifier"`
 	AuthorRemediator *seatArg  `json:"author_remediator"`
+	// RemediationWorker, when named, drafts each remediation for author_remediator to check.
+	RemediationWorker *seatArg `json:"remediation_worker"`
 }
 
 // runArgs are the run-forming parameters both review tools take.
@@ -423,10 +438,13 @@ type runArgs struct {
 	Panel           *panelArg             `json:"panel"`
 	Authority       []review.AuthorityDoc `json:"authority"`
 	WaitSeconds     *int                  `json:"waitSeconds"`
-	// MaxParallel bounds how many reviewer seats call their model CLI at once; omitted, the whole panel runs
-	// in parallel. It is per call because the right value depends on the caller's machine and provider rate
+	// MaxParallel bounds how many reviewer seats call their model CLI at once; omitted or 0, the whole
+	// panel runs in parallel. It is per call because the right value depends on the caller's machine and provider rate
 	// limits. Every seat still reviews.
 	MaxParallel *int `json:"maxParallel"`
+	// CallTimeoutSeconds is the limit for each single model call; omitted, the default. It may not exceed
+	// the server's whole-run budget.
+	CallTimeoutSeconds *int `json:"callTimeoutSeconds"`
 	// DryRun resolves the plan, panel, authority documents and preflight, then stops before the first model
 	// call and returns the run's shape: the seats, the calls and the model-call range. It raises every
 	// configuration error a real run would, without spending.
@@ -434,11 +452,27 @@ type runArgs struct {
 	// VerifyReadiness spends one bounded one-token call per distinct adapter and model before dispatching,
 	// so a seat blocked on login or folder trust halts the run before the panel spends. A dry run prices
 	// these calls without making them.
-	VerifyReadiness bool   `json:"verifyReadiness"`
-	IdempotencyKey  string `json:"idempotencyKey"`
+	VerifyReadiness bool `json:"verifyReadiness"`
+	// IncludeHostReview adds the report-only host self-review pass, the CLI's --include-host-review:
+	// author_remediator contributes its own findings, with source author_self_review.
+	IncludeHostReview bool   `json:"includeHostReview"`
+	IdempotencyKey    string `json:"idempotencyKey"`
 	// Roots are extra absolute directories this call reads beside its workspace, such as a folder holding
 	// authority documents. See callScope.
 	Roots []string `json:"roots"`
+	// Paths, ChangedSince and ChangedVs narrow which files the run reviews, as the CLI's --path,
+	// --changed-since and --changed-vs do. Paths are relative to the workspace. See acp.FileScope.
+	Paths        []string `json:"paths"`
+	ChangedSince string   `json:"changedSince"`
+	ChangedVs    string   `json:"changedVs"`
+	// WorkspaceOverrides are the call's workspace include/exclude overrides, the CLI's `workspace`
+	// configuration section. On review_remediate they must match the source run's recorded overrides.
+	WorkspaceOverrides *workspace.Overrides `json:"workspaceOverrides"`
+}
+
+// hasFileScope reports whether the call names any file-scope selector.
+func (a runArgs) hasFileScope() bool {
+	return a.Paths != nil || strings.TrimSpace(a.ChangedSince) != "" || strings.TrimSpace(a.ChangedVs) != ""
 }
 
 // callScope builds the confinement for one call from the paths it declares: its workspace and extra
@@ -538,7 +572,36 @@ func (s *Server) reportHandler(ctx context.Context, c *proto.Call) (*proto.CallT
 		prep.cleanup()
 		return nil, werr
 	}
-	return s.startReport(ctx, c, toolReport, prep, wait, strings.TrimSpace(args.IdempotencyKey), nil)
+	return s.startReport(ctx, c, toolReport, prep, wait, idempotency{strings.TrimSpace(args.IdempotencyKey), reportDigest(args)}, nil)
+}
+
+// idempotency is a call's idempotency key and the digest of the arguments it was sent with.
+type idempotency struct {
+	key, digest string
+}
+
+// reportDigest digests a review_report call's run-forming arguments.
+func reportDigest(args runArgs) string {
+	args.IdempotencyKey, args.WaitSeconds = "", nil
+	return argsDigest(struct {
+		Tool string
+		Args runArgs
+	}{toolReport, args})
+}
+
+// isProtocolError reports whether err is a JSON-RPC request error rather than a refusal about the world.
+func isProtocolError(err error) bool {
+	_, ok := errors.AsType[*proto.RequestError](err)
+	return ok
+}
+
+// remediateDigest digests a review_remediate call's run-forming arguments.
+func remediateDigest(args remediateArgs) string {
+	args.IdempotencyKey, args.WaitSeconds = "", nil
+	return argsDigest(struct {
+		Tool string
+		Args remediateArgs
+	}{toolRemediate, args})
 }
 
 // prepared is everything a validated call needs in order to run.
@@ -560,7 +623,7 @@ func (s *Server) prepare(env *proto.RequestEnv, args runArgs, mode review.Mode, 
 	// Build the call's scope first, so the workspace, authority documents and recorded roots are all judged
 	// against one resolver.
 	declared := args.Workspace
-	if len(args.InlineWorkspace) > 0 {
+	if args.InlineWorkspace != nil {
 		declared = ""
 	}
 	env, nres, nerr := s.callScope(env, declared, args.Roots)
@@ -571,23 +634,51 @@ func (s *Server) prepare(env *proto.RequestEnv, args runArgs, mode review.Mode, 
 	if err != nil {
 		return nil, nil, err
 	}
-	// An invalid maxParallel is refused rather than clamped.
+	// A negative maxParallel is refused rather than clamped; 0, like an omitted value, is the whole
+	// panel, as on the CLI and ACP.
 	maxParallel := 0
 	if args.MaxParallel != nil {
 		maxParallel = *args.MaxParallel
-		if maxParallel < 1 {
-			return nil, nil, proto.InvalidParams("invalid params: maxParallel must be at least 1 (got %d) — omit it to run the whole panel in parallel", maxParallel)
+		if maxParallel < 0 {
+			return nil, nil, proto.InvalidParams("invalid params: maxParallel must not be negative (got %d) — omit it, or pass 0, to run the whole panel in parallel", maxParallel)
 		}
 	}
-	ws, inline, cleanup, res, err := s.resolveWorkspace(env, args, tool)
+	// An out-of-range call limit, or one the run budget would cut off, is refused rather than clamped.
+	callTimeout, cerr := calltimeout.CheckSeconds(args.CallTimeoutSeconds, s.turnBudget(), "callTimeoutSeconds")
+	if cerr != nil {
+		return nil, nil, proto.InvalidParams("invalid params: %v", cerr)
+	}
+	// The workspace overrides' form is checked before the workspace is resolved, because they decide
+	// which inline entries are excluded; existence is checked once the workspace is known.
+	var exclusions workspace.Overrides
+	if args.WorkspaceOverrides != nil {
+		n, xerr := run.CheckWorkspaceOverrides(*args.WorkspaceOverrides)
+		if xerr != nil {
+			return nil, nil, overridesInvalid(xerr)
+		}
+		exclusions = n
+	}
+	ws, inline, cleanup, res, err := s.resolveWorkspace(env, args, tool, exclusions)
 	if err != nil || res != nil {
 		return nil, res, err
 	}
-	// Authority: declaration checks first (malformed requests), then full resolution (refusals about the
-	// world).
+	var overrides *workspace.Overrides
+	if args.WorkspaceOverrides != nil {
+		if _, verr := run.ValidateWorkspaceOverrides(ws, exclusions); verr != nil {
+			cleanup()
+			return nil, nil, overridesInvalid(verr)
+		}
+		overrides = &exclusions
+	}
+	// Authority: declaration checks (malformed requests), then a relative path (refused before anything is
+	// read, in the same order as ACP), then full resolution (refusals about the world).
 	if verr := authority.Validate(args.Authority, mode); verr != nil {
 		cleanup()
 		return nil, nil, proto.InvalidParams("invalid params: authority: %v (reasonCode %s)", verr, fault.ReasonOf(verr))
+	}
+	if perr := acp.CheckAuthorityPaths(args.Authority); perr != nil {
+		cleanup()
+		return nil, nil, proto.InvalidParams("invalid params: authority: %v (reasonCode %s)", perr, fault.ReasonOf(perr))
 	}
 	if _, rerr := authority.Resolve(authority.Input{
 		Docs: args.Authority, Mode: mode, Workspace: ws, Trust: env.Trust,
@@ -596,24 +687,45 @@ func (s *Server) prepare(env *proto.RequestEnv, args runArgs, mode review.Mode, 
 		structured, text := refusalResult("", rerr)
 		return nil, proto.ErrorResult(text, structured), nil
 	}
+	// File-scope selectors: a malformed selector is invalid params, a path outside the call's scope a
+	// containment refusal. The run layer resolves the rest exactly as it does for the CLI.
+	fileScope, fserr := acp.FileScope(args.Paths, args.ChangedSince, args.ChangedVs, ws, env.Trust, inline)
+	if fserr != nil {
+		cleanup()
+		if fault.CodeOf(fserr) == fault.Usage {
+			return nil, nil, proto.InvalidParams("invalid params: %v (reasonCode %s)", fserr, fault.ReasonOf(fserr))
+		}
+		return nil, domainRefusal("", fserr), nil
+	}
 	req := run.Request{
-		Workspace: ws, Mode: mode, Surface: "mcp",
+		Workspace: ws, Mode: mode, Surface: "mcp", Scope: fileScope,
 		ReviewerPanel: pick.reviewers, ComposedRoles: pick.roles,
 		Authority: args.Authority, TrustedRoots: env.Roots, Trace: traceOf(env),
 		// Recorded on the durable decision set, so a later fromRun read from disk refuses an inline run by name.
 		WorkspaceEphemeral: inline,
 		// Bounded execution and containment waivers come from the operator's launch flags, never the call.
-		VerifyCommands:      s.VerifyCommands,
-		VerifyTimeout:       s.VerifyTimeout,
-		VerifyBaseline:      s.VerifyBaseline,
-		AllowProtectedPaths: s.AllowProtectedPaths,
+		VerifyCommands:   s.VerifyCommands,
+		VerifyTimeout:    s.VerifyTimeout,
+		VerifyBaseline:   s.VerifyBaseline,
+		ProtectedWaivers: s.ProtectedWaivers,
 		// From the call: how many CLIs the caller's machine can run at once.
 		MaxParallel: maxParallel,
+		// From the call: how long one model call may take, within the operator's run budget.
+		CallTimeout: callTimeout,
 		// From the call: pricing is a question about this request.
-		DryRun:          args.DryRun,
-		VerifyReadiness: args.VerifyReadiness,
+		DryRun:            args.DryRun,
+		VerifyReadiness:   args.VerifyReadiness,
+		IncludeHostReview: args.IncludeHostReview,
+		// From the call: the workspace overrides, normalized; nil when the call sets none.
+		WorkspaceOverrides: overrides,
 	}
 	return &prepared{request: req, pick: pick, inline: inline, cleanup: cleanup}, nil, nil
+}
+
+// overridesInvalid refuses a workspace override as invalid params carrying its reason code, the same
+// code the CLI and ACP refuse it with.
+func overridesInvalid(err error) error {
+	return proto.InvalidParams("invalid params: workspaceOverrides: %v (reasonCode %s)", err, fault.ReasonOf(err))
 }
 
 // waitBudget validates the inline wait.
@@ -629,10 +741,15 @@ func (s *Server) waitBudget(v *int) (int, error) {
 }
 
 // startReport admits, launches and waits inline for one review.
-func (s *Server) startReport(ctx context.Context, c *proto.Call, tool string, prep *prepared, wait int, key string, then func(*record, review.RunOutcome, runview.View, error)) (*proto.CallToolResult, error) {
+func (s *Server) startReport(ctx context.Context, c *proto.Call, tool string, prep *prepared, wait int, idem idempotency, then func(*record, review.RunOutcome, runview.View, error)) (*proto.CallToolResult, error) {
 	// Check idempotency first: a retry after a dropped connection returns the original run instead of
 	// starting a second panel.
-	if prior := s.runs.existing(key); prior != nil {
+	prior, kerr := s.runs.existing(idem.key, tool, idem.digest)
+	if kerr != nil {
+		prep.cleanup()
+		return nil, kerr
+	}
+	if prior != nil {
 		prep.cleanup()
 		// A running prior run is handed back as a task to clients that declared the tasks extension, and as the
 		// job shape otherwise.
@@ -646,12 +763,25 @@ func (s *Server) startReport(ctx context.Context, c *proto.Call, tool string, pr
 	// See newRunID.
 	prep.request.RunID = runID
 	runCtx, cancel := context.WithCancel(context.Background())
-	rec, aerr := s.runs.admit(runID, tool, string(prep.request.Mode), key, "", cancel)
+	// Reserve checks the key and admits under one lock, so a retry racing its original attaches to it
+	// rather than starting a second panel.
+	rec, prior, aerr := s.runs.reserve(runID, tool, string(prep.request.Mode), idem.key, idem.digest, "", cancel)
 	if aerr != nil {
 		cancel()
 		prep.cleanup()
+		if isProtocolError(aerr) {
+			return nil, aerr
+		}
 		structured, text := refusalResult("", aerr)
 		return proto.ErrorResult(text, structured), nil
+	}
+	if prior != nil {
+		cancel()
+		prep.cleanup()
+		if taskHandOff(c, prior) {
+			return nil, nil
+		}
+		return s.payloadFor(prior), nil
 	}
 	// Attach the panel echo to the record so status and result calls can report it while the run is in
 	// flight.
@@ -661,17 +791,19 @@ func (s *Server) startReport(ctx context.Context, c *proto.Call, tool string, pr
 	var sink atomic.Pointer[proto.Call]
 	sink.Store(c)
 	prep.request.OnEvent = func(ev audit.EventLine) {
+		// Event messages are composed by the run, so host paths are redacted before they leave.
+		msg := redactPaths(ev.Message)
 		if live := sink.Load(); live != nil {
 			if f, ok := phaseFraction[ev.EventType]; ok {
-				live.Progress(f, 1, ev.Message)
+				live.Progress(f, 1, msg)
 			}
 		}
 		c.Log(logLevelFor(ev.Level), ServerName, map[string]any{
-			"runId": runID, "eventType": ev.EventType, "message": ev.Message,
+			"runId": runID, "eventType": ev.EventType, "message": msg,
 		})
 	}
 
-	go func() {
+	s.runs.spawn(func() {
 		defer cancel()
 		defer prep.cleanup()
 		tctx, tcancel := context.WithTimeout(runCtx, s.turnBudget())
@@ -688,7 +820,7 @@ func (s *Server) startReport(ctx context.Context, c *proto.Call, tool string, pr
 		}
 		s.finishReport(rec, prep, out, view, rerr, cancelled)
 		s.runs.release(runID)
-	}()
+	})
 
 	return s.awaitRun(ctx, c, rec, prep.pick, cancel, wait, func() { sink.Store(nil) }), nil
 }
@@ -713,45 +845,43 @@ func (s *Server) finishReport(rec *record, prep *prepared, out review.RunOutcome
 		Findings: out.Findings, Decisions: out.Decisions,
 		Shown: map[string]bool{},
 	}
+	if ov := prep.request.WorkspaceOverrides; ov != nil {
+		set.Exclusions = *ov
+	}
 	for _, f := range out.ShownFiles {
 		set.Shown[f] = true
 	}
 	if !prep.inline {
-		set.BaseHashes = run.BaseHashes(prep.request.Workspace, acceptedFiles(out))
-		// Capture the reviewed root's identity so a remediation can prove it writes the reviewed tree. A capture
-		// failure leaves the set unbound, and the write path refuses an unbound set.
-		if id, ierr := run.CaptureWorkspaceIdentity(prep.request.Workspace); ierr == nil {
-			set.WorkspaceIdentity = id
+		// Take the digests and root identity the run recorded before its panel ran, so a file edited during
+		// the review is not pinned at content nobody reviewed. A failure leaves the set unbound, and the
+		// write path refuses an unbound set.
+		if pins, id, berr := s.Manager.ReviewedBasis(out.RunDir); berr == nil {
+			set.BaseHashes, set.WorkspaceIdentity = pins, id
 		}
 	}
-	structured, text, accepted := completeResult(rec, prep.pick, view, prep.inline, s.remediable(prep))
-	set.Accepted = accepted
+	set.Accepted = acceptedCount(out)
+	structured, text := completeResult(rec, prep.pick, view, prep.inline, set.Accepted, s.AllowWrites)
 	rec.attach(set)
 	rec.finish(StateComplete, structured, text, false)
 }
 
-// remediable reports whether a run's accepted set can be applied with review_remediate. An inline
-// workspace cannot: its directory is deleted when the run ends.
-func (s *Server) remediable(prep *prepared) bool {
-	return !prep.inline
+// remediable reports whether a run's accepted set can be applied with review_remediate: it reviewed a
+// real directory (an inline one is deleted when the run ends) and accepted at least one finding. It is
+// the one answer review_report and review_run_status give.
+func remediable(inline bool, accepted int) bool {
+	return !inline && accepted > 0
 }
 
-// acceptedFiles returns the workspace-relative files targeted by accepted findings, whose base hashes
-// must still match at remediation.
-func acceptedFiles(out review.RunOutcome) []string {
-	seen := map[string]bool{}
-	var files []string
-	for i, f := range out.Findings {
-		if i >= len(out.Decisions) || !run.AcceptedForApply(out.Decisions[i]) {
-			continue
+// acceptedCount counts the findings a fromRun remediation would consider, using the write path's own
+// predicate.
+func acceptedCount(out review.RunOutcome) int {
+	n := 0
+	for i := range out.Findings {
+		if i < len(out.Decisions) && run.AcceptedForApply(out.Decisions[i]) {
+			n++
 		}
-		if f.File == "" || seen[f.File] {
-			continue
-		}
-		seen[f.File] = true
-		files = append(files, f.File)
 	}
-	return files
+	return n
 }
 
 // awaitRun waits out the inline budget and then returns the run id, rather than holding a request open
@@ -780,13 +910,16 @@ func (s *Server) awaitRun(ctx context.Context, c *proto.Call, rec *record, pick 
 		structured, text := runningResult(rec, pick, wait)
 		return proto.Result(text, structured)
 	case <-ctx.Done():
-		// The client cancelled or disconnected. Cancel the run so it stops spending and commits nothing. The
-		// run record and log notification carry the outcome. The payload is the cancelled shape, which carries
-		// the halt taxonomy and satisfies the outputSchema's cancelled branch.
+		// The client cancelled or disconnected. Cancel the run so it stops spending, then wait for its
+		// outcome: cancellation can lose to a write window already entered, and that commit completes. A
+		// run that settled as cancelled gets the cancelled shape, which carries the halt taxonomy; any other
+		// outcome is reported as it is. The run budget bounds the wait.
 		cancel()
-		structured, text := runningResult(rec, pick, wait)
-		structured["state"] = StateCancelled
-		structured["haltClass"], structured["reasonCode"] = "cancelled", "run_cancelled"
+		<-rec.done
+		if state, _, _, _ := rec.snapshot(); state != StateCancelled {
+			return s.payloadFor(rec)
+		}
+		structured, text := cancelledResult(rec, pick, wait)
 		return proto.Result(text, structured)
 	}
 }
@@ -841,13 +974,19 @@ func (s *Server) remediateHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 	if merr != nil {
 		return nil, merr
 	}
+	// The host self-review is report-only, and review_remediate always patches or applies.
+	if args.IncludeHostReview {
+		return nil, proto.InvalidParams(
+			"invalid params: `includeHostReview` is only valid in report mode, and review_remediate writes (output %q), so it is refused (reasonCode %s). Pass it to review_report instead.",
+			string(mode), run.ReasonHostSelfReviewModeInvalid)
+	}
 	// An apply writes the workspace, so it is confirmed per call in addition to the launch grant. It is
 	// checked first, before anything else about the request.
 	if mode == review.ModeApply && (args.AllowWrite == nil || !*args.AllowWrite) {
 		return nil, proto.InvalidParams(
 			"invalid params: `allowWrite` must be present and literally true for output=apply — an apply writes the workspace and is confirmed per call. Corrected call: {\"fromRun\": \"<a review_report runId>\", \"workspace\": \"<absolute workspace>\", \"output\": \"apply\", \"allowWrite\": true}")
 	}
-	if len(args.InlineWorkspace) > 0 {
+	if args.InlineWorkspace != nil {
 		return nil, proto.InvalidParams(
 			"invalid params: `inlineWorkspace` cannot be remediated — the content was supplied over the wire and materialized into a directory this server owns and then deletes, so there is nothing real to write to. Review inline content with review_report, and remediate a workspace path that resolves inside this server's trusted roots.")
 	}
@@ -878,6 +1017,11 @@ func (s *Server) remediateHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 	if werr != nil {
 		return nil, werr
 	}
+	// The remediator's calls take the same per-call limit, refused rather than clamped when out of range.
+	callTimeout, cerr := calltimeout.CheckSeconds(args.CallTimeoutSeconds, s.turnBudget(), "callTimeoutSeconds")
+	if cerr != nil {
+		return nil, proto.InvalidParams("invalid params: %v", cerr)
+	}
 	// Validate select before any spend: an empty list is refused with a correction.
 	var selection []string
 	if args.Select != nil {
@@ -895,7 +1039,7 @@ func (s *Server) remediateHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 	if nres != nil {
 		return nres, nil
 	}
-	return s.remediateFromRun(ctx, c, env, workspace, fromRun, mode, wait, strings.TrimSpace(args.IdempotencyKey), selection)
+	return s.remediateFromRun(ctx, c, env, workspace, fromRun, mode, wait, idempotency{strings.TrimSpace(args.IdempotencyKey), remediateDigest(args)}, selection, callTimeout, args.WorkspaceOverrides)
 }
 
 // trimmedNonEmpty returns ss without blank entries, the same normalization the write path applies.
@@ -927,11 +1071,15 @@ func refuseRunFormingArgs(args runArgs, fromRun string, mode review.Mode) error 
 	if args.VerifyReadiness {
 		named = append(named, "`verifyReadiness`")
 	}
+	// The source run reviewed only the files it selected; a remediation cannot re-select them.
+	if args.hasFileScope() {
+		named = append(named, "`paths`/`changedSince`/`changedVs`")
+	}
 	if len(named) == 0 {
 		return nil
 	}
 	return proto.InvalidParams(
-		"invalid params: %s cannot be set on review_remediate — it acts on an accepted set that a prior review_report run already produced, so the panel and the authority manifest are the source run's and are not re-decided here. The parameter is refused rather than ignored. Drop it and pass {\"fromRun\": %q, \"workspace\": \"<absolute workspace>\", \"output\": %q}, or run a fresh review_report with the panel and authority you want.",
+		"invalid params: %s cannot be set on review_remediate — it acts on an accepted set that a prior review_report run already produced, so the panel, the authority manifest and the file scope are the source run's and are not re-decided here. The parameter is refused rather than ignored. Drop it and pass {\"fromRun\": %q, \"workspace\": \"<absolute workspace>\", \"output\": %q}, or run a fresh review_report with the panel and authority you want.",
 		strings.Join(named, " and "), fromRun, string(mode))
 }
 
@@ -952,25 +1100,35 @@ func (s *Server) remediationMode(output string) (review.Mode, error) {
 	}
 }
 
-// remediateFromRun applies a prior review's accepted set.
-func (s *Server) remediateFromRun(ctx context.Context, c *proto.Call, env *proto.RequestEnv, workspace, fromRun string, mode review.Mode, wait int, key string, selection []string) (*proto.CallToolResult, error) {
+// remediateFromRun applies a prior review's accepted set. overrides are the call's workspace overrides,
+// which must match the ones the source run recorded; nil when the call sets none.
+func (s *Server) remediateFromRun(ctx context.Context, c *proto.Call, env *proto.RequestEnv, workspace, fromRun string, mode review.Mode, wait int, idem idempotency, selection []string, callTimeout time.Duration, overrides *workspace.Overrides) (*proto.CallToolResult, error) {
 	// Idempotency has two forms: the key covers explicit retries, and the source-run guard covers retries
 	// without the key. Both return the original receipt. These lookups are a fast path; the binding decision
 	// is made atomically at reservation (registry.reserve).
-	if prior := s.runs.existing(key); prior != nil {
+	prior, kerr := s.runs.existing(idem.key, toolRemediate, idem.digest)
+	if kerr != nil {
+		return nil, kerr
+	}
+	if prior != nil {
 		return s.attachTo(ctx, c, prior, wait), nil
 	}
-	if prior := s.runs.existingForSource(fromRun); prior != nil {
-		// A selective apply gets no second write window on the same source run: a second call with a different
-		// select is still a second application of the same set. It attaches to the winner and returns the
-		// original receipt, including its selection. To apply more findings, run a fresh review_report.
+	// A selective apply gets no second write window on the same source run: a second call with a different
+	// select is still a second application of the same set. It attaches to the winner and returns the
+	// original receipt, including its selection. To apply more findings, run a fresh review_report. A
+	// patch, or a remediation that halted without committing, does not hold the source run.
+	prior, serr := s.runs.existingForSource(fromRun, string(mode))
+	if serr != nil {
+		return domainRefusal("", serr), nil
+	}
+	if prior != nil {
 		return s.attachTo(ctx, c, prior, wait), nil
 	}
 	rec := s.runs.get(fromRun)
 	if rec == nil {
 		// A registry miss is not final: the registry is bounded and in-memory, so a handle for a run this process
 		// produced (evicted, or from before a restart) is resolved from the run's directory, as on ACP.
-		return s.remediateFromDisk(ctx, c, env, workspace, fromRun, mode, wait, key, selection)
+		return s.remediateFromDisk(ctx, c, env, workspace, fromRun, mode, wait, idem, selection, callTimeout, overrides)
 	}
 	state, _, _, _ := rec.snapshot()
 	if state != StateComplete {
@@ -997,6 +1155,9 @@ func (s *Server) remediateFromRun(ctx context.Context, c *proto.Call, env *proto
 	if !sameWorkspace(set.Workspace, workspace) {
 		return domainRefusal("", workspaceMismatch(fromRun)), nil
 	}
+	if oerr := run.CheckRecordedWorkspaceOverrides(set.Exclusions, overrides); oerr != nil {
+		return nil, overridesInvalid(oerr)
+	}
 	req := run.RemediateRequest{
 		Workspace: set.Workspace, WorkspaceIdentity: set.WorkspaceIdentity,
 		Mode: mode, Surface: "mcp",
@@ -1009,10 +1170,15 @@ func (s *Server) remediateFromRun(ctx context.Context, c *proto.Call, env *proto
 		Shown:  set.Shown, BaseHashes: set.BaseHashes,
 		// This call's trace, not the report run's.
 		Trace: traceOf(env),
-		// The operator's launch waivers apply to fromRun writes as to any governed write.
-		AllowProtectedPaths: s.AllowProtectedPaths,
+		// The operator's launch waivers and verification commands apply to fromRun writes as to any
+		// governed write.
+		ProtectedWaivers: s.ProtectedWaivers,
+		VerifyCommands:   s.VerifyCommands, VerifyTimeout: s.VerifyTimeout,
+		CallTimeout: callTimeout,
+		// The source run's workspace overrides, so the write excludes what the review excluded.
+		WorkspaceOverrides: set.Exclusions,
 	}
-	return s.startRemediate(ctx, c, req, wait, key)
+	return s.startRemediate(ctx, c, req, wait, idem)
 }
 
 // remediateFromDisk resolves a run handle the registry no longer holds from the run's directory, using
@@ -1026,7 +1192,7 @@ func (s *Server) remediateFromRun(ctx context.Context, c *proto.Call, env *proto
 // pinned files, so it halts with stale_decision_set having written nothing. No durable "already applied"
 // marker is kept, since a wrong one would report false success.
 func (s *Server) remediateFromDisk(ctx context.Context, c *proto.Call, env *proto.RequestEnv, workspace, fromRun string,
-	mode review.Mode, wait int, key string, selection []string) (*proto.CallToolResult, error) {
+	mode review.Mode, wait int, idem idempotency, selection []string, callTimeout time.Duration, overrides *workspace.Overrides) (*proto.CallToolResult, error) {
 
 	set, _, err := s.Manager.ReadDecisionSetByID(workspace, fromRun)
 	if err != nil {
@@ -1047,11 +1213,16 @@ func (s *Server) remediateFromDisk(ctx context.Context, c *proto.Call, env *prot
 	if ierr != nil {
 		return domainRefusal("", ierr), nil
 	}
+	if oerr := run.CheckRecordedWorkspaceOverrides(set.Exclusions(), overrides); oerr != nil {
+		return nil, overridesInvalid(oerr)
+	}
 	req := run.RemediateRequest{
 		// Write against the canonical workspace, which BindWorkspace just verified.
 		Workspace: set.WorkspaceCanonical, WorkspaceIdentity: identity,
 		Mode: mode, Surface: "mcp",
 		Profile: set.Profile, ReviewerPanel: set.Panel, ComposedRoles: set.Roles,
+		// The source run's per-role overrides, so the remediation lanes resolve as the run's did.
+		AdapterOverride: set.AdapterOverride, ModelOverride: set.ModelOverride,
 		// The roots this call declares; the governed write path re-gates the write against them.
 		TrustedRoots: env.Roots,
 		// Use the handle, which ReadDecisionSet proved equals set.RunID, so the reservation key matches the
@@ -1062,10 +1233,14 @@ func (s *Server) remediateFromDisk(ctx context.Context, c *proto.Call, env *prot
 		Select: selection,
 		Shown:  set.ShownSet(), BaseHashes: set.BaseHashes,
 		Trace: traceOf(env),
-		// The operator's launch waivers, as on the registry path.
-		AllowProtectedPaths: s.AllowProtectedPaths,
+		// The operator's launch waivers and verification commands, as on the registry path.
+		ProtectedWaivers: s.ProtectedWaivers,
+		VerifyCommands:   s.VerifyCommands, VerifyTimeout: s.VerifyTimeout,
+		CallTimeout: callTimeout,
+		// The workspace overrides the source run recorded, as on the registry path.
+		WorkspaceOverrides: set.Exclusions(),
 	}
-	return s.startRemediate(ctx, c, req, wait, key)
+	return s.startRemediate(ctx, c, req, wait, idem)
 }
 
 // ReasonSourceRunWorkspaceMismatch refuses a remediation whose named workspace is not the tree the
@@ -1117,12 +1292,15 @@ func (s *Server) attachTo(ctx context.Context, c *proto.Call, rec *record, wait 
 //
 // This surface has no one-call review-and-write: on MCP a cancelled response could leave the caller
 // without a handle. Use review_report, then review_remediate {fromRun}.
-func (s *Server) startRemediate(ctx context.Context, c *proto.Call, req run.RemediateRequest, wait int, key string) (*proto.CallToolResult, error) {
+func (s *Server) startRemediate(ctx context.Context, c *proto.Call, req run.RemediateRequest, wait int, idem idempotency) (*proto.CallToolResult, error) {
 	runID := newRunID()
 	runCtx, cancel := context.WithCancel(context.Background())
-	rec, prior, aerr := s.runs.reserve(runID, toolRemediate, string(req.Mode), key, req.SourceRunID, cancel)
+	rec, prior, aerr := s.runs.reserve(runID, toolRemediate, string(req.Mode), idem.key, idem.digest, req.SourceRunID, cancel)
 	if aerr != nil {
 		cancel()
+		if isProtocolError(aerr) {
+			return nil, aerr
+		}
 		structured, text := refusalResult("", aerr)
 		return proto.ErrorResult(text, structured), nil
 	}
@@ -1132,16 +1310,16 @@ func (s *Server) startRemediate(ctx context.Context, c *proto.Call, req run.Reme
 	}
 	req.OnEvent = func(ev audit.EventLine) {
 		c.Log(logLevelFor(ev.Level), ServerName, map[string]any{
-			"runId": runID, "eventType": ev.EventType, "message": ev.Message,
+			"runId": runID, "eventType": ev.EventType, "message": redactPaths(ev.Message),
 		})
 	}
-	go func() {
+	s.runs.spawn(func() {
 		defer cancel()
 		defer s.runs.release(runID)
 		tctx, tcancel := context.WithTimeout(runCtx, s.turnBudget())
 		defer tcancel()
 		s.runRemediation(tctx, c, rec, req)
-	}()
+	})
 	// A remediation emits only log notifications, which are not request-correlated, so there is no progress
 	// sink to disarm.
 	return s.awaitRun(ctx, c, rec, panelPick{}, cancel, wait, nil), nil
@@ -1262,7 +1440,7 @@ func (s *Server) runStatusHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 		"elapsedSeconds": elapsed(rec),
 	}
 	if set := rec.decisions(); set != nil {
-		out["remediable"] = !set.Inline && set.Accepted > 0
+		out["remediable"] = remediable(set.Inline, set.Accepted)
 	}
 	text := fmt.Sprintf("Run %s (%s): %s after %.1fs.", rec.ID, rec.Tool, state, elapsed(rec))
 	if state == StateRunning {
@@ -1299,11 +1477,13 @@ func (s *Server) runResultHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 }
 
 func elapsed(rec *record) float64 {
-	end := rec.End
-	if state, _, _, _ := rec.snapshot(); state == StateRunning {
+	// The state is read first: a run that finishes in between has already set End.
+	state, _, _, _ := rec.snapshot()
+	start, end := rec.timestamps()
+	if state == StateRunning {
 		end = time.Now()
 	}
-	return end.Sub(rec.Start).Seconds()
+	return end.Sub(start).Seconds()
 }
 
 // --- panel composition ---
@@ -1345,6 +1525,7 @@ func (s *Server) resolveSelection(p *panelArg) (panelPick, error) {
 		{review.RoleAuthorRemediator, "panel.author_remediator", p.AuthorRemediator},
 		{review.RoleCrossCheck, "panel.cross_check", p.CrossCheck},
 		{review.RoleVerifier, "panel.verifier", p.Verifier},
+		{review.RoleRemediationWorker, "panel.remediation_worker", p.RemediationWorker},
 	}
 	for _, rs := range roleSeats {
 		if rs.seat == nil {
@@ -1360,6 +1541,12 @@ func (s *Server) resolveSelection(p *panelArg) (panelPick, error) {
 				"invalid params: %s.effort is not accepted — reasoning effort is per-seat only on `panel.reviewers[]`. Put an effort-bearing identifier in %s.model instead.", rs.field, rs.field)
 		}
 		pick.roles[rs.role] = rs.seat.spec()
+	}
+	// A worker identical to its lead is refused here, before any spend, with the resolver's own rule.
+	if worker, ok := pick.roles[review.RoleRemediationWorker]; ok {
+		if err := config.CheckRemediationWorker(pick.roles[review.RoleAuthorRemediator], worker); err != nil {
+			return panelPick{}, proto.InvalidParams("invalid params: panel.%v (reasonCode %s)", err, fault.ReasonOf(err))
+		}
 	}
 	return pick, nil
 }
@@ -1390,14 +1577,16 @@ func (s *Server) checkConfigured(field string, seat seatArg) error {
 // resolveWorkspace turns workspace or inlineWorkspace into a directory to review. A named path is judged
 // against the call's scope; inline content is materialized into a directory this process owns and needs
 // no root.
-func (s *Server) resolveWorkspace(env *proto.RequestEnv, args runArgs, tool string) (ws string, inline bool, cleanup func(), res *proto.CallToolResult, err error) {
+func (s *Server) resolveWorkspace(env *proto.RequestEnv, args runArgs, tool string, exclusions workspace.Overrides) (ws string, inline bool, cleanup func(), res *proto.CallToolResult, err error) {
 	cleanup = func() {}
 	path := strings.TrimSpace(args.Workspace)
+	// Presence, not size, decides: an explicit empty inlineWorkspace is refused, never ignored.
+	inlineGiven := args.InlineWorkspace != nil
 	switch {
-	case path != "" && len(args.InlineWorkspace) > 0:
+	case path != "" && inlineGiven:
 		return "", false, cleanup, nil, proto.InvalidParams(
 			"invalid params: provide EITHER `workspace` (an absolute directory path) OR `inlineWorkspace` (content supplied over the wire), never both")
-	case path == "" && len(args.InlineWorkspace) == 0:
+	case path == "" && !inlineGiven:
 		return "", false, cleanup, nil, proto.InvalidParams(
 			"invalid params: `workspace` is required (an absolute directory path). To review content this server cannot read from disk, supply `inlineWorkspace` instead.")
 	case path != "":
@@ -1407,7 +1596,7 @@ func (s *Server) resolveWorkspace(env *proto.RequestEnv, args runArgs, tool stri
 		}
 		return path, false, cleanup, nil, nil
 	}
-	dir, merr := materializeInline(args.InlineWorkspace)
+	dir, merr := materializeInline(args.InlineWorkspace, exclusions)
 	if merr != nil {
 		return "", false, cleanup, nil, proto.InvalidParams("invalid params: inlineWorkspace: %v", merr)
 	}
@@ -1428,50 +1617,10 @@ func rootFault(err error, roots []string) error {
 		WithHalt("M6").WithReason(string(scope.ReasonOf(err))).WithSignal("")
 }
 
-// materializeInline writes caller-supplied content to a new temp directory. Each path must be
-// workspace-relative and not excluded; on any violation the directory is removed and an error returned.
-func materializeInline(files map[string]string) (string, error) {
-	if len(files) == 0 {
-		return "", fmt.Errorf("inlineWorkspace is empty")
-	}
-	if len(files) > maxInlineEntries {
-		return "", fmt.Errorf("inlineWorkspace has %d entries, exceeding the limit of %d", len(files), maxInlineEntries)
-	}
-	total := 0
-	for rel, content := range files {
-		if len(content) > maxInlineEntryBytes {
-			return "", fmt.Errorf("entry %q is %d bytes, exceeding the per-file limit of %d", rel, len(content), maxInlineEntryBytes)
-		}
-		total += len(content)
-	}
-	if total > maxInlineTotalBytes {
-		return "", fmt.Errorf("inlineWorkspace is %d bytes in total, exceeding the limit of %d", total, maxInlineTotalBytes)
-	}
-	dir, err := os.MkdirTemp("", "reviewmesh-mcp-inline-*")
-	if err != nil {
-		return "", err
-	}
-	for rel, content := range files {
-		clean := filepath.Clean(rel)
-		if !workspace.SafeRel(rel) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("unsafe path %q (entries must be relative and stay inside the workspace)", rel)
-		}
-		if workspace.IsExcluded(clean) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("excluded path %q", rel)
-		}
-		dst := filepath.Join(dir, clean)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			os.RemoveAll(dir)
-			return "", err
-		}
-		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
-			os.RemoveAll(dir)
-			return "", err
-		}
-	}
-	return dir, nil
+// materializeInline writes caller-supplied content to a new temp directory with the bounds and path
+// rules ACP shares.
+func materializeInline(files map[string]string, exclusions workspace.Overrides) (string, error) {
+	return acp.MaterializeInline(files, "reviewmesh-mcp-inline-*", exclusions)
 }
 
 // --- progress + logging mapping ---

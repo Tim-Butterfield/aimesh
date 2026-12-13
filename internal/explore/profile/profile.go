@@ -1,6 +1,6 @@
 // Package profile stores named exploration profiles. A profile is an ordered explorer list, a collator,
 // optional canonicalizers and a default mode; a Set names the default profile. Validation reuses
-// roster.Roster, and persistence uses meshcore/config's strict decoding and atomic writes.
+// roster.Roster, and persistence uses internal/config's strict decoding and atomic writes.
 //
 // A profile's explorer order is preference order for selection. It is independent of the attribution
 // order the plan uses, so reordering the list does not change the envelope ids of an unchanged panel.
@@ -13,8 +13,8 @@ import (
 	"sort"
 	"strings"
 
-	mcfg "github.com/Tim-Butterfield/aimesh/meshcore/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	mcfg "github.com/Tim-Butterfield/aimesh/internal/config"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"gopkg.in/yaml.v3"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -171,13 +171,19 @@ func Decode(path string, b []byte) (Set, error) {
 	return s, nil
 }
 
-// Load reads, decodes and validates the profiles file at path.
-func Load(path string) (Set, error) {
+// Read reads and decodes the profiles file at path without validating it, so a set with an invalid
+// profile can still be repaired.
+func Read(path string) (Set, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return Set{}, fault.Wrap(fault.Config, fmt.Sprintf("read profiles %q", path), err)
 	}
-	s, err := Decode(path, b)
+	return Decode(path, b)
+}
+
+// Load reads, decodes and validates the profiles file at path.
+func Load(path string) (Set, error) {
+	s, err := Read(path)
 	if err != nil {
 		return Set{}, err
 	}

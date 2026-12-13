@@ -3,8 +3,8 @@ package setup
 import (
 	"fmt"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // This file holds the discrete config mutations: copy or delete a profile, edit or clear a lane,
@@ -94,7 +94,7 @@ func (m *Manager) sharedWriteTarget() (string, error) {
 	}
 	if m.scope() == writeScopeProject {
 		if !m.Layers.SharedProjectHasRoot || m.Layers.SharedProjectPath == "" {
-			return "", fault.New(fault.Usage, "this folder is not inside a repository, so there is no project scope for adapter paths — run `reviewmesh init` (or `repo init`) in the repo root first, or save to the user scope")
+			return "", fault.New(fault.Usage, "this folder is not inside a repository, so there is no project scope for adapter paths — run `aimesh init` in the repo root first, or save to the user scope")
 		}
 		return m.Layers.SharedProjectPath, nil
 	}

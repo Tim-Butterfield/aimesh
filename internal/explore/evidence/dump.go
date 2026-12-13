@@ -20,7 +20,7 @@ import (
 // the columns in declared order, the rows sorted, and the tables in exportTables order. Two matching dumps
 // mean two exports hold identical content.
 func CanonicalDump(dbPath string) (string, error) {
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&mode=ro")
+	db, err := sql.Open("sqlite", "file:"+uriPath(dbPath)+"?_pragma=foreign_keys(1)&mode=ro")
 	if err != nil {
 		return "", err
 	}

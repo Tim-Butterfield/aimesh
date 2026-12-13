@@ -5,8 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 func TestCallScope_AMarkerLessAbsoluteDirectoryIsItsOwnRoot(t *testing.T) {
@@ -78,6 +79,18 @@ func TestCallScope_Refusals(t *testing.T) {
 	}
 }
 
+// Root admission refuses only the read denylist (secrets), which no waiver reaches. A workspace inside
+// agent or IDE configuration is admitted, so an operator's waiver for it can take effect downstream.
+func TestCallScope_AWorkspaceInsideProtectedConfigurationIsAdmitted(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), ".claude", "proj")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CallScope([]string{ws}, nil, t.TempDir()); err != nil {
+		t.Fatalf("a workspace under .claude must be admitted as a root: %v", err)
+	}
+}
+
 func TestCallScope_TheCeilingOnlyNarrows(t *testing.T) {
 	ceiling := t.TempDir()
 	inside := filepath.Join(ceiling, "proj")
@@ -108,5 +121,26 @@ func TestResolveCeiling(t *testing.T) {
 	}
 	if roots, err := ResolveCeiling([]string{home}, true, "mcp", home); err != nil || len(roots) != 1 {
 		t.Fatalf("--allow-broad-root admits a broad ceiling: %v, %v", roots, err)
+	}
+	if roots, err := ResolveCeiling([]string{" "}, false, "mcp", home); fault.ReasonOf(err) != ReasonRootUnusable {
+		t.Fatalf("a blank --root must be refused, not dropped into no ceiling: %v, %v", roots, err)
+	}
+}
+
+// An operator who passes --root asked for a ceiling; a value that is blank or expands to blank must
+// refuse the launch rather than leave the server with none.
+func TestExpandRoots_RefusesBlankValues(t *testing.T) {
+	env := pathexpand.Env{
+		GOOS:   "linux",
+		Lookup: func(name string) (string, bool) { return map[string]string{"EMPTY": ""}[name], name == "EMPTY" },
+		Home:   func() (string, error) { return "/home/op", nil },
+	}
+	for _, raw := range []string{"", "  ", "$EMPTY", "${EMPTY}", "$UNSET"} {
+		if got, err := ExpandRoots([]string{raw}, env); err == nil {
+			t.Fatalf("--root %q expanded to %v; want a refusal", raw, got)
+		}
+	}
+	if got, err := ExpandRoots([]string{"/srv/proj"}, env); err != nil || len(got) != 1 {
+		t.Fatalf("an absolute --root must expand: %v, %v", got, err)
 	}
 }

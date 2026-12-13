@@ -6,27 +6,27 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/clihint"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // blockedAdapter is installed and Available() — the exact posture that makes this worth doing. It
 // fails only when actually invoked, which is where login, folder-trust and model-validity failures
 // really live.
 type blockedAdapter struct {
-	model.Adapter
+	modelcall.Adapter
 	name   string
-	signal clihint.Signal
+	signal modelcall.Signal
 	detail string
 	probes *int32
 }
 
 func (b blockedAdapter) Name() string              { return b.name }
 func (b blockedAdapter) Available() (bool, string) { return true, "installed" }
-func (b blockedAdapter) ProbeDeep(context.Context, model.DeepProbeSpec) model.ProbeResult {
+func (b blockedAdapter) ProbeDeep(context.Context, modelcall.DeepProbeSpec) modelcall.ProbeResult {
 	atomic.AddInt32(b.probes, 1)
-	return model.ProbeResult{OK: false, Stage: "invoke", Signal: b.signal, Detail: b.detail}
+	return modelcall.ProbeResult{OK: false, Stage: "invoke", Signal: b.signal, Detail: b.detail}
 }
 
 // TestVerifyReadiness_RefusesBeforeDispatchingAnySeat checks that when the last seat is not ready, no
@@ -38,7 +38,7 @@ func TestVerifyReadiness_RefusesBeforeDispatchingAnySeat(t *testing.T) {
 	var probes int32
 	m.Adapters["seat-c"] = blockedAdapter{
 		Adapter: m.Adapters["seat-c"], name: "seat-c", probes: &probes,
-		signal: clihint.FolderTrust,
+		signal: modelcall.SignalFolderTrust,
 		detail: "deep probe FAILED in a throwaway directory: exited 55 with no output",
 	}
 
@@ -51,6 +51,9 @@ func TestVerifyReadiness_RefusesBeforeDispatchingAnySeat(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot do real work") {
 		t.Errorf("refusal does not say what happened: %v", err)
+	}
+	if fault.ReasonOf(err) != "adapter_not_ready" || fault.SignalOf(err) != string(modelcall.SignalFolderTrust) {
+		t.Errorf("reason/signal = %q/%q, want adapter_not_ready/%s", fault.ReasonOf(err), fault.SignalOf(err), modelcall.SignalFolderTrust)
 	}
 	// No seat was dispatched, including the ready ones.
 	if n := atomic.LoadInt32(calls); n != 0 {
@@ -70,11 +73,11 @@ func TestVerifyReadiness_ReportsEveryBlockedAgent(t *testing.T) {
 	var probes int32
 	m.Adapters["seat-b"] = blockedAdapter{
 		Adapter: m.Adapters["seat-b"], name: "seat-b", probes: &probes,
-		signal: clihint.LoginRequired, detail: "not authenticated",
+		signal: modelcall.SignalLoginRequired, detail: "not authenticated",
 	}
 	m.Adapters["seat-c"] = blockedAdapter{
 		Adapter: m.Adapters["seat-c"], name: "seat-c", probes: &probes,
-		signal: clihint.ModelInvalid, detail: "the CLI rejected the model argument",
+		signal: modelcall.SignalModelInvalid, detail: "the CLI rejected the model argument",
 	}
 
 	_, err := m.RunContext(context.Background(), Request{
@@ -92,14 +95,14 @@ func TestVerifyReadiness_ReportsEveryBlockedAgent(t *testing.T) {
 }
 
 // TestVerifyReadiness_IsOptInAndOffByDefault. The probe spends, so a run that did not ask for it
-// must not make the call — the same discipline meshcore/model.DeepProber states for every caller.
+// must not make the call — the same discipline modelcall.DeepProber states for every caller.
 func TestVerifyReadiness_IsOptInAndOffByDefault(t *testing.T) {
 	m, _ := countingPanel(t)
 	ws, _ := makeWorkspace(t)
 	var probes int32
 	m.Adapters["seat-c"] = blockedAdapter{
 		Adapter: m.Adapters["seat-c"], name: "seat-c", probes: &probes,
-		signal: clihint.FolderTrust, detail: "blocked",
+		signal: modelcall.SignalFolderTrust, detail: "blocked",
 	}
 
 	if _, err := m.RunContext(context.Background(), Request{
@@ -121,7 +124,7 @@ func TestVerifyReadiness_DryRunPricesThemAndSpendsNothing(t *testing.T) {
 	var probes int32
 	m.Adapters["seat-c"] = blockedAdapter{
 		Adapter: m.Adapters["seat-c"], name: "seat-c", probes: &probes,
-		signal: clihint.FolderTrust, detail: "blocked",
+		signal: modelcall.SignalFolderTrust, detail: "blocked",
 	}
 
 	out, err := m.RunContext(context.Background(), Request{
@@ -143,5 +146,30 @@ func TestVerifyReadiness_DryRunPricesThemAndSpendsNothing(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&probes) + atomic.LoadInt32(calls); n != 0 {
 		t.Errorf("a dry run spent %d call(s) pricing a probe it was supposed to only price", n)
+	}
+}
+
+// TestProbeTargets_ModelBackedHostIsProbed: a host lane on a real adapter is called for adjudication,
+// so readiness must probe it before the panel is paid for; the fake host calls nothing.
+func TestProbeTargets_ModelBackedHostIsProbed(t *testing.T) {
+	plan := review.RunPlan{Lanes: map[review.Role]review.LaneResolution{
+		review.RoleReviewer:         {Execution: "adapter", Adapter: "ollama", ModelArg: "m"},
+		review.RoleAuthorRemediator: {Execution: "host", Adapter: "claude-code", ModelArg: "h"},
+	}}
+	found := false
+	for _, pt := range probeTargets(plan, nil) {
+		if pt.Adapter == "claude-code" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the model-backed host lane was not probed")
+	}
+
+	plan.Lanes[review.RoleAuthorRemediator] = review.LaneResolution{Execution: "host", Adapter: "fake", ModelArg: "fake-model"}
+	for _, pt := range probeTargets(plan, nil) {
+		if pt.Adapter == "fake" {
+			t.Errorf("the fake host was probed: %v", pt)
+		}
 	}
 }

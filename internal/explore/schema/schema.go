@@ -100,6 +100,11 @@ func RenderSchema(s Schema) string {
 		typ := string(f.Type)
 		if f.Repeated {
 			typ = "array of " + typ + "s"
+		} else if f.Type == TypeString {
+			// A bare "string" beside "array of strings" fields reads as loose shape: an explorer with
+			// several points of evidence returns a list, which ValidateResponse rejects and the explorer
+			// is dropped. Say it is one string.
+			typ = "one string, not a list"
 		}
 		req := "required"
 		if !f.Required {

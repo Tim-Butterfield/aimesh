@@ -28,11 +28,11 @@ type Finding struct {
 	Summary     string   `json:"summary"`
 	Disposition string   `json:"disposition"`
 	Sources     []string `json:"sources,omitempty"`
-	// Applyable is present and false only when the write-path rule refused the finding (see
+	// Applyable is present and false only when a write rule refused the finding (see
 	// review.Decision.Applyable). Absence does not mean anything was written; see Disposition.
 	Applyable *bool `json:"applyable,omitempty"`
 	// ApplyRefusalReason is the refusal's machine code ("authority_only" |
-	// "no_workspace_evidence" | "protected_path").
+	// "no_workspace_evidence" | "protected_path" | "report_only_lane").
 	ApplyRefusalReason string `json:"applyRefusalReason,omitempty"`
 	// SupportingSeats, AgreementCount and DissentingSeats are the host-computed panel provenance.
 	// They are absent for a finding not from the blind panel.
@@ -49,6 +49,11 @@ type Finding struct {
 	// Grounding is the non-executing citation check for this finding. It says whether the pointer
 	// resolves, not whether the finding is true, and is not a disposition.
 	Grounding *review.CitationGrounding `json:"grounding,omitempty"`
+	// Remediation is what the write path produced for this finding: `fix`, `marker` or `none` (see
+	// review.Decision). Absent when it was not offered a write, as on a report run.
+	Remediation string `json:"remediation,omitempty"`
+	// AlsoReported lists titles of other findings merged into this one at the same location.
+	AlsoReported []string `json:"alsoReported,omitempty"`
 }
 
 // PanelSeat is one seat of the executed roster: every requested seat appears in requested order,
@@ -84,7 +89,7 @@ type IdentityCaveat struct {
 // projected, so an unreviewed file is distinguishable from one that does not exist.
 type Withheld struct {
 	Path string `json:"path"`
-	// Reason is meshcore's machine code (e.g. "workspace_hardlink_denied").
+	// Reason is internal/workspace's machine reason code (e.g. "workspace_hardlink_denied").
 	Reason string `json:"reason"`
 	Rule   string `json:"rule,omitempty"`
 	Detail string `json:"detail,omitempty"`
@@ -126,7 +131,8 @@ type Counts struct {
 	// Withheld is how many files a containment rule kept out of the reviewed set.
 	Withheld int `json:"withheld"`
 	// PanelSeats is how many seats the panel requested and PanelSeatsCompleted how many produced a
-	// valid result; they differ only on a halted run.
+	// valid result; they differ on a halted run and on a partial panel, where a seat was lost to
+	// capacity (see partialPanel).
 	PanelSeats          int `json:"panelSeats"`
 	PanelSeatsCompleted int `json:"panelSeatsCompleted"`
 	// Applied is how many findings the run wrote (the live tree in apply mode, the diff in patch
@@ -265,10 +271,10 @@ func Build(in Input) View {
 		var grounding *review.CitationGrounding
 		var distinctModels int
 		var independence string
-		var consensus string
+		var consensus, remediation string
 		if i < len(o.Decisions) {
 			support, agreement, dissent = o.Decisions[i].SupportingSeats, o.Decisions[i].AgreementCount, o.Decisions[i].DissentingSeats
-			consensus = o.Decisions[i].Consensus
+			consensus, remediation = o.Decisions[i].Consensus, o.Decisions[i].Remediation
 			grounding = o.Decisions[i].Grounding
 			distinctModels, independence = o.Decisions[i].DistinctModels, o.Decisions[i].AgreementIndependence
 		}
@@ -280,7 +286,7 @@ func Build(in Input) View {
 			Applyable: applyable, ApplyRefusalReason: refusal,
 			SupportingSeats: support, AgreementCount: agreement, DissentingSeats: dissent,
 			DistinctModels: distinctModels, AgreementIndependence: independence, Consensus: consensus,
-			Grounding: grounding,
+			Grounding: grounding, Remediation: remediation, AlsoReported: f.AlsoReported,
 		})
 		v.Counts.BySeverity[severity]++
 		v.Counts.ByDisposition[disposition]++

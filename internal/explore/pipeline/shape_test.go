@@ -11,13 +11,12 @@ package pipeline
 import (
 	"context"
 	"fmt"
-	"strings"
-	"testing"
-
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/model/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
+	"strings"
+	"testing"
 )
 
 // countedPanel is panelOf with EVERY adapter wrapped in the counting adapter, and a func that totals the

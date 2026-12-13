@@ -1,6 +1,6 @@
 # Contributing to aimesh
 
-Thanks for your interest. `aimesh` is a Go monorepo built around [`meshcore/`](meshcore/), a separate module joined by `go.work`, and the application itself — [`internal/review/`](internal/review/) and [`internal/explore/`](internal/explore/) behind the single [`cmd/aimesh/`](cmd/aimesh/) binary. Read [docs/architecture.md](docs/architecture.md) first; it explains the boundary that most of these rules protect.
+Thanks for your interest. `aimesh` is a Go application — [`internal/review/`](internal/review/) and [`internal/explore/`](internal/explore/) behind the single [`cmd/aimesh/`](cmd/aimesh/) binary — built on the [modelcall](https://github.com/Tim-Butterfield/modelcall) library, a separate published module. Read [docs/architecture.md](docs/architecture.md) first; it explains the boundary that most of these rules protect.
 
 ## Prerequisites
 
@@ -9,7 +9,7 @@ Thanks for your interest. `aimesh` is a Go monorepo built around [`meshcore/`](m
 
 ## Build & test
 
-Because the workspace spans several modules, a root `go build ./...` does **not** cover the nested modules. Use the workspace-aware `make` targets:
+Because the workspace spans two modules, a root `go build ./...` does **not** cover the nested `scripts/` module. Use the workspace-aware `make` targets:
 
 ```bash
 make gate         # gofmt + vet + staticcheck + build + test + race + boundary-check + both golden runs
@@ -27,7 +27,7 @@ Individual targets:
 | `make race` | the fast subset (transports, stdio pumps, the run registry) for a quick local loop |
 | `make staticcheck-all` | run the pinned staticcheck across every module (no install needed) |
 | `make fmt-check` | fail on gofmt drift (`gofmt -l` alone exits 0, so its output is what is tested) |
-| `make boundary-check` | enforce the meshcore import boundary (see below) |
+| `make boundary-check` | enforce the modelcall import boundary (see below) |
 | `make golden-run` | assert reviewmesh's behavior is unchanged against a golden fixture |
 | `make golden-run-exploremesh` | the same behavior-unchanged assertion for exploremesh |
 | `make fmt` / `make vet` | `gofmt -w .` / `go vet` across every module |
@@ -44,35 +44,37 @@ built on a laptop. A consumer verifies an archive with
 `gh attestation verify <archive> --owner Tim-Butterfield`. Only a repository admin can create or move
 a `v*` tag (a tag ruleset enforces it).
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `make gate` on every push and pull
-request and nothing else, so the Makefile stays the single definition of green; run it locally too, so
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `make gate` on every push to `main`
+and every pull request and nothing else, so the Makefile stays the single definition of green; run it locally too, so
 a red push never happens. The standard gate (`make gate`) must be green before a change lands. Both golden runs are part of it, so an intentional output change in either app means regenerating that app's baseline deliberately (`GOLDEN_UPDATE=1`), never loosening the comparison.
 
-## The meshcore boundary
+## The modelcall boundary
 
-meshcore is a headless, domain-agnostic library, and that independence is mechanically enforced by `make boundary-check`. It fails on:
+modelcall is a library meant to be published on its own, and its independence is mechanically enforced by `make boundary-check` (`scripts/boundarycheck`). It fails on:
 
-1. **reverse imports** — meshcore importing a `reviewmesh`/`exploremesh` package;
-2. **app ↔ app imports** — the two apps importing each other;
-3. **`net/http` (or any UI/HTTP) dependency** inside meshcore;
-4. **app-domain vocabulary in a meshcore exported identifier** — the denylist `review`, `reviewer`, `finding`, `remediation`, `lane`, `roster`, `explorer`, `collator`, `synthesis`, `task`, `reviewmesh`, `exploremesh` (strict on exported identifiers; warn-only in comments; report-only in test fixtures) — with narrow, per-package **protocol exemptions** for a word an external standard owns. There is one today: `task` inside `meshcore/mcp/`, because the MCP `2026-07-28` `io.modelcontextprotocol/tasks` extension names the concept. Exemptions are keyed by (package-path prefix, term), apply to both enforcing tiers, and adding one is a boundary decision — see `protocolExemptions` in `scripts/boundarycheck/main.go` and [docs/architecture.md → The meshcore boundary](docs/architecture.md#the-meshcore-boundary).
+1. **reverse imports** — modelcall importing any aimesh package;
+2. **third-party dependencies** — modelcall depending, transitively, on anything but the standard library and its own packages;
+3. **app ↔ app imports** — `internal/review` and `internal/explore` importing each other, test files included;
+4. **`net/http` (or any `net/http/*`) dependency** inside modelcall — except `modelcall/httpapi`, the HTTP adapter, which may use `net/http` as a client only (no serving identifiers, and no other modelcall package may import it);
+5. **app-domain vocabulary in a modelcall exported identifier** — the denylist `review`, `reviewer`, `finding`, `remediation`, `lane`, `roster`, `explorer`, `collator`, `synthesis`, `task`, `reviewmesh`, `exploremesh` (strict on exported identifiers; warn-only in comments of non-test files; test files skipped). A narrow, per-package **protocol exemption** may permit a word an external standard owns; there are none today. See `protocolExemptions` in `scripts/boundarycheck/main.go`;
+6. **an uncited sunset marker** — see [Sunset-path code](#sunset-path-code-is-marked-where-it-is-written).
 
 Practical rules of thumb:
 
-- Substrate logic (adapters, identity, containment, config store, doctor primitives, ACP transport, halt, audit) goes in **meshcore**, named in neutral vocabulary.
-- Domain logic (review lanes/roles/`Finding`/adjudication; explorers/collator/task) stays in the **app**.
-- When splitting a mixed component, **split-then-move**: separate the generic half in place (app stays green), *then* move only the generic half to meshcore. Never move-then-split — that lands domain vocabulary in meshcore and fails the check.
+- Model invocation and identity judgement (adapters, recipes, the `Call`/`Result` contract) go in **modelcall**, named in neutral vocabulary, with no aimesh names or policy.
+- aimesh's substrate (containment, path confinement, the MCP and ACP servers, configuration, doctor, the halt taxonomy, audit, its identity seat policy) lives in the root module's `internal/` packages.
+- Domain logic (review lanes/roles/`Finding`/adjudication; explorers/collator/task) stays in its **app**.
 
 ## Repository layout
 
 ```
 cmd/aimesh/        the single binary (root module)
-internal/review/   review domain (root module)  — imports meshcore
-internal/explore/  explore domain (root module) — imports meshcore
-meshcore/          library (own go.mod)         — imports neither domain
+internal/review/   review domain (root module)  — imports modelcall and internal/*
+internal/explore/  explore domain (root module) — imports modelcall and internal/*
+internal/…         shared substrate + root CLI (root module)
 scripts/           repo tooling (own go.mod)    — boundarycheck; stdlib only
 docs/              cross-cutting docs, schemas, diagrams
-testdata/          fixtures shared by meshcore + the domain tests
+testdata/          fixtures for the root module's tests
 ```
 
 Add a new workspace module by creating its `go.mod` and adding a `use ./<dir>` line to `go.work`.
@@ -85,19 +87,17 @@ module's imports as if the workspace did not exist. Two consequences to respect:
 - **Every module declares its own dependencies.** A module that imports a package must `require` it
   even when a sibling already does; the workspace will happily build without the declaration, hiding
   the gap until someone consumes the module on its own.
-- **The apps `replace` meshcore to `../meshcore`.** The module is unpublished, so tidy would otherwise
-  try to fetch `github.com/Tim-Butterfield/aimesh` and fail. The `replace` is ignored in workspace mode
-  (go.work wins), so it changes nothing about the normal build.
+- **modelcall and modelteam are published modules.** The root module requires released versions of
+  `github.com/Tim-Butterfield/modelcall` and `github.com/Tim-Butterfield/modelteam`; there is no
+  `replace`. To try aimesh against an unreleased checkout of either, point a workspace file outside version control at it (see
+  [AGENTS.md → Adding a model adapter](AGENTS.md#task-adding-a-model-adapter)) rather than editing
+  `go.mod`.
 
 Together these keep each module independently buildable. Verify with the workspace turned off:
 
 ```bash
-( cd meshcore && GOWORK=off go build ./... && GOWORK=off go mod tidy )   # and likewise per module
+GOWORK=off go vet ./... && GOWORK=off go test ./...   # and likewise per module
 ```
-
-If meshcore is ever published as a module of its own, drop the `replace` line and pin a real version.
-Until then `go install github.com/Tim-Butterfield/aimesh/cmd/aimesh@latest` cannot work (a module with a
-`replace` directive is refused by that form); install from a clone with `go install ./cmd/aimesh`.
 
 ## Tests
 
@@ -108,12 +108,12 @@ Until then `go install github.com/Tim-Butterfield/aimesh/cmd/aimesh@latest` cann
 
 ## Adding an adapter
 
-The most common contribution is support for a new model CLI. Adapters live in `meshcore/model/<name>` and implement the `model.Adapter` contract (atomic verbs only — CLI flags never leak past the adapter). See **[docs/adapters.md](docs/adapters.md)** for the full step-by-step, the required fake-binary test scenarios, and how to register the adapter so it becomes selectable in reviewmesh lanes and exploremesh rosters.
+The most common contribution is support for a new model CLI. Adapters live in the [modelcall](https://github.com/Tim-Butterfield/modelcall) repository: for a straightforward CLI that is one `Recipe` in its `shell/recipes.go`; every adapter implements the `modelcall.Adapter` contract and ends each call with `modelcall.Finish` (CLI flags never leak past the adapter). See [modelcall README → Custom adapters](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md#custom-adapters). aimesh then picks the adapter up from a modelcall release with no code change — see [AGENTS.md → Adding a model adapter](AGENTS.md#task-adding-a-model-adapter) and **[docs/adapters.md](docs/adapters.md)** for taking the release and making the adapter selectable in reviewmesh lanes and exploremesh rosters.
 
 ## Coding conventions
 
 - Match the surrounding code's style, naming, and comment density.
-- Keep meshcore's exported API minimal and documented — it is treated as a contract.
+- Keep modelcall's exported API minimal and documented — it is treated as a contract.
 - `gofmt` (`make fmt`) and `go vet` (`make vet`) should be clean.
 
 ### Sunset-path code is marked where it is written

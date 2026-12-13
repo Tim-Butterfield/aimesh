@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // A bad --root fails the launch with a usage exit and a message naming the problem.

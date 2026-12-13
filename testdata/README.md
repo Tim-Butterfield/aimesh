@@ -1,45 +1,23 @@
-# aimesh — Test fixtures (specification)
+# aimesh — Test fixtures
 
-> Fixtures and golden files used by the tests described in [../CONTRIBUTING.md → Tests](../CONTRIBUTING.md#tests). They are **data, not code**. JSON payload fixtures validate against the schemas in [docs/schema/](../docs/schema/). This directory is **shared by meshcore and reviewmesh tests** (it lives at the repo root, not inside either module). This file specifies the tree; representative fixtures are committed here, and the remaining directories are populated during implementation.
+> Golden files for the end-to-end comparisons described in [../CONTRIBUTING.md → Tests](../CONTRIBUTING.md#tests). They are **data, not code**: each golden run executes a fixed, fake-adapter run and compares what it writes against these files. JSON fixtures validate against the schemas in [docs/schema/](../docs/schema/). Adapter fixtures (captured CLI output and the identity each should judge to) live with the adapters, in the [modelcall](https://github.com/Tim-Butterfield/modelcall) repository.
 
 ```
 testdata/
-  acp/                sanitized real-ACP-host transcript fixtures (see acp/README.md)
-    sanitized-transcript.example.jsonl   illustrative sanitized lifecycle transcript
-  adapters/           captured/sanitized samples + fake-binary fixtures per adapter
-    agy/  claude/  codex/  devin/
-  call-status/        normalized CallStatus samples
-    success.json
-    identity-mismatch.json
-  golden-run/         expected run-directory artifacts for the E2E golden comparison (`make golden-run`)
+  golden-run/              expected review run artifacts (`make golden-run`)
     call-status.json
     resolved-plan.json
     review-summary.md
     run-state.json
     summary.txt
-  reviewer-output/    reviewer JSON responses (valid + adversarial)
-    valid-findings.json
-    empty-approve.json
-    malformed-findings.json
-    schema-invalid.json
-    duplicate-findings.json
-    reraise-rejected.json
-  workspaces/         input trees for workspace/E2E tests
-    simple/           a small clean tree to review
-    mutation/         a tree whose fake reviewer mutates the copy (drives M5)
+  golden-run-exploremesh/  expected exploration run artifacts (`make golden-run-exploremesh`)
 ```
 
 ## What each fixture exercises
 
-- **reviewer-output/** — the reviewer parser + adjudicator: a normal result, a clean approve, unparseable JSON (→ Class G), schema-invalid JSON (→ Class G), duplicates (→ dedup by fingerprint), and a re-raise of a previously-rejected finding (→ addressed-context honored). See [docs/prompts.md → Golden fixture expectations](../docs/prompts.md#golden-fixture-expectations).
-- **call-status/** — identity verification: `success.json` verifies; `identity-mismatch.json` drives Class E (a proven STRONG-evidence mismatch; not retried — unknown/weak self-report is a pass-with-caveat).
-- **workspaces/** — `simple/` for report/patch/apply E2E via a fake adapter; `mutation/` for the containment M5 path.
-- **adapters/** — fake binaries/scripts implementing each adapter's recipe shape ([docs/adapters.md](../docs/adapters.md)) plus, once captured, sanitized real-CLI samples (the `needs_authenticated_capture` items).
-- **golden-run/** — the expected run-directory artifacts (`call-status.json`, `resolved-plan.json`, `review-summary.md`, `run-state.json`, `summary.txt`) for the end-to-end golden comparison run by `make golden-run`; see the run-artifact layout described in [docs/security.md](../docs/security.md) (the `audit` run-directory paragraph) and the schemas in [docs/schema/](../docs/schema/).
-- **acp/** — sanitized real-ACP-host transcripts for verify-on-provision ([docs/acp.md](../docs/acp.md)). Reference material, **not** a default-test gate; raw captures are never committed (they stay under `tmp/`). See [acp/README.md](acp/README.md).
+- **golden-run/** — the review run directory: the resolved plan, a call's `call-status.json`, `run-state.json`, the review summary and the printed summary. See the run-directory layout in [docs/security.md](../docs/security.md) (the `audit` run-directory paragraph) and the schemas in [docs/schema/](../docs/schema/).
+- **golden-run-exploremesh/** — the exploration run directory for the `map` and `shortlist` modes: task, formulation, rounds, call envelopes, synthesis, manifest, and for `shortlist` the merge ledgers, mediations, confirmation and decision.
 
-## Fixture conventions
+## Updating
 
-- JSON fixtures are formatted (2-space) and must validate against their schema — validated by `make test-all` (there is no CI; this is enforced locally and by anyone running the standard gate).
-- A fixture intended to be invalid (e.g. `malformed-findings.json`, `schema-invalid.json`) documents *why* in a top-of-file comment where the format allows, or in this README otherwise (`malformed-findings.json` is deliberately not valid JSON, so its rationale lives here: it is truncated mid-object to exercise the unparseable path).
-- Captured real-CLI samples are **sanitized** (no secrets, no private code) before commit.
+An intentional change to a run's output means regenerating that app's golden files deliberately (`GOLDEN_UPDATE=1 make golden-run` or `GOLDEN_UPDATE=1 make golden-run-exploremesh`) and reviewing the diff, never loosening the comparison.

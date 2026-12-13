@@ -7,9 +7,12 @@ package run
 //
 // Grounding is only a label. It never invalidates, drops or reorders a finding or changes its
 // severity or state, because a reviewer that cited the wrong file may still have found a real defect.
-// It reads only files the run already read, so it always runs.
+// It reads only files the run showed its reviewers, so it always runs; a citation of any other file is
+// labelled without reading it.
 
 import (
+	"errors"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -30,6 +33,22 @@ var symbolPattern = regexp.MustCompile(`^[\p{L}_$][\p{L}\p{N}_$.:<>\-]{0,127}$`)
 // lineRefPattern extracts the integers from a location, so forms such as 42, 42-58, L42 and 42:10 all
 // yield line numbers.
 var lineRefPattern = regexp.MustCompile(`\d+`)
+
+// lineLocationPattern matches a location that is only a line reference (42, L42, L42-L58, 42:10,
+// line 42), which is checked as lines even where it is also identifier-shaped.
+var lineLocationPattern = regexp.MustCompile(`^(?:(?i:l|line)\s*)?\d+(?:\s*[-–:,]\s*(?:(?i:l|line)\s*)?\d+)*$`)
+
+// lineFragmentPattern matches an explicit line reference inside wordier text (`line 42`, `lines
+// 10-20`, `L42`), which is checked as lines. Other digits in prose (`HTTP 404`) are not line numbers.
+var lineFragmentPattern = regexp.MustCompile(`(?:^|[^\p{L}\p{N}_$])(?:(?i:lines?)\s*|L)(\d+)(?:\s*[-–]\s*(?:(?i:lines?)\s*|L)?(\d+))?(?:[^\p{L}\p{N}_$]|$)`)
+
+// columnPattern matches the column of a line:column reference (the `:10` of `42:10`), which is not a
+// line number.
+var columnPattern = regexp.MustCompile(`(\d)\s*:\s*\d+`)
+
+// symbolLinePattern matches `symbol:42` (optionally `symbol:42:10`): a named identifier and the line
+// it is on, each checked on its own.
+var symbolLinePattern = regexp.MustCompile(`^([\p{L}_$][\p{L}\p{N}_$.<>\-]{0,127}):(\d+)(?::\d+)?$`)
 
 // Grounding statuses.
 const (
@@ -56,8 +75,9 @@ const GroundingNote = "Grounding checks only that a finding points at something 
 
 // groundFindings labels each finding in the final adjudication with its citation grounding and returns
 // the run-level tally. It writes only Decision.Grounding, and stops at the shorter of Findings and
-// Decisions rather than panicking on a mismatch.
-func groundFindings(workspaceRoot string, adj *adjudication.Result) *review.GroundingSummary {
+// Decisions rather than panicking on a mismatch. A non-nil shown limits reading to the files the run
+// showed its reviewers; nil reads any cited file under the root.
+func groundFindings(workspaceRoot string, adj *adjudication.Result, shown map[string]bool) *review.GroundingSummary {
 	root := strings.TrimSpace(workspaceRoot)
 	if root == "" {
 		// With no workspace there is nothing to check against.
@@ -70,7 +90,7 @@ func groundFindings(workspaceRoot string, adj *adjudication.Result) *review.Grou
 		if i >= len(adj.Decisions) {
 			break
 		}
-		g := groundOne(root, adj.Findings[i], files)
+		g := groundOne(root, adj.Findings[i], files, shown)
 		adj.Decisions[i].Grounding = &g
 		rep.ByStatus[g.Status]++
 		switch g.Status {
@@ -95,7 +115,7 @@ type groundedFile struct {
 }
 
 // groundOne evaluates a single finding's citation.
-func groundOne(root string, f review.Finding, cache map[string]*groundedFile) review.CitationGrounding {
+func groundOne(root string, f review.Finding, cache map[string]*groundedFile, shown map[string]bool) review.CitationGrounding {
 	file := strings.TrimSpace(f.File)
 	loc := strings.TrimSpace(f.Location)
 	if file == "" {
@@ -105,6 +125,13 @@ func groundOne(root string, f review.Finding, cache map[string]*groundedFile) re
 		}
 	}
 	g := review.CitationGrounding{File: file, Location: loc}
+	// A file the reviewers were not shown is not read: its contents, size or existence would otherwise
+	// be disclosed through the label.
+	if shown != nil && !shown[filepath.ToSlash(file)] {
+		g.Status = GroundedUnreadable
+		g.Detail = "the cited file was not among the files shown to the reviewers, so it was not read"
+		return g
+	}
 	gf, ok := cache[file]
 	if !ok {
 		gf = readForGrounding(root, file)
@@ -126,9 +153,28 @@ func groundOne(root string, f review.Finding, cache map[string]*groundedFile) re
 		g.Detail = "the cited file exists; the finding names no location within it"
 		return g
 	}
-	// A location with digits is a line reference unless the whole location is identifier-shaped:
-	// `parse42` is a symbol, while `L42` and `42-58` are lines.
-	if lines := lineNumbers(loc); len(lines) > 0 && !looksLikeSymbol(loc) {
+	// `symbol:42` names an identifier and its line; both must hold. A prefix that is the cited file's
+	// own name (`main.go:42`) is not a symbol, so only the line is checked.
+	if m := symbolLinePattern.FindStringSubmatch(loc); m != nil && !lineLocationPattern.MatchString(loc) {
+		sym := m[1]
+		line, _ := strconv.Atoi(m[2])
+		if line > gf.lines {
+			g.Status = GroundedLineOutOfRange
+			g.Detail = "the cited line " + m[2] + " is past the end of the file, which has " + strconv.Itoa(gf.lines) + " line(s)"
+			return g
+		}
+		if sym != filepath.Base(filepath.FromSlash(file)) && !strings.Contains(gf.body, sym) {
+			g.Status = GroundedSymbolAbsent
+			g.Detail = "the named symbol does not appear anywhere in the cited file"
+			return g
+		}
+		g.Status = GroundedOK
+		g.Detail = "the cited file exists, contains the named symbol and is long enough to contain the cited line"
+		return g
+	}
+	// A location that is only a line reference (`L42`, `42-58`) is checked as lines, and so is an
+	// explicit `line 42` fragment inside prose; any other digit is not a line number.
+	if lines := lineReference(loc); len(lines) > 0 {
 		high := lines[len(lines)-1]
 		if high > gf.lines {
 			g.Status = GroundedLineOutOfRange
@@ -157,24 +203,45 @@ func groundOne(root string, f review.Finding, cache map[string]*groundedFile) re
 // readForGrounding reads one file through rootfile. A missing or escaping path yields lines -1, which
 // is distinct from an unreadable file.
 func readForGrounding(root, rel string) *groundedFile {
-	b, err := rootfile.ReadUnder(root, rel)
+	b, err := rootfile.ReadUnderLimit(root, rel, maxGroundedFileBytes)
+	if errors.Is(err, rootfile.ErrTooLarge) {
+		return &groundedFile{err: true}
+	}
 	if err != nil {
 		// Missing and escaping paths both mean the citation names no file in this tree.
 		return &groundedFile{lines: -1}
 	}
-	if len(b) > maxGroundedFileBytes {
-		return &groundedFile{err: true}
-	}
 	body := string(b)
-	// Newlines plus one counts a last line without a trailing newline and treats an empty file as one
-	// line.
-	return &groundedFile{lines: strings.Count(body, "\n") + 1, body: body}
+	// A trailing newline ends the last line rather than starting another; an empty file is one line.
+	lines := strings.Count(body, "\n")
+	if body == "" || !strings.HasSuffix(body, "\n") {
+		lines++
+	}
+	return &groundedFile{lines: lines, body: body}
 }
 
-// lineNumbers pulls the integers out of a location, in order.
+// lineReference returns the line numbers a location cites, in order: every number of a location that
+// is only a line reference, or the numbers of the first explicit line fragment in a wordier one. It
+// returns nil when the location cites no line.
+func lineReference(loc string) []int {
+	if lineLocationPattern.MatchString(loc) {
+		return lineNumbers(loc)
+	}
+	if looksLikeSymbol(loc) {
+		return nil
+	}
+	m := lineFragmentPattern.FindStringSubmatch(loc)
+	if m == nil {
+		return nil
+	}
+	return lineNumbers(m[1] + " " + m[2])
+}
+
+// lineNumbers pulls the line numbers out of a location, in order; the column of a line:column
+// reference is dropped.
 func lineNumbers(loc string) []int {
 	var out []int
-	for _, m := range lineRefPattern.FindAllString(loc, 8) {
+	for _, m := range lineRefPattern.FindAllString(columnPattern.ReplaceAllString(loc, "$1"), 8) {
 		n, err := strconv.Atoi(m)
 		if err == nil && n > 0 {
 			out = append(out, n)

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // DefaultTurnTimeout is the wall-clock budget for one run when the operator names none.
@@ -45,7 +45,7 @@ func Register(fs *flag.FlagSet, defaultWait int) *Shared {
 		WaitSeconds: fs.Int("wait-seconds", defaultWait,
 			"default inline wait before a run is handed back as {runId, state:\"running\"} (a caller may override it per call, up to the maximum)"),
 		TurnTimeout: fs.Duration("turn-timeout", DefaultTurnTimeout,
-			"total wall-clock budget for one run"),
+			"total wall-clock budget for one run. A call's per-call limit (callTimeoutSeconds) may not exceed it"),
 		StrictSchema: fs.Bool("strict-schema", false,
 			"validate every result's structuredContent against its tool's declared outputSchema BEFORE sending it, and fail the call loudly on a violation instead of shipping a non-conforming payload. Off by default because it is not free (the payload is re-marshalled and walked on every call); the same check runs in the build for every result shape the tests construct. Also settable with "+proto.StrictSchemaEnv+"=1"),
 	}
@@ -63,6 +63,17 @@ func (s *Shared) Era(errw io.Writer, prefix string) (proto.ProtocolMode, bool) {
 		fmt.Fprintf(errw, "%s: --protocol legacy: this process is a pre-2026-07-28 MCP server. `server/discover` answers method-not-found and no modern request is served, so a dual-era host falls back to the `initialize` handshake. This is a compatibility fallback, not a conformant 2026-07-28 deployment; the `doctor` tool reports it.\n", prefix)
 	}
 	return era, true
+}
+
+// ValidFraming validates --framing, reporting an unrecognized value on errw. An unknown value is
+// refused rather than served as newline framing. prefix names the command in messages.
+func (s *Shared) ValidFraming(errw io.Writer, prefix string) bool {
+	switch *s.Framing {
+	case "", proto.FramingNewline, proto.FramingContentLength:
+		return true
+	}
+	fmt.Fprintf(errw, "%s: unknown --framing %q (want %s or %s)\n", prefix, *s.Framing, proto.FramingNewline, proto.FramingContentLength)
+	return false
 }
 
 // Strict combines the flag with its environment form, which reaches hosts that can set a server's

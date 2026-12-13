@@ -24,8 +24,8 @@ type RemediationResult struct {
 // exactly wantFile with a non-empty anchor and a different replacement, so a fix cannot touch another
 // file or inject unanchored text.
 //
-// NoEdit, or an empty edits list, is valid: the model may decline, and the caller falls back to the
-// review marker.
+// NoEdit, or an empty edits list, is valid: the model may decline, and the caller then writes nothing
+// for that finding and records it as skipped (remediation_declined).
 func ParseRemediationResult(b []byte, wantFile string) (RemediationResult, error) {
 	var r RemediationResult
 	if err := json.Unmarshal(b, &r); err != nil {

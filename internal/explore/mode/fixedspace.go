@@ -38,7 +38,8 @@ type FixedSpaceView struct {
 }
 
 // FixedSpaceContract is a fixed-space mode's terminal behavior, set in ModeSpec.FixedSpace. A mode sets
-// exactly one of Collator, Canonicalizing and FixedSpace.
+// exactly one of Collator, Canonicalizing and FixedSpace. An Aggregate or Collate error halts the run; a
+// CollatorPrompt or ParseNarrative error leaves it complete with the narrative marked unavailable.
 type FixedSpaceContract interface {
 	// Aggregate computes the mode's view and claims from the blind round-1 envelopes, before the collator
 	// runs.

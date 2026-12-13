@@ -6,9 +6,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // TestReadBounded_RefusesSymlinkInsideTheCopy checks that the remediation read goes through a handle
@@ -73,6 +74,16 @@ func TestReadBounded_ReadsAndTruncates(t *testing.T) {
 	if err != nil || !truncated || len(content) != remediationMaxBytes {
 		t.Fatalf("readBounded(big) = (%d bytes, %v, %v), want %d bytes truncated", len(content), truncated, err, remediationMaxBytes)
 	}
+	// A multi-byte character straddling the cap is dropped whole, never split.
+	straddle := strings.Repeat("x", remediationMaxBytes-1) + "é" + "tail"
+	if err := os.WriteFile(filepath.Join(copyRoot, "utf8.go"), []byte(straddle), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	content, truncated, err = readBounded(copyRoot, "utf8.go")
+	if err != nil || !truncated || !utf8.ValidString(content) || len(content) != remediationMaxBytes-1 {
+		t.Fatalf("readBounded(utf8) = (%d bytes, valid=%v, %v, %v), want %d valid bytes truncated",
+			len(content), utf8.ValidString(content), truncated, err, remediationMaxBytes-1)
+	}
 }
 
 // A7 — a withheld file is deduped but never dropped: the same file is withheld again on every
@@ -90,9 +101,9 @@ func TestAppendWithheld_DedupesButKeepsDistinctFacts(t *testing.T) {
 	}
 }
 
-// withheldFrom carries meshcore's typed caveat through verbatim — the reason code a consumer
-// branches on is meshcore's own, never re-derived here.
-func TestWithheldFrom_CarriesTheMeshcoreReasonVerbatim(t *testing.T) {
+// withheldFrom carries internal/workspace's typed caveat through verbatim — the reason code a consumer
+// branches on is internal/workspace's own, never re-derived here.
+func TestWithheldFrom_CarriesTheWorkspaceReasonVerbatim(t *testing.T) {
 	got := withheldFrom(stageCopy, []workspace.Caveat{{
 		Path: "vendor/x.go", Reason: workspace.ReasonHardlink, Rule: "the rule", Detail: "link count 2",
 	}})

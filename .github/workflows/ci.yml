@@ -27,7 +27,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: |
             go.sum
-            meshcore/go.sum
 
       - name: Standard gate (fmt, vet, staticcheck, build, test, race, boundary, both golden runs)
         run: make gate

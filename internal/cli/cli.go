@@ -12,9 +12,9 @@ import (
 	"os"
 
 	explorecli "github.com/Tim-Butterfield/aimesh/internal/explore/surface/cli"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	reviewcli "github.com/Tim-Butterfield/aimesh/internal/review/surface/cli"
 	"github.com/Tim-Butterfield/aimesh/internal/review/version"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 const usage = `aimesh — provider-diverse, governed AI review and exploration.

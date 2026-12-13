@@ -15,15 +15,20 @@ type ExplorerIdentity struct {
 }
 
 // IdentityStatus is how well a response's model identity was verified. It is recorded and reported but
-// never used to include or exclude a response. See docs/model-identity.md.
+// never used to include or exclude a response; a proven mismatch halts the run instead. See
+// docs/model-identity.md.
 type IdentityStatus string
 
-// Identity statuses.
+// Identity statuses, the wire values of package identity.
 const (
 	IdentityVerified     IdentityStatus = "verified"
 	IdentitySelfReported IdentityStatus = "self_reported"
 	IdentityUnknown      IdentityStatus = "unknown"
 	IdentityMismatch     IdentityStatus = "mismatch"
+	IdentityObserved     IdentityStatus = "observed"
+	IdentityAmbiguous    IdentityStatus = "ambiguous"
+	IdentityAccepted     IdentityStatus = "accepted"
+	IdentityReported     IdentityStatus = "reported"
 )
 
 // IsWeak reports whether s is anything other than IdentityVerified. It only controls caveat text.

@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
 	runmgr "github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // A completed apply that refused a finding for a protected path exits 7, since the exit code is the

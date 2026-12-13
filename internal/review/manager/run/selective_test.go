@@ -2,14 +2,18 @@ package run
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/schema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // SELECTIVE APPLY, in the one governed write path every surface reaches. The MUTATION each test would
@@ -214,6 +218,124 @@ func TestSelect_PatchModeIsNarrowedToo(t *testing.T) {
 		if f == "sample.go" {
 			t.Fatal("the diff contains a file whose finding was not selected")
 		}
+	}
+}
+
+// twoFileReviewer is a reviewer that reports one finding against main.go and one against other.go. It
+// is registered as "fake", so the fake profile's deterministic host adjudicates and marks.
+type twoFileReviewer struct{}
+
+func (twoFileReviewer) Name() string              { return "fake" }
+func (twoFileReviewer) Available() (bool, string) { return true, "two-file reviewer (test)" }
+func (twoFileReviewer) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[`+
+		`{"id":"F-1","kind":"fail","severity":"high","title":"main issue","file":"main.go","location":"1","source":"reviewer"},`+
+		`{"id":"F-2","kind":"fail","severity":"high","title":"other issue","file":"other.go","location":"1","source":"reviewer"}]}`,
+		calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
+}
+
+func twoFileRun(t *testing.T) (*Manager, string) {
+	t.Helper()
+	m := newManager(t, fake.Valid)
+	m.Adapters["fake"] = twoFileReviewer{}
+	one := 1
+	m.Cfg.Review.MaxOuterCycles = &one
+	ws, _ := makeWorkspace(t)
+	mustWrite(t, filepath.Join(ws, "other.go"), "package main\n\nfunc other() {}\n")
+	return m, ws
+}
+
+// TestSelect_FullCycleRecordsTheUnselectedFinding: a finding the selection left out of a full apply
+// cycle is not left in the provisional state; it is reported, with nothing written for it.
+// MUTATION: drop the post-write settlement of offered-but-unwritten decisions in handleMode.
+func TestSelect_FullCycleRecordsTheUnselectedFinding(t *testing.T) {
+	m, ws := twoFileRun(t)
+	rep, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
+	if err != nil || len(rep.Findings) != 2 {
+		t.Fatalf("report: %v, findings %+v", err, rep.Findings)
+	}
+	var pick review.Finding
+	for _, f := range rep.Findings {
+		if f.File == "main.go" {
+			pick = f
+		}
+	}
+	beforeOther := read(t, filepath.Join(ws, "other.go"))
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Select: []string{fingerprintOf(pick)}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if got := read(t, filepath.Join(ws, "other.go")); got != beforeOther {
+		t.Fatalf("the unselected finding was written:\n%s", got)
+	}
+	seen := 0
+	for i, f := range out.Findings {
+		d := out.Decisions[i]
+		switch f.File {
+		case "main.go":
+			seen++
+			if d.State != review.StateApplied {
+				t.Errorf("selected finding state = %q, want applied", d.State)
+			}
+		case "other.go":
+			seen++
+			if d.State != review.StateReportedValid || d.Remediation != review.RemediationNone {
+				t.Errorf("unselected finding = state %q remediation %q, want reported_valid with nothing written", d.State, d.Remediation)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("want both findings on the outcome, got %+v", out.Findings)
+	}
+}
+
+// TestApply_ReceiptRowsJoinTheReportedFindings: a full cycle renumbers its findings after the write
+// window, so the receipt and journal carry each finding's fingerprint, and every row joins the
+// finding the run reports.
+// MUTATION: leave Fingerprint unset on receipt rows.
+func TestApply_ReceiptRowsJoinTheReportedFindings(t *testing.T) {
+	m, ws := twoFileRun(t)
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	reported := map[string]review.DecisionState{}
+	for i, f := range out.Findings {
+		reported[fingerprintOf(f)] = out.Decisions[i].State
+	}
+	r := readReceipt(t, out.RunDir)
+	if len(r.Applied) != 2 {
+		t.Fatalf("receipt.applied = %+v, want both findings", r.Applied)
+	}
+	for _, row := range r.Applied {
+		if st, ok := reported[row.Fingerprint]; !ok || st != review.StateApplied {
+			t.Errorf("receipt row %+v joins no applied finding on the outcome (%v)", row, reported)
+		}
+	}
+	for _, h := range r.Intended {
+		if _, ok := reported[h.Fingerprint]; !ok {
+			t.Errorf("journaled hunk %+v joins no reported finding", h)
+		}
+	}
+}
+
+// TestSelect_RefusedWhenTheEffectiveModeIsReport: a surface ceiling that resolves apply down to report
+// would drop a selection unseen, so the run refuses it before any run work.
+// MUTATION: delete the effective-mode select check in RunContext.
+func TestSelect_RefusedWhenTheEffectiveModeIsReport(t *testing.T) {
+	m, ws := twoFileRun(t)
+	m.Cfg.Surfaces.DefaultModeBySurface = map[string]string{"cli": string(review.ModeReport)}
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Select: []string{"sha1:anything"}})
+	if fault.ReasonOf(err) != ReasonSelectWithoutWrite {
+		t.Fatalf("reasonCode = %q, want %q (err=%v)", fault.ReasonOf(err), ReasonSelectWithoutWrite, err)
+	}
+	if out.RunDir != "" {
+		t.Errorf("the refusal must precede any run work, got runDir %q", out.RunDir)
+	}
+	// Without a selection the same request runs as a report.
+	if _, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli"}); err != nil {
+		t.Fatalf("the downgraded run without select: %v", err)
 	}
 }
 

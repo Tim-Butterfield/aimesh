@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 )
 
@@ -17,6 +18,22 @@ import (
 // so the tests exercise that same shell rather than a synthetic stub.
 func shellOK() string   { return "exit 0" }
 func shellFail() string { return "exit 3" }
+
+// TestVerifyCommand_TimeoutEndsDescendants: a descendant that keeps the output pipe open must not
+// hold the run past the command's timeout.
+func TestVerifyCommand_TimeoutEndsDescendants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell pipeline")
+	}
+	started := time.Now()
+	res := runVerifyCommand(context.Background(), t.TempDir(), "sleep 30 | cat", 200*time.Millisecond)
+	if el := time.Since(started); el > 10*time.Second {
+		t.Fatalf("the command ran %v past a 200ms timeout", el)
+	}
+	if !res.TimedOut {
+		t.Errorf("result = %+v, want TimedOut", res)
+	}
+}
 
 func verifyDir(t *testing.T) string {
 	t.Helper()
@@ -155,6 +172,64 @@ func TestVerify_OutputIsBoundedAndTheTailIsKept(t *testing.T) {
 	}
 }
 
+// TestTailBuffer_HoldsOnlyTheBound: the capture never holds more than the bound, however much is
+// written, so a command that prints without end cannot grow the run's memory.
+// MUTATION: buffer every write and clip only in String.
+func TestTailBuffer_HoldsOnlyTheBound(t *testing.T) {
+	tb := &tailBuffer{max: 16}
+	chunk := []byte("0123456789abcdef\n")
+	for range 10000 {
+		if _, err := tb.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if len(tb.buf) > tb.max+1 {
+			t.Fatalf("the buffer holds %d bytes, past the %d bound", len(tb.buf), tb.max+1)
+		}
+	}
+	_, _ = tb.Write([]byte("TAIL"))
+	if got := tb.String(); !strings.HasSuffix(got, "TAIL") || !strings.Contains(got, "clipped") || len(got) > tb.max+len("…(earlier output clipped)\n") {
+		t.Errorf("String() = %q, want the clipped tail ending in TAIL", got)
+	}
+	small := &tailBuffer{max: 16}
+	_, _ = small.Write([]byte("short\n"))
+	if got := small.String(); got != "short" {
+		t.Errorf("String() = %q, want the whole short output unmarked", got)
+	}
+}
+
+// TestVerify_ACancelledRunIsNotABreak: a command the caller's cancellation stopped did not fail on its
+// own, so it is recorded like a timeout and the delta is not comparable rather than broken.
+// MUTATION: check only the command's own deadline.
+func TestVerify_ACancelledRunIsNotABreak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX sleep")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+	defer cancel()
+	res := runVerifyPass(ctx, verifyDir(t), []string{"sleep 30"}, time.Minute)
+	if res[0].OK || !res[0].TimedOut || res[0].ExitCode != -1 {
+		t.Fatalf("a cancelled command = %+v, want it recorded as stopped by time, not as a failure", res[0])
+	}
+	before := []review.VerificationResult{{Command: "sleep 30", OK: true}}
+	if got := verificationDelta(before, res); got != DeltaNotComparable {
+		t.Errorf("delta = %q, want %q — a cancellation broke nothing", got, DeltaNotComparable)
+	}
+}
+
+// TestVerify_ALingeringDescendantDoesNotFailAPassingCommand: a command that exits 0 but leaves a
+// background process holding its output open passed; the wait delay ends the wait, not the verdict.
+// MUTATION: treat exec.ErrWaitDelay as an unstartable command.
+func TestVerify_ALingeringDescendantDoesNotFailAPassingCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX background job")
+	}
+	res := runVerifyCommand(context.Background(), verifyDir(t), "sleep 8 & echo started; exit 0", time.Minute)
+	if !res.OK || res.Unstartable != "" || res.ExitCode != 0 {
+		t.Fatalf("result = %+v, want a pass", res)
+	}
+}
+
 // TestVerify_AnUnstartableCommandIsAHostFact, not a red suite. The distinction matters because one is
 // about the project and the other is about this machine.
 func TestVerify_AnUnstartableCommandIsAHostFact(t *testing.T) {
@@ -163,8 +238,36 @@ func TestVerify_AnUnstartableCommandIsAHostFact(t *testing.T) {
 	if r.OK {
 		t.Fatal("a command in a missing directory did not fail")
 	}
-	if r.Unstartable == "" && r.ExitCode == 0 {
-		t.Errorf("an unstartable command must be recorded as such: %+v", r)
+	if r.Unstartable == "" || r.ExitCode != -1 {
+		t.Errorf("an unstartable command must be recorded as unstartable, not as an ordinary failure: %+v", r)
+	}
+	// A host fact on either side says nothing about the change, so the delta is not comparable.
+	ok := []review.VerificationResult{{Command: shellOK(), OK: true}}
+	if got := verificationDelta(ok, res); got != DeltaNotComparable {
+		t.Errorf("unstartable after-pass: delta = %q, want %q", got, DeltaNotComparable)
+	}
+	if got := verificationDelta(res, ok); got != DeltaNotComparable {
+		t.Errorf("unstartable baseline: delta = %q, want %q", got, DeltaNotComparable)
+	}
+}
+
+// TestRunVerification_SpansEveryWindow: a later write window's baseline already carries an earlier
+// window's edits, so the run is measured from the first baseline to the last after-pass, and a break
+// the first window made still reads as broken.
+func TestRunVerification_SpansEveryWindow(t *testing.T) {
+	pass := []review.VerificationResult{{Command: "make test", OK: true}}
+	fail := []review.VerificationResult{{Command: "make test", OK: false, ExitCode: 1}}
+	first := newVerificationReport("copy-1", []string{"make test"}, pass, fail)
+	second := newVerificationReport("copy-2", []string{"make test"}, fail, fail)
+	if second.Delta != DeltaUnchangedFail {
+		t.Fatalf("fixture: the second window alone reads %q", second.Delta)
+	}
+	got := runVerification(runVerification(nil, first), second)
+	if got.Delta != DeltaBroken {
+		t.Errorf("run delta = %q, want %q", got.Delta, DeltaBroken)
+	}
+	if got.Root != "copy-2" || got.After[0].OK || !got.Before[0].OK {
+		t.Errorf("run report = %+v, want the first baseline and the last after-pass", got)
 	}
 }
 
@@ -229,6 +332,39 @@ func TestVerify_BuildOutputNeverReachesTheLiveTree(t *testing.T) {
 			t.Errorf("BUILD OUTPUT REACHED THE USER'S TREE: %s. A verification pass must never run where the commit can see it", leaked)
 		}
 	}
+}
+
+// TestVerify_TheReceiptIsDurableBeforeTheAfterPass: the after-edit pass can take minutes, so the
+// receipt of a committed write is persisted before it starts, not after.
+// MUTATION: persist the receipt after the after-edit verification.
+func TestVerify_TheReceiptIsDurableBeforeTheAfterPass(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	req := baseRequest(t, ws, review.ModeApply)
+	req.VerifyCommands = []string{shellOK()}
+	req.VerifyTimeout = time.Minute
+	sawAfterStart, receiptThen := false, false
+	req.OnEvent = func(ev audit.EventLine) {
+		if ev.EventType != "verification_after_start" {
+			return
+		}
+		sawAfterStart = true
+		_, serr := os.Stat(filepath.Join(m.ArtifactDir, ev.RunID, "remediation", "receipt.json"))
+		receiptThen = serr == nil
+	}
+	out, err := m.Remediate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	if !out.Receipt.Committed || !sawAfterStart {
+		t.Fatalf("the fixture must commit and run the after pass (committed=%v, after pass=%v)", out.Receipt.Committed, sawAfterStart)
+	}
+	if !receiptThen {
+		t.Error("the after-edit verification started before the receipt was persisted")
+	}
+	if r := readReceipt(t, out.RunDir); r.Status != "complete" || !r.Committed {
+		t.Errorf("receipt = %+v, want complete and committed", r)
+	}
+	mustExist(t, filepath.Join(out.RunDir, "remediation", "verification.json"))
 }
 
 // TestVerify_RunsBothPassesOnAnApplyAndRecordsTheDelta: the wiring, end to end.

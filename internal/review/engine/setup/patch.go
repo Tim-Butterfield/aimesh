@@ -1,10 +1,11 @@
 package setup
 
 import (
+	"encoding/json"
 	"fmt"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // The planners in this file turn already-validated choices into minimal config patches without
@@ -46,6 +47,32 @@ func (e *Engine) PlanLaneChoices(profile string, choices []LaneChoice) (config.C
 		ops = append(ops,
 			config.SetOp{Path: []string{"profiles", profile, "lanes", c.Role, "adapter"}, Value: c.Adapter},
 			config.SetOp{Path: []string{"profiles", profile, "lanes", c.Role, "model"}, Value: c.Model},
+		)
+	}
+	return config.ConfigPatch{Ops: ops}, nil
+}
+
+// PlanAddProfile returns the patch that adds `profiles.<name>` with p's content and, when modelTag is
+// non-empty, sets the `ollama-local` catalog entry's model to it. The caller checks that the target
+// file does not already define the profile.
+func (e *Engine) PlanAddProfile(name string, p config.Profile, modelTag string) (config.ConfigPatch, error) {
+	if name == "" {
+		return config.ConfigPatch{}, fault.New(fault.Usage, "a profile name is required")
+	}
+	// Round-trip through JSON so the written keys are the config schema's json names.
+	b, err := json.Marshal(p)
+	if err != nil {
+		return config.ConfigPatch{}, fault.Wrap(fault.Internal, "marshal profile", err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return config.ConfigPatch{}, fault.Wrap(fault.Internal, "marshal profile", err)
+	}
+	ops := []config.SetOp{{Path: []string{"profiles", name}, Value: v}}
+	if modelTag != "" {
+		ops = append(ops,
+			config.SetOp{Path: []string{"modelCatalog", "ollama-local", "canonicalModel"}, Value: modelTag},
+			config.SetOp{Path: []string{"modelCatalog", "ollama-local", "adapters", "ollama", "modelArg"}, Value: modelTag},
 		)
 	}
 	return config.ConfigPatch{Ops: ops}, nil

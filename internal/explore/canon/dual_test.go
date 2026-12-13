@@ -190,6 +190,44 @@ func TestCanonicalizeDual_PartialDisagreement_SplitsOnlyTheContestedMerge(t *tes
 	}
 }
 
+// TestCanonicalizeDual_SplitIDsNeverCollide: a split entity's generated ID never collides with an ID a
+// canonicalizer chose, however that ID is spelled, so model-chosen spelling cannot abort the run.
+func TestCanonicalizeDual_SplitIDsNeverCollide(t *testing.T) {
+	noms := []Nomination{
+		{Raw: "X1", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"},
+		{Raw: "X2", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+		{Raw: "Y", SourceExplorer: ex("c", "m-c"), EnvelopeRef: "envelope#2"},
+	}
+	aProp := func([]Nomination) (Proposal, error) {
+		return Proposal{Clusters: []ProposedCluster{
+			{CanonicalID: "x", Name: "X", Members: []int{0, 1}},
+			{CanonicalID: "x~y", Name: "Y", Members: []int{2}},
+		}}, nil
+	}
+	bProp := func([]Nomination) (Proposal, error) {
+		return Proposal{Clusters: []ProposedCluster{
+			{CanonicalID: "y", Name: "X1", Members: []int{0}},
+			{CanonicalID: "z", Name: "X2", Members: []int{1}},
+			{CanonicalID: "w", Name: "Y", Members: []int{2}},
+		}}, nil
+	}
+	res, err := CanonicalizeDual(context.Background(), noms,
+		fakeCanonicalizer{propose: stamp("a", aProp)}, fakeCanonicalizer{propose: stamp("b", bProp)})
+	if err != nil {
+		t.Fatalf("a split ID colliding with a chosen ID must not abort the run: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, c := range res.Clusters {
+		if seen[c.CanonicalID] {
+			t.Fatalf("duplicate canonical ID %q: %+v", c.CanonicalID, res.Clusters)
+		}
+		seen[c.CanonicalID] = true
+	}
+	if len(res.Clusters) != 3 || !seen["x~y"] {
+		t.Errorf("expected 3 entities with the unsplit x~y kept: %+v", res.Clusters)
+	}
+}
+
 // TestCanonicalizeDual_RejectsInvalidProposal: each proposal is validated for partition integrity BEFORE the
 // intersection, and the error names WHICH canonicalizer failed — intersecting around a dropped nomination would
 // hide that canonicalizer's failure behind the agreement rule.
@@ -239,5 +277,33 @@ func TestCanonicalizeDual_MergesDimensionsAndAttributesNotes(t *testing.T) {
 	}
 	if !strings.Contains(res.CoverageNotes, "canonicalizer A: A's view") || !strings.Contains(res.CoverageNotes, "canonicalizer B: B's view") {
 		t.Errorf("coverage notes must stay attributed per canonicalizer: %q", res.CoverageNotes)
+	}
+	// The structured attribution names each canonicalizer's own call and identity, not one for both.
+	by := res.CoverageNotesBy
+	if len(by) != 2 ||
+		by[0].Notes != "A's view" || by[0].By.Call != "a:canonicalize" || by[0].By.Identity != ex("a", "model-a") ||
+		by[1].Notes != "B's view" || by[1].By.Call != "b:canonicalize" || by[1].By.Identity != ex("b", "model-b") {
+		t.Errorf("coverageNotesBy = %+v, want A's and B's notes each attributed to its own call", by)
+	}
+}
+
+// A canonicalizer that wrote no notes contributes no attributed entry.
+func TestCanonicalizeDual_EmptyNotesAreNotAttributed(t *testing.T) {
+	noms := overlappingNoms()
+	withNotes := func(notes string) func([]Nomination) (Proposal, error) {
+		return func(n []Nomination) (Proposal, error) {
+			p, _ := clusterByRaw(n)
+			p.CoverageNotes = notes
+			return p, nil
+		}
+	}
+	res, err := CanonicalizeDual(context.Background(), noms,
+		fakeCanonicalizer{propose: stamp("a", withNotes("  "))},
+		fakeCanonicalizer{propose: stamp("b", withNotes("B only"))})
+	if err != nil {
+		t.Fatalf("dual canonicalization: %v", err)
+	}
+	if by := res.CoverageNotesBy; len(by) != 1 || by[0].By.Identity != ex("b", "model-b") || by[0].Notes != "B only" {
+		t.Errorf("coverageNotesBy = %+v, want only B's notes", by)
 	}
 }

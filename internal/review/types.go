@@ -3,42 +3,64 @@ package review
 import (
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
-// Generic model-operation primitives live in meshcore/core; this package re-exports them so app
-// code can refer to review.X while the substrate packages depend on core directly.
+// ModelArg is the model name a lane sends to its adapter.
+type ModelArg string
 
-type ModelArg = core.ModelArg
-type IdentityMethod = core.IdentityMethod
-type IdentityEvidence = core.IdentityEvidence
-type HaltClass = core.HaltClass
-type ArtifactDelivery = core.ArtifactDelivery
-type Edit = core.Edit
-type AdapterCaps = core.AdapterCaps
-type SurfaceCaps = core.SurfaceCaps
+// IdentityEvidence is the evidence tier recorded for a call (see package identity).
+type IdentityEvidence = identity.Tier
 
+// HaltClass and Edit are the workspace's types, re-exported for app code.
+type HaltClass = workspace.HaltClass
+type Edit = workspace.Edit
+
+// IdentityMethod is how an adapter's actual model identity is extracted.
+type IdentityMethod string
+
+// ArtifactDelivery is how a call's artifact reaches the model.
+type ArtifactDelivery string
+
+// AdapterCaps is what an adapter declares about itself.
+type AdapterCaps struct {
+	ReadOnly      string // "enforced" | "contained" | "none"
+	CanWrite      bool
+	Thinking      string // "separable" | "name_bound" | "unsupported"
+	ModelIdentity IdentityMethod
+	Artifact      ArtifactDelivery
+}
+
+// SurfaceCaps is what a host surface advertises.
+type SurfaceCaps struct {
+	WorkspaceRoot bool
+	FileRead      bool
+	FileWrite     bool
+	DiffContext   bool
+	ArtifactDir   bool
+	Interactive   bool   // can prompt the user (gates the wizard); false for ci
+	AmbientModel  string // "" if no ambient model session
+}
+
+// The identity wire vocabulary (package identity), re-exported for app code.
 const (
-	IdentityEnvelope   = core.IdentityEnvelope
-	IdentityTrace      = core.IdentityTrace
-	IdentitySelfReport = core.IdentitySelfReport
-	IdentityAmbient    = core.IdentityAmbient
+	EvidenceEnvelope      = identity.TierEnvelope
+	EvidenceTrace         = identity.TierTrace
+	EvidenceCLIStatus     = identity.TierCLIStatus
+	EvidenceInvocationTag = identity.TierInvocationTag
+	EvidenceSelfReport    = identity.TierSelfReport
+	EvidenceNone          = identity.TierNone
 
-	EvidenceEnvelope      = core.EvidenceEnvelope
-	EvidenceTrace         = core.EvidenceTrace
-	EvidenceCLIStatus     = core.EvidenceCLIStatus
-	EvidenceInvocationTag = core.EvidenceInvocationTag
-	EvidenceSelfReport    = core.EvidenceSelfReport
-	EvidenceNone          = core.EvidenceNone
-
-	VerifVerified     = core.VerifVerified
-	VerifSelfReported = core.VerifSelfReported
-	VerifUnknown      = core.VerifUnknown
-	VerifMismatch     = core.VerifMismatch
-	VerifUnverified   = core.VerifUnverified
-
-	ArtifactReadsFromDir = core.ArtifactReadsFromDir
-	ArtifactInline       = core.ArtifactInline
+	VerifVerified     = identity.StatusVerified
+	VerifSelfReported = identity.StatusSelfReported
+	VerifUnknown      = identity.StatusUnknown
+	VerifMismatch     = identity.StatusMismatch
+	VerifUnverified   = identity.StatusUnverified
+	VerifObserved     = identity.StatusObserved
+	VerifAmbiguous    = identity.StatusAmbiguous
+	VerifAccepted     = identity.StatusAccepted
+	VerifReported     = identity.StatusReported
 )
 
 // Kind classifies a finding.
@@ -91,6 +113,11 @@ const (
 	RoleReviewer         Role = "reviewer"
 	RoleCrossCheck       Role = "cross_check"
 	RoleVerifier         Role = "verifier"
+	// RoleRemediationWorker is the optional cheaper model that drafts each remediation for the
+	// author_remediator to check. When it is named, remediation runs as a lead/worker team: the worker
+	// writes the edits, the author_remediator (the lead) checks them and takes over when the worker
+	// cannot produce an acceptable fix. It never adjudicates, and a run that writes nothing skips it.
+	RoleRemediationWorker Role = "remediation_worker"
 )
 
 // Phase identifies which call in the sequence produced a result.
@@ -106,10 +133,6 @@ const (
 	// PhaseRemediate labels a remediation call: the author_remediator turns one accepted finding
 	// into an anchored Edit against its target file (patch and apply modes only).
 	PhaseRemediate Phase = "semantic_remediate"
-	// PhaseValidateAdjudicate labels a host-adjudication call made only to prove the
-	// author_remediator can run during ACP validation. It is a CallStatus.Phase label; the prompt and
-	// output use PhaseAdjudicate's schema.
-	PhaseValidateAdjudicate Phase = "validate_adjudicate"
 )
 
 // DecisionState is the disposition of a finding, fed forward as addressed context.
@@ -138,6 +161,13 @@ type Finding struct {
 	Location   string   `json:"location,omitempty"`  // line range, section, or symbol; "" if unknown
 	Source     string   `json:"source,omitempty"`    // "reviewer" | "evidence"
 	Primitive  string   `json:"primitive,omitempty"` // the primitive that produced it (e.g. "P1")
+	// Anchor is the host-computed location identity (see engine/locate): findings of one file whose
+	// locations resolve to overlapping lines share it. Never model-authored; the reviewer-result parser
+	// clears it. Empty when the location did not resolve, and then the location text is the identity.
+	Anchor string `json:"anchor,omitempty"`
+	// AlsoReported lists the titles of other findings merged into this one because they share its
+	// identity; their details are carried in Detail. Host-computed; the reviewer-result parser clears it.
+	AlsoReported []string `json:"alsoReported,omitempty"`
 }
 
 // The blind primary stage is a panel of one or more ordered seats. cross_check and verifier are
@@ -159,7 +189,7 @@ type SeatSpec struct {
 // naming the same triple twice is a configuration error rather than a doubled agreement.
 func (s SeatSpec) Identity() string { return s.Adapter + "\x00" + s.Model + "\x00" + s.Effort }
 
-// Seat identity tiers: the verification statuses of meshcore/verify, as the provenance ledger names
+// Seat identity tiers: the verification statuses of package identity, as the provenance ledger names
 // them. A tier describes a seat's support and never changes what happens to a finding (see
 // docs/model-identity.md).
 const (
@@ -169,9 +199,24 @@ const (
 )
 
 // ApplyRefusalProtectedPath is the refusal reason for a finding whose target is a protected path
-// (meshcore's non-overridable write denylist). The finding is not applied, the remaining findings
-// are, and the run is reported as not cleanly successful.
+// (internal/scope's write denylist: secrets, .git and the state directory, which nothing unlocks, and agent
+// and IDE configuration, which only an operator's --allow-protected-path waiver naming the path unlocks
+// and no request can). The finding is not
+// applied, the remaining findings are, and the run is reported as not cleanly successful.
 const ApplyRefusalProtectedPath = "protected_path"
+
+// ApplyRefusalReportOnlyLane is the refusal reason for a finding raised or recovered by a report-only
+// pass: the verifier lane, the host self-review, or the final self-critique that overturns a host
+// dismissal. Such a finding is reported and never written, by the run that raised it or by a later
+// fromRun write that replays its decision set.
+const ApplyRefusalReportOnlyLane = "report_only_lane"
+
+// Decision.Remediation values.
+const (
+	RemediationFix    = "fix"
+	RemediationMarker = "marker"
+	RemediationNone   = "none"
+)
 
 // ApplyRefusal is one finding refused because its target is a protected path. It is keyed on the
 // host-computed fingerprint rather than the model-authored Finding.ID, which a model controls and
@@ -261,13 +306,13 @@ type SeatStatus struct {
 	// reported across them, before host deduplication.
 	Rounds   int `json:"rounds"`
 	Findings int `json:"findings"`
-	// IdentityTier is the strongest identity classification observed for this seat's calls.
+	// IdentityTier is the weakest verification status among this seat's calls in the latest cycle.
 	IdentityTier string `json:"identityTier,omitempty"`
 	// ReasonCode is the machine code when the seat did not complete normally.
 	ReasonCode string `json:"reasonCode,omitempty"`
 	// Signal and Detail are this seat's own cause. The run-level Failure names only the first
 	// halting seat, and other seats may have failed for different, independently fixable reasons.
-	// Signal is the meshcore/clihint classification (folder_trust | login_required | model_invalid |
+	// Signal is the adapter-classified modelcall.Signal (folder_trust | login_required | model_invalid |
 	// update_prompt | timeout, or empty); Detail is a one-line cause. Both are empty on completion.
 	Signal string `json:"signal,omitempty"`
 	Detail string `json:"detail,omitempty"`
@@ -302,14 +347,23 @@ type Decision struct {
 	// `contested` marks a finding worth reading closely; nothing is dropped, downgraded, reordered or
 	// gated on it. Absent without a panel or when fewer than two seats completed.
 	Consensus string `json:"consensus,omitempty"`
-	// Applyable is set to false only when the write-path rule refuses the finding: an applied hunk
-	// must trace to evidence in the workspace copy, so an authority-only finding is never applied.
-	// nil means the rule did not refuse it; mode and disposition still govern writing.
+	// Applyable is set to false only when a write rule refuses the finding: an applied hunk must
+	// trace to evidence in the workspace copy, so an authority-only finding is never applied, and a
+	// finding from a report-only pass (verifier, host self-review, final self-critique) is never
+	// applied either. nil means no rule refused it; mode and disposition still govern writing. The
+	// flag is persisted with the decision set, so a fromRun write refuses the finding too.
 	Applyable *bool `json:"applyable,omitempty"`
 	// ApplyRefusalReason is the machine code for that refusal ("authority_only" |
-	// "no_workspace_evidence" | "protected_path"); empty when Applyable is nil. `protected_path` is
-	// decided by the write path itself and is the only reason that makes a run not cleanly successful.
+	// "no_workspace_evidence" | "protected_path" | "report_only_lane"); empty when Applyable is nil.
+	// `protected_path` is decided by the write path itself and is the only reason that makes a run
+	// not cleanly successful. `report_only_lane` (ApplyRefusalReportOnlyLane) marks a finding that
+	// came from a report-only pass.
 	ApplyRefusalReason string `json:"applyRefusalReason,omitempty"`
+	// Remediation is what the write path produced for a finding it was offered: `fix` (a fix is in
+	// the written tree, or in the patch on a patch run), `marker` (only the review marker comment) or
+	// `none` (nothing was written; the state and refusal fields say why). Absent for a finding the write
+	// path was not offered, including every finding of a report run.
+	Remediation string `json:"remediation,omitempty"`
 	// Grounding is the host's non-executing check of the finding's citation: whether the cited file,
 	// lines and symbol exist. It is a label only; nothing in the engine reads it back, because a
 	// finding with a wrong citation may still describe a real defect.
@@ -459,7 +513,7 @@ type CallStatus struct {
 	StderrArtifact     string           `json:"stderrArtifact,omitempty"`
 	HaltClass          *HaltClass       `json:"haltClass"`
 	ReasonCode         string           `json:"reasonCode,omitempty"` // machine code, never a sentence
-	// Signal is the meshcore/clihint classification for a failed call (folder_trust |
+	// Signal is the adapter-classified modelcall.Signal for a failed call (folder_trust |
 	// login_required | model_invalid | update_prompt | timeout); absent otherwise.
 	Signal           string    `json:"signal,omitempty"`
 	Attempts         int       `json:"attempts,omitempty"`         // reviewer attempts made; >1 means a schema-failure retry occurred
@@ -593,6 +647,10 @@ type RunOutcome struct {
 	// Applied is how many findings the write path put into the live tree (apply) or the diff
 	// (patch), summed over outer cycles, so it comes from the same place as Refusals.
 	Applied int
+	// PatchArtifacts are the run-relative patch paths of the write windows that changed something,
+	// in write order, each taken from that window's receipt. Undoing the run reverse-applies every
+	// one of them, the latest first. Empty for a report run or a write run that changed nothing.
+	PatchArtifacts []string
 	// ShownFiles are the sorted workspace-relative files shown to an applyable lane (the panel and
 	// the cross-check). The host only edits a file a reviewer saw, and a later remediation from this
 	// run (MCP `review_remediate`) enforces the same set rather than re-deriving it from disk.
@@ -608,8 +666,8 @@ type RunOutcome struct {
 	// Dissent tallies the per-finding consensus labels; nil when no finding had a describable panel.
 	// A contested finding is handled exactly like a unanimous one.
 	Dissent *DissentSummary
-	// PartialPanel is set when a capacity failure (quota, a wall clock) removed a seat and the run
-	// continued with the remaining seats. It holds a *run.PartialPanel; the type lives in the manager
+	// PartialPanel is set when a capacity failure (quota, a wall clock) removed a seat in any cycle
+	// and the run continued with the remaining seats. It holds a *run.PartialPanel; the type lives in the manager
 	// package beside the classification that produces it.
 	PartialPanel any
 	// Scope is set when the run was narrowed by explicit paths, a time window or a VCS baseline. It
@@ -620,6 +678,113 @@ type RunOutcome struct {
 	Verification *VerificationReport
 	// Shape is what the run would have done. It is set only on a dry run (Request.DryRun).
 	Shape *RunShape
+	// CallTimeoutSeconds is the per-call limit every model call of the run ran under, recorded in
+	// run-state.json.
+	CallTimeoutSeconds int
+	// RemediationTeam records remediation done by a lead/worker team: every call with its role,
+	// identity, tokens and cost, per finding. nil unless the run named a remediation_worker and writes.
+	RemediationTeam *RemediationTeam
+}
+
+// RemediationTeam is the run record of remediation by a lead/worker team (run-state.json
+// `remediationTeam`): the author_remediator leads and the remediation_worker drafts.
+type RemediationTeam struct {
+	Lead     TeamSeat      `json:"lead"`
+	Worker   TeamSeat      `json:"worker"`
+	Findings []TeamFinding `json:"findings"`
+	Spend    TeamSpend     `json:"spend"`
+}
+
+// TeamSeat is one seat of a remediation team as it was requested.
+type TeamSeat struct {
+	Adapter string `json:"adapter"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort,omitempty"`
+}
+
+// Team finding outcomes.
+const (
+	TeamOutcomeEdits          = "edits"
+	TeamOutcomeDeclined       = "declined"
+	TeamOutcomeMarkerFallback = "marker_fallback"
+	TeamOutcomeHalted         = "halted"
+)
+
+// TeamFinding is what the team did for one finding.
+type TeamFinding struct {
+	FindingID string `json:"findingId"`
+	// Fingerprint is the host-computed identity that ties this record to the finding in the run's
+	// projection; FindingID is the write path's working id, which the projection renumbers.
+	Fingerprint string `json:"fingerprint"`
+	// By is the seat whose result was used: "worker", "lead", or "none" when no result was accepted.
+	By          string           `json:"by"`
+	Escalations []TeamEscalation `json:"escalations"`
+	// Outcome is one of the TeamOutcome values; Error says why when it is not "edits" or "declined".
+	Outcome string     `json:"outcome"`
+	Error   string     `json:"error,omitempty"`
+	Calls   []TeamCall `json:"calls"`
+}
+
+// TeamEscalation records the work moving from the worker to the lead.
+type TeamEscalation struct {
+	// Reason is "rejected", "repeated", "exit" or "timeout".
+	Reason   string `json:"reason"`
+	Tier     int    `json:"tier"`
+	Attempts int    `json:"attempts"`
+	ExitCode *int   `json:"exitCode,omitempty"`
+	Signal   string `json:"signal,omitempty"`
+}
+
+// TeamCall is one model call a remediation team made. Token and cost fields are absent when the
+// executor did not report them; they are never written as zero for an unknown figure.
+type TeamCall struct {
+	// CallID is the call's directory under calls/.
+	CallID string `json:"callId"`
+	// Role is remediation_worker or author_remediator; Step is work, check or takeover.
+	Role               Role     `json:"role"`
+	Step               string   `json:"step"`
+	Attempt            int      `json:"attempt"`
+	Reask              bool     `json:"reask"`
+	Adapter            string   `json:"adapter"`
+	RequestedModel     string   `json:"requestedModel"`
+	Effort             string   `json:"effort,omitempty"`
+	ActualModel        string   `json:"actualModel,omitempty"`
+	VerificationStatus string   `json:"verificationStatus"`
+	DurationMs         int64    `json:"durationMs"`
+	InputTokens        *int64   `json:"inputTokens,omitempty"`
+	OutputTokens       *int64   `json:"outputTokens,omitempty"`
+	CostUSD            *float64 `json:"costUsd,omitempty"`
+}
+
+// TeamSpend totals the usage the team's calls reported. Each figure covers only the calls that
+// reported it, with the count of those calls, so a total is complete only when its count equals
+// Calls.
+type TeamSpend struct {
+	Calls          int     `json:"calls"`
+	CostUSD        float64 `json:"costUsd"`
+	CostReported   int     `json:"costReported"`
+	InputTokens    int64   `json:"inputTokens"`
+	InputReported  int     `json:"inputReported"`
+	OutputTokens   int64   `json:"outputTokens"`
+	OutputReported int     `json:"outputReported"`
+}
+
+// Add returns the sum of two spends.
+func (s TeamSpend) Add(o TeamSpend) TeamSpend {
+	return TeamSpend{
+		Calls: s.Calls + o.Calls, CostUSD: s.CostUSD + o.CostUSD, CostReported: s.CostReported + o.CostReported,
+		InputTokens: s.InputTokens + o.InputTokens, InputReported: s.InputReported + o.InputReported,
+		OutputTokens: s.OutputTokens + o.OutputTokens, OutputReported: s.OutputReported + o.OutputReported,
+	}
+}
+
+// Merge adds another window's findings and spend to t, which must share its seats.
+func (t *RemediationTeam) Merge(o *RemediationTeam) {
+	if o == nil {
+		return
+	}
+	t.Findings = append(t.Findings, o.Findings...)
+	t.Spend = t.Spend.Add(o.Spend)
 }
 
 // RunShape is what a review would do, disclosed before anything is spent.
@@ -631,7 +796,8 @@ type RunOutcome struct {
 //
 // Call counts are a range: MinModelCalls is what the run cannot avoid, MaxModelCalls is every
 // configured cap multiplied out. Both count logical calls; a retry after a schema-invalid response
-// is an additional invocation neither bound includes.
+// is an additional invocation neither bound includes. Neither counts remediation on a patch or apply
+// run, because its calls depend on how many findings are accepted.
 type RunShape struct {
 	Mode    Mode   `json:"mode"`
 	Surface string `json:"surface"`
@@ -641,10 +807,13 @@ type RunShape struct {
 	// Lanes is every other resolved role, sorted by role name. An absent role is a call the run
 	// will not make.
 	Lanes []ShapeLane `json:"lanes"`
-	// SkippedSteps names the optional steps (cross_check, verifier) that have no seat.
+	// SkippedSteps names the optional steps (cross_check, verifier) that have no seat, and a named
+	// remediation_worker on a run that writes nothing.
 	SkippedSteps []string `json:"skippedSteps,omitempty"`
 	// MaxParallel is the requested parallelism bound; 0 runs every seat at once.
 	MaxParallel int `json:"maxParallel"`
+	// CallTimeoutSeconds is the per-call limit each model call would run under.
+	CallTimeoutSeconds int `json:"callTimeoutSeconds"`
 	// OuterCycles is how many times the review cycle can repeat; always 1 for report and patch.
 	OuterCycles int `json:"outerCycles"`
 	// PanelRounds is the total blind rounds all seats share in one cycle.
@@ -669,7 +838,9 @@ type RunShape struct {
 }
 
 // SkippedOptionalSteps lists, in execution order, the optional steps a resolved plan does not take:
-// cross_check and verifier run only when a lane is assigned to them.
+// cross_check and verifier run only when a lane is assigned to them, and a named remediation_worker
+// runs only when the run writes (patch or apply). A remediation_worker that is not named is no step
+// at all: remediation then runs on the author_remediator alone.
 func SkippedOptionalSteps(plan RunPlan) []string {
 	var out []string
 	for _, role := range []Role{RoleCrossCheck, RoleVerifier} {
@@ -677,11 +848,14 @@ func SkippedOptionalSteps(plan RunPlan) []string {
 			out = append(out, string(role))
 		}
 	}
+	if _, ok := plan.Lanes[RoleRemediationWorker]; ok && plan.Mode == ModeReport {
+		out = append(out, string(RoleRemediationWorker))
+	}
 	return out
 }
 
 // ShapePayload is the workspace content a run would put in front of its reviewers, measured by
-// walking the live tree under the collector's own containment rules (meshcore/workspace.PreviewPayloadWith).
+// walking the live tree under the collector's own containment rules (internal/workspace.PreviewPayloadWith).
 // Every counted file is carried in full; a workspace edited after the dry run is a different payload.
 type ShapePayload struct {
 	// Files and Bytes are what the prompt would carry. Bytes is sent once per seat, per round.
@@ -716,8 +890,9 @@ type ShapeEgress struct {
 	Via []string `json:"via"`
 }
 
-// ShapeLane is one non-panel role as a dry run would invoke it. Execution "host" runs in-process
-// with no model call; "adapter" invokes a model CLI.
+// ShapeLane is one non-panel role as a dry run would invoke it. Execution "host" marks the
+// author_remediator role; it runs in-process with no model call only on the fake adapter, and
+// otherwise invokes its adapter like an "adapter" lane.
 type ShapeLane struct {
 	Role      Role   `json:"role"`
 	Execution string `json:"execution"`
@@ -763,7 +938,7 @@ func NewTrace(traceParent, traceState, baggage string) *Trace {
 type WithheldFile struct {
 	// Path is workspace-relative and slash-normalized.
 	Path string
-	// Reason is meshcore's machine code for the rule (e.g. "workspace_hardlink_denied").
+	// Reason is internal/workspace's machine reason code for the rule (e.g. "workspace_hardlink_denied").
 	Reason string
 	// Rule is the human sentence naming what refused, and Detail its specifics (e.g. the link
 	// count). Either may be empty.
@@ -775,14 +950,14 @@ type WithheldFile struct {
 }
 
 // IdentityCaveat is one lane that ran and returned schema-valid output but whose model identity is
-// not fully verified (VerifUnknown or VerifSelfReported; a mismatch halts instead). Values are raw
-// and sanitized at the surface.
+// not verified (any status other than verified; a mismatch halts instead). Values are raw and
+// sanitized at the surface.
 type IdentityCaveat struct {
 	Role           string
 	Adapter        string           // stable adapter key
 	RequestedModel string           // the requested model arg or catalog key
 	Evidence       IdentityEvidence // produced evidence tier ("" or none when unknown)
-	Status         string           // VerifUnknown | VerifSelfReported
+	Status         string           // the wire verificationStatus (see package identity)
 	// ReportedModel is the model the adapter reported, if any. For a self-report naming a different
 	// model (downgraded to unknown, not a mismatch) it preserves that signal.
 	ReportedModel string
@@ -799,7 +974,7 @@ type LaneFailure struct {
 	ReasonCode    string // e.g. "adapter_exited_nonzero"
 	StderrExcerpt string // raw adapter stderr; surfaces sanitize and cap it
 	StdoutExcerpt string // raw adapter stdout; some CLIs print actionable errors here
-	// Signal is the meshcore/clihint classification for this failure (folder_trust |
+	// Signal is the adapter-classified modelcall.Signal for this failure (folder_trust |
 	// login_required | model_invalid | update_prompt | timeout), or "". It is derived once so the
 	// human hint and the machine signal agree.
 	Signal string

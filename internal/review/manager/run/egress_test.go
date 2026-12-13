@@ -31,19 +31,42 @@ func TestEgress_GroupsByDestinationNotBySeat(t *testing.T) {
 	}
 }
 
-// TestEgress_AnInProcessLaneSendsNothing: attributing an egress to a step that never leaves the
-// machine is precisely backwards, and the host adjudicator is usually that step.
-func TestEgress_AnInProcessLaneSendsNothing(t *testing.T) {
+// TestEgress_FakeHostSendsNothing: the deterministic fake host makes no model call, so attributing
+// an egress to it would be backwards.
+func TestEgress_FakeHostSendsNothing(t *testing.T) {
 	rows := shapeEgress(
 		[]review.ShapeSeat{{SeatID: "reviewer", Adapter: "ollama"}},
-		[]review.ShapeLane{{Role: review.RoleAuthorRemediator, Execution: "host", Adapter: "claude-code"}},
+		[]review.ShapeLane{{Role: review.RoleAuthorRemediator, Execution: "host", Adapter: "fake"}},
 	)
 	for _, r := range rows {
 		for _, v := range r.Via {
 			if v == string(review.RoleAuthorRemediator) {
-				t.Errorf("an in-process lane was reported as egress to %q", r.Destination)
+				t.Errorf("the fake host was reported as egress to %q", r.Destination)
 			}
 		}
+	}
+}
+
+// TestEgress_ModelBackedHostIsEgress: a host lane on a real adapter sends the workspace to that
+// adapter for adjudication, so a local panel with a hosted adjudicator does leave the machine.
+func TestEgress_ModelBackedHostIsEgress(t *testing.T) {
+	rows := shapeEgress(
+		[]review.ShapeSeat{{SeatID: "reviewer", Adapter: "ollama"}},
+		[]review.ShapeLane{{Role: review.RoleAuthorRemediator, Execution: "host", Adapter: "claude-code"}},
+	)
+	found := false
+	for _, r := range rows {
+		for _, v := range r.Via {
+			if v == string(review.RoleAuthorRemediator) && r.Destination == "Anthropic" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("a claude-code host lane was not reported as egress to Anthropic: %+v", rows)
+	}
+	if !EgressLeavesTheMachine(rows) {
+		t.Error("a hosted adjudicator must count as leaving the machine")
 	}
 }
 

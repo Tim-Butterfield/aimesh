@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -24,7 +25,7 @@ import (
 
 // DecisionRuleVersion identifies the host rule that turns ballots into a ranking. It is recorded on the
 // decision and its claims so a ranking can be re-derived.
-const DecisionRuleVersion = "host-ballot-tally@v1"
+const DecisionRuleVersion = "host-ballot-tally@v2"
 
 // BallotQuery is the query id on a ballot-placement claim, distinct from CorroborationQuery so a claim
 // states which measurement it reports.
@@ -129,8 +130,12 @@ type DecisionInputs struct {
 	UniverseRevisionHash string `json:"universeRevisionHash"`
 	// Presentation is the order the options were shown in, with its seed and rule version.
 	Presentation canon.Presentation `json:"presentation"`
-	Criteria     []Criterion        `json:"criteria"`
-	// ShortlistSize is the number of candidates the shortlist holds.
+	// OptionsHash commits to the wording of every option: each presented entity's label and raw
+	// nominations, in presented order.
+	OptionsHash string      `json:"optionsHash"`
+	Criteria    []Criterion `json:"criteria"`
+	// ShortlistSize is the cut: how many candidates the shortlist holds, more with a tie at the boundary
+	// and fewer when fewer candidates were placed on any ballot.
 	ShortlistSize int `json:"shortlistSize"`
 	// Quorum, TieRule and MissingResponse are copied from the panel frozen at the start of the run.
 	Quorum          int                   `json:"quorum"`
@@ -149,6 +154,9 @@ func (d DecisionInputs) Validate() error {
 	}
 	if len(d.Presentation.Order) == 0 {
 		return fmt.Errorf("decision inputs: the candidate universe is empty — there is nothing to put to a ballot")
+	}
+	if strings.TrimSpace(d.OptionsHash) == "" {
+		return fmt.Errorf("decision inputs: no options hash — the option wording a ballot is cast over must be frozen")
 	}
 	if len(d.Criteria) == 0 {
 		return fmt.Errorf("decision inputs: no criteria (a ranking with no stated criterion is a preference with a hidden standard)")
@@ -186,11 +194,16 @@ type FrozenDecision struct {
 // FreezeDecision validates and hashes the decision inputs. The quorum, tie rule and missing-response
 // policy come from the already-frozen panel p.
 func FreezeDecision(p Panel, universe canon.Result, pres canon.Presentation, criteria []Criterion, method DecisionMethod, shortlistSize int) (FrozenDecision, error) {
+	optionsHash, err := optionsDigest(universe, pres)
+	if err != nil {
+		return FrozenDecision{}, err
+	}
 	in := DecisionInputs{
 		RulesVersion:         RulesVersion,
 		Method:               method,
 		UniverseRevisionHash: universe.PartitionRevisionHash,
 		Presentation:         pres,
+		OptionsHash:          optionsHash,
 		Criteria:             append([]Criterion(nil), criteria...),
 		ShortlistSize:        shortlistSize,
 		Quorum:               p.Policy.Quorum,
@@ -204,11 +217,47 @@ func FreezeDecision(p Panel, universe canon.Result, pres canon.Presentation, cri
 	return FrozenDecision{Inputs: in, InputsHash: in.Hash()}, nil
 }
 
+// optionsDigest hashes each presented entity's ID, label and raw nominations in presented order. An
+// empty order yields an empty digest, which Validate reports; an ID absent from universe is an error.
+func optionsDigest(universe canon.Result, pres canon.Presentation) (string, error) {
+	if len(pres.Order) == 0 {
+		return "", nil
+	}
+	byID := map[string]canon.Cluster{}
+	for _, c := range universe.Clusters {
+		byID[c.CanonicalID] = c
+	}
+	type option struct {
+		CanonicalID    string   `json:"canonicalId"`
+		Name           string   `json:"name"`
+		RawNominations []string `json:"rawNominations"`
+	}
+	opts := make([]option, 0, len(pres.Order))
+	for _, id := range pres.Order {
+		c, ok := byID[id]
+		if !ok {
+			return "", fmt.Errorf("decision inputs: presented option %q is not in the confirmed partition", id)
+		}
+		o := option{CanonicalID: id, Name: c.Name}
+		for _, m := range c.Members {
+			o.RawNominations = append(o.RawNominations, m.RawNomination)
+		}
+		opts = append(opts, o)
+	}
+	b, err := json.Marshal(opts)
+	if err != nil {
+		return "", fmt.Errorf("decision inputs: hash options: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // Render returns the header the host prepends to the ballot prompt: the criteria, method, quorum, tie
 // rule, cut and inputs hash the ballot is cast under.
 //
-// The header must not start with '-': adapters that pass the prompt as a command-line argument (ollama,
-// devin-cli, agy-cli, cursor-cli) would parse it as an option.
+// The header must not start with '-': a CLI that takes the prompt as a command-line argument would parse
+// it as an option. No built-in modelcall recipe passes the prompt in argv, but modelcall refuses an
+// option-like prompt for any recipe that does, so the header stays safe for every adapter.
 func (f FrozenDecision) Render() string {
 	var b strings.Builder
 	b.WriteString("===== FROZEN DECISION INPUTS (host-authored; fixed and hashed BEFORE this ballot was requested) =====\n")
@@ -216,6 +265,7 @@ func (f FrozenDecision) Render() string {
 	fmt.Fprintf(&b, "rules: %s; method: %s; tally: performed by the HOST, never by a model\n", f.Inputs.RulesVersion, f.Inputs.Method)
 	fmt.Fprintf(&b, "candidate universe: %d option(s) at partition revision %s (presented order rule %s, seed %s)\n",
 		len(f.Inputs.Presentation.Order), short(f.Inputs.UniverseRevisionHash), f.Inputs.Presentation.RuleVersion, short(f.Inputs.Presentation.Seed))
+	fmt.Fprintf(&b, "option wording: %s\n", short(f.Inputs.OptionsHash))
 	fmt.Fprintf(&b, "shortlist size: %d; quorum: %d respondent(s); tie rule: %s; missing responses: %s; counting policy %s\n",
 		f.Inputs.ShortlistSize, f.Inputs.Quorum, f.Inputs.TieRule, f.Inputs.MissingResponse, short(f.Inputs.PolicyHash))
 	b.WriteString("criteria (with the origin and aggregation method each was frozen under):\n")
@@ -250,10 +300,15 @@ func (b Ballot) Validate(universe map[string]bool) error {
 		}
 		seen[id] = true
 	}
+	approved := map[string]bool{}
 	for _, id := range b.Approved {
 		if !universe[id] {
 			return fmt.Errorf("ballot from %s/%s approves %q, which is not in the confirmed candidate universe", b.By.Adapter, b.By.Model, id)
 		}
+		if approved[id] {
+			return fmt.Errorf("ballot from %s/%s approves %q more than once", b.By.Adapter, b.By.Model, id)
+		}
+		approved[id] = true
 	}
 	if len(b.Ranking) == 0 && len(b.Approved) == 0 {
 		return fmt.Errorf("ballot from %s/%s expresses no preference at all", b.By.Adapter, b.By.Model)
@@ -279,15 +334,51 @@ type DecisionEntry struct {
 
 // Decision is the host tally: the frozen inputs, the recorded ballots and the ranked entries.
 type Decision struct {
-	Frozen      FrozenDecision  `json:"frozen"`
-	Ballots     []Ballot        `json:"ballots"`
-	Entries     []DecisionEntry `json:"entries"`
-	Cast        int             `json:"cast"`
-	QuorumMet   bool            `json:"quorumMet"`
-	TieOutcome  string          `json:"tieOutcome,omitempty"`
-	RuleVersion string          `json:"ruleVersion"`
+	Frozen  FrozenDecision  `json:"frozen"`
+	Ballots []Ballot        `json:"ballots"`
+	Entries []DecisionEntry `json:"entries"`
+	Cast    int             `json:"cast"`
+	// Participation is the ballot round's outcome, the basis of the ballot claims' denominators.
+	Participation Outcome `json:"participation"`
+	QuorumMet     bool    `json:"quorumMet"`
+	TieOutcome    string  `json:"tieOutcome,omitempty"`
+	// Conditional is set when the candidate universe has a contested mapping: the tally is computed over
+	// the held partition and reported, but no entry carries the definitive `ranked` label.
+	Conditional *ConditionalRanking `json:"conditional,omitempty"`
+	RuleVersion string              `json:"ruleVersion"`
 	// Rendering is the human-readable description of the decision, persisted with it.
 	Rendering string `json:"rendering"`
+}
+
+// ConditionalRanking describes why a tally is conditional: the contested mappings in the candidate
+// universe, each of which could change the option set the ballot was cast over.
+type ConditionalRanking struct {
+	ContestedMappings []canon.ContestedMapping `json:"contestedMappings"`
+	// ContestedCanonicalIDs are the held entities the mappings name, sorted and deduplicated.
+	ContestedCanonicalIDs []string `json:"contestedCanonicalIds"`
+	// Note is the host's description of the condition.
+	Note string `json:"note"`
+}
+
+// newConditionalRanking returns the condition for a tally over a universe with contested mappings, or
+// nil when there are none.
+func newConditionalRanking(contested []canon.ContestedMapping) *ConditionalRanking {
+	if len(contested) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, m := range contested {
+		ids = append(ids, m.HeldCanonicalIDs...)
+	}
+	ids = dedupe(ids)
+	slices.Sort(ids)
+	return &ConditionalRanking{
+		ContestedMappings:     append([]canon.ContestedMapping(nil), contested...),
+		ContestedCanonicalIDs: ids,
+		Note: fmt.Sprintf("CONDITIONAL RANKING: %d contested mapping(s) in the candidate universe (%s) could change the option set the ballot was cast over, "+
+			"so the tally below is computed over the held partition and NO entry is definitively `ranked`",
+			len(contested), strings.Join(ids, ", ")),
+	}
 }
 
 // Shortlisted returns the entries that made the frozen cut, in rank order.
@@ -315,11 +406,13 @@ func (d Decision) Rejected() []DecisionEntry {
 // TallyInput is the input to Tally. Baseline is the blind first round, used to compute sensitivity for
 // contested mappings on the same evidence as the corroboration claims.
 type TallyInput struct {
-	Frozen          FrozenDecision
-	Ballots         []Ballot
-	Partition       canon.Result
-	Contested       []canon.ContestedMapping
-	Baseline        BlindBaseline
+	Frozen    FrozenDecision
+	Ballots   []Ballot
+	Partition canon.Result
+	Contested []canon.ContestedMapping
+	Baseline  BlindBaseline
+	// Panel is the frozen panel with the ballot round's participation outcome; the ballot claims' respondent
+	// denominator and the quorum come from it.
 	Panel           Panel
 	FormulationHash string
 	// BallotRoundID is the round the ballots were cast in, recorded on every ballot claim.
@@ -327,8 +420,10 @@ type TallyInput struct {
 }
 
 // Tally computes the ranking from the recorded ballots: positional points, separate approval counts,
-// deterministic ordering, the frozen cut, and a claim for each shortlisted entry. The `ranked` label is
-// withheld for a contested partition, a missed quorum, or a tie at the shortlist boundary.
+// deterministic ordering, the frozen cut, and a claim for each shortlisted entry. A candidate no ballot
+// placed is never shortlisted, so the shortlist can hold fewer entries than the cut. The `ranked` label is
+// withheld for every entry while any contested mapping exists in the candidate universe (a conditional
+// ranking), and otherwise for a missed quorum or a tie at the shortlist boundary.
 func Tally(in TallyInput) (Decision, error) {
 	if strings.TrimSpace(in.Frozen.InputsHash) == "" {
 		return Decision{}, fmt.Errorf("tally: the decision inputs were not frozen — a ranking may only be computed under inputs fixed + hashed BEFORE the ballot was solicited")
@@ -408,11 +503,12 @@ func Tally(in TallyInput) (Decision, error) {
 	}
 
 	// A tie group straddling the cut is carried into the shortlist whole, with the `ranked` label withheld.
+	// A candidate no ballot placed is never shortlisted, so the shortlist can be shorter than the cut.
 	cut := in.Frozen.Inputs.ShortlistSize
 	cutRank := entries[minInt(cut, len(entries))-1].Rank
 	boundaryTie := ""
 	for i := range entries {
-		entries[i].Shortlisted = entries[i].Rank <= cutRank
+		entries[i].Shortlisted = entries[i].Rank <= cutRank && entries[i].Support > 0
 	}
 	straddling := map[int]bool{}
 	if countShortlisted(entries) > cut {
@@ -429,25 +525,33 @@ func Tally(in TallyInput) (Decision, error) {
 	}
 
 	quorumMet := in.Panel.QuorumMet() && len(in.Ballots) >= in.Frozen.Inputs.Quorum
+	conditional := newConditionalRanking(in.Contested)
 	for i := range entries {
 		if !entries[i].Shortlisted {
 			entries[i].Reason = rejectReason(entries[i], cutRank)
 			continue
 		}
-		claim := ballotClaim(in, entries[i], straddling[entries[i].Rank], quorumMet)
+		claim := ballotClaim(in, entries[i], straddling[entries[i].Rank], quorumMet, conditional != nil)
 		entries[i].Claim = &claim
 	}
 
+	rendering := fmt.Sprintf(
+		"%d ballot(s) cast by %d panel member(s) (%d respondents) over %d confirmed candidate(s) at partition %s, under decision inputs frozen as %s [%s]. "+
+			"This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` "+
+			"(which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is).",
+		len(in.Ballots), in.Panel.Selected, in.Panel.Respondents(), n,
+		short(in.Frozen.Inputs.UniverseRevisionHash), short(in.Frozen.InputsHash), DecisionRuleVersion)
+	if conditional != nil {
+		rendering += " " + conditional.Note + "."
+	}
+	if held := countShortlisted(entries); held < cut {
+		rendering += fmt.Sprintf(" SHORTLIST SHORTER THAN THE CUT: %d candidate(s) against a frozen shortlist size of %d, because only %d candidate(s) were placed on any ballot — a candidate no ballot placed is never shortlisted.",
+			held, cut, held)
+	}
 	return Decision{
 		Frozen: in.Frozen, Ballots: append([]Ballot(nil), in.Ballots...), Entries: entries,
-		Cast: len(in.Ballots), QuorumMet: quorumMet, TieOutcome: boundaryTie,
-		RuleVersion: DecisionRuleVersion,
-		Rendering: fmt.Sprintf(
-			"%d ballot(s) cast by %d panel member(s) (%d respondents) over %d confirmed candidate(s) at partition %s, under decision inputs frozen as %s [%s]. "+
-				"This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` "+
-				"(which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is).",
-			len(in.Ballots), in.Panel.Selected, in.Panel.Respondents(), n,
-			short(in.Frozen.Inputs.UniverseRevisionHash), short(in.Frozen.InputsHash), DecisionRuleVersion),
+		Cast: len(in.Ballots), Participation: in.Panel.Outcome, QuorumMet: quorumMet, TieOutcome: boundaryTie,
+		Conditional: conditional, RuleVersion: DecisionRuleVersion, Rendering: rendering,
 	}, nil
 }
 
@@ -470,15 +574,16 @@ func countShortlisted(entries []DecisionEntry) int {
 // rejectReason explains why e fell outside the shortlist.
 func rejectReason(e DecisionEntry, cutRank int) string {
 	if e.Support == 0 {
-		return "not placed on any ballot (score 0) — carried as a nominated candidate the panel did not rank"
+		return "not placed on any ballot (score 0) — a candidate no ballot placed is never shortlisted, whatever the cut; carried as a nominated candidate the panel did not rank"
 	}
 	return fmt.Sprintf("ranked %d (score %d, placed by %d ballot(s), %d approval(s)) — below the frozen shortlist cut at rank %d",
 		e.Rank, e.Score, e.Support, e.Approvals, cutRank)
 }
 
 // ballotClaim builds the claim for a shortlisted candidate: the number of ballots that placed it, with
-// both denominators.
-func ballotClaim(in TallyInput, e DecisionEntry, tiedAtBoundary, quorumMet bool) Claim {
+// both denominators. A candidate a contested mapping affects carries its sensitivity range; under a
+// conditional ranking every other candidate's label is withheld too.
+func ballotClaim(in TallyInput, e DecisionEntry, tiedAtBoundary, quorumMet, conditional bool) Claim {
 	panelDen, respDen := in.Panel.Denominators(e.Support)
 	refs := map[string]bool{}
 	for _, b := range in.Ballots {
@@ -499,6 +604,8 @@ func ballotClaim(in TallyInput, e DecisionEntry, tiedAtBoundary, quorumMet bool)
 	switch {
 	case c.Sensitivity != nil:
 		c.Label = LabelWithheldContested
+	case conditional:
+		c.Label = LabelWithheldConditionalRanking
 	case !quorumMet:
 		c.Label = LabelWithheldBelowQuorum
 	case tiedAtBoundary:
@@ -527,18 +634,11 @@ func ballotSensitivity(in TallyInput, e DecisionEntry) *Sensitivity {
 		support[id] = len(s)
 	}
 
-	var ids []string
-	var notes []string
-	direction := ""
-	alt := e.Support
-	affected := false
+	r := newRange(e.Support)
 	for _, m := range in.Contested {
 		if !m.Affects(e.CanonicalID) {
 			continue
 		}
-		affected = true
-		ids = append(ids, m.HeldCanonicalIDs...)
-		direction = string(m.Direction)
 		switch m.Direction {
 		case canon.DirectionAlternativeJoins:
 			pooled := map[schema.ExplorerIdentity]bool{}
@@ -547,26 +647,59 @@ func ballotSensitivity(in TallyInput, e DecisionEntry) *Sensitivity {
 					pooled[who] = true
 				}
 			}
-			if len(pooled) > alt {
-				alt = len(pooled)
-			}
+			r.add(m, len(pooled))
 		case canon.DirectionAlternativeSeparates:
-			alt = 0
+			r.add(m, 0)
 		}
-		notes = append(notes, m.Reason)
 	}
-	if !affected {
+	return r.sensitivity("the entity resolution behind this candidate is contested, so the ballot's option set is itself " +
+		"conditional; computed over both plausible partitions: ")
+}
+
+// DirectionMixed is a sensitivity's direction when the contested mappings behind it both join and separate.
+const DirectionMixed = "mixed"
+
+// contestedRange accumulates a value's bounds across every contested mapping that affects it. Each mapping
+// moves only its own bound, so a join's high end survives a separation and a separation's low end survives
+// a join.
+type contestedRange struct {
+	held, low, high int
+	ids, notes      []string
+	directions      []string
+}
+
+func newRange(held int) *contestedRange { return &contestedRange{held: held, low: held, high: held} }
+
+// add records mapping m, under which the value would be alt.
+func (r *contestedRange) add(m canon.ContestedMapping, alt int) {
+	r.low, r.high = min(r.low, alt), max(r.high, alt)
+	r.ids = append(r.ids, m.HeldCanonicalIDs...)
+	r.notes = append(r.notes, m.Reason)
+	if d := string(m.Direction); !slices.Contains(r.directions, d) {
+		r.directions = append(r.directions, d)
+	}
+}
+
+// sensitivity returns the range, or nil when no mapping was added. AlternativeValue is the bound the
+// alternatives move the value to; with mixed directions it is the bound farther from the held value.
+func (r *contestedRange) sensitivity(notePrefix string) *Sensitivity {
+	if len(r.directions) == 0 {
 		return nil
 	}
-	low, high := e.Support, alt
-	if alt < e.Support {
-		low, high = alt, e.Support
+	direction, alt := r.directions[0], r.low
+	switch {
+	case len(r.directions) > 1:
+		direction = DirectionMixed
+		if r.high-r.held > r.held-r.low {
+			alt = r.high
+		}
+	case direction == string(canon.DirectionAlternativeJoins):
+		alt = r.high
 	}
 	return &Sensitivity{
-		Low: low, High: high, HeldValue: e.Support, AlternativeValue: alt, Direction: direction,
-		ContestedCanonicalIDs: dedupe(ids),
-		Note: "the entity resolution behind this candidate is contested, so the ballot's option set is itself " +
-			"conditional; computed over both plausible partitions: " + strings.Join(notes, " | "),
+		Low: r.low, High: r.high, HeldValue: r.held, AlternativeValue: alt, Direction: direction,
+		ContestedCanonicalIDs: dedupe(r.ids),
+		Note:                  notePrefix + strings.Join(r.notes, " | "),
 	}
 }
 

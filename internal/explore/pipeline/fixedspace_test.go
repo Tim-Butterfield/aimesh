@@ -11,8 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -100,6 +101,143 @@ func paretoOptions(out mode.CompareOutput) []string {
 }
 
 // --- Compare ---
+
+// failingNarrative is a fixed-space contract whose prompt or narrative step returns an error, as a contract
+// other than the shipped ones may.
+type failingNarrative struct {
+	mode.FixedSpaceContract
+	prompt bool // fail CollatorPrompt instead of ParseNarrative
+}
+
+func (f failingNarrative) CollatorPrompt(in mode.FixedSpaceInput, view mode.FixedSpaceView) (string, error) {
+	if f.prompt {
+		return "", fmt.Errorf("prompt contract failed")
+	}
+	return f.FixedSpaceContract.CollatorPrompt(in, view)
+}
+
+func (f failingNarrative) ParseNarrative([]byte, schema.ExplorerIdentity) ([]govern.Narrative, error) {
+	return nil, fmt.Errorf("narrative contract failed")
+}
+
+// narrativeFault answers the terminal narrative call with on, leaving every other phase (the pre-flight
+// included) to the wrapped adapter.
+type narrativeFault struct {
+	inner modelcall.Adapter
+	on    func(ctx context.Context, c modelcall.Call) (modelcall.Result, error)
+}
+
+func (n narrativeFault) Name() string              { return n.inner.Name() }
+func (n narrativeFault) Available() (bool, string) { return n.inner.Available() }
+func (n narrativeFault) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if calllabel.Phase(ctx) == schema.PhaseSynthesize {
+		return n.on(ctx, c)
+	}
+	return n.inner.Invoke(ctx, c)
+}
+
+// assertNarrativeUnavailable checks a fixed-space run that completed without its narrative: no halt, the
+// host result in place, the reason recorded, a host note in the narrative and a warning event.
+func assertNarrativeUnavailable(t *testing.T, res Result, err error, log *eventLog, wantReason string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("a narrative failure must not halt a fixed-space run: %v", err)
+	}
+	out := compareOutput(t, res)
+	if len(out.Cells) != 6 || len(out.Pareto) == 0 {
+		t.Errorf("the host-computed result must be complete: %d cell(s), %d on the frontier", len(out.Cells), len(out.Pareto))
+	}
+	if res.Degraded != nil {
+		t.Error("a completed run carries no degraded artifact")
+	}
+	if !strings.Contains(res.NarrativeUnavailable, wantReason) {
+		t.Errorf("NarrativeUnavailable = %q, want it to contain %q", res.NarrativeUnavailable, wantReason)
+	}
+	if len(out.CollatorNarrative) != 1 || !strings.Contains(out.CollatorNarrative[0].Prose, "[host note] narrative unavailable: ") {
+		t.Errorf("the missing narrative must be a host note, got %+v", out.CollatorNarrative)
+	}
+	if res.Governance == nil || len(res.Governance.Claims) == 0 {
+		t.Error("the host-computed claims must be recorded")
+	}
+	if log.firstIndex("narrative_unavailable") < 0 || log.firstIndex("halt") >= 0 {
+		t.Error("the run must announce narrative_unavailable and no halt")
+	}
+}
+
+// A failure of the narrative alone (the prompt contract, the parse contract, the call, a non-zero exit)
+// completes the run with the host-computed result and records the missing narrative.
+func TestFixedSpace_NarrativeFailureCompletesWithCaveat(t *testing.T) {
+	collatorWith := func(sc fake.Scenario) modelcall.Adapter { return fake.New("collator", "C", sc) }
+	for _, tc := range []struct {
+		name   string
+		prompt *bool // non-nil: wrap the contract with failingNarrative
+		on     func(ctx context.Context, c modelcall.Call) (modelcall.Result, error)
+		want   string
+	}{
+		{name: "prompt contract", prompt: new(true), want: "the collator prompt could not be built: prompt contract failed"},
+		{name: "parse contract", prompt: new(false), want: "the collator's narrative was unusable: narrative contract failed"},
+		{name: "call error", on: func(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+			return collatorWith(fake.InvokeError).Invoke(ctx, c)
+		}, want: "the collator call failed: "},
+		{name: "non-zero exit", on: func(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+			r, err := collatorWith(fake.Valid).Invoke(ctx, c)
+			r.ExitCode = 2
+			return r, err
+		}, want: "exited non-zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := mustSpec(t, mode.Compare)
+			if tc.prompt != nil {
+				spec.FixedSpace = failingNarrative{FixedSpaceContract: spec.FixedSpace, prompt: *tc.prompt}
+			}
+			reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid, fake.Valid}, fake.Valid)
+			if tc.on != nil {
+				reg["collator"] = narrativeFault{inner: reg["collator"], on: tc.on}
+			}
+			var log eventLog
+			res, err := RunSpec(context.Background(), reg, plan, compareTask(), spec, Options{}, log.hook())
+			assertNarrativeUnavailable(t, res, err, &log, tc.want)
+		})
+	}
+}
+
+// A proven identity mismatch on the narrative call is a governance halt, not a narrative failure.
+func TestFixedSpace_NarrativeMismatchStillHalts(t *testing.T) {
+	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid, fake.Valid}, fake.Valid)
+	mismatch := fake.New("collator", "C", fake.IdentityMismatch)
+	reg["collator"] = narrativeFault{inner: reg["collator"], on: mismatch.Invoke}
+	res, err := runTask(t, reg, plan, compareTask())
+	if err == nil {
+		t.Fatal("a proven identity mismatch on the collator must halt the run")
+	}
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Errorf("the halt must be the model identity mismatch (exit 5), got code %d reason %q: %v", fault.CodeOf(err), fault.ReasonOf(err), err)
+	}
+	if res.Output != nil || res.NarrativeUnavailable != "" {
+		t.Errorf("a mismatch halt produces no result and is not a missing narrative: output %T, narrativeUnavailable %q", res.Output, res.NarrativeUnavailable)
+	}
+	if res.Degraded == nil || res.Degraded.Reason != schema.DegradedIdentityHalt {
+		t.Errorf("the mismatch halt must carry the identity-halt degraded artifact, got %+v", res.Degraded)
+	}
+}
+
+// A run cancelled during the narrative call is cancelled, not completed without its narrative.
+func TestFixedSpace_NarrativeCancelIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid, fake.Valid}, fake.Valid)
+	reg["collator"] = narrativeFault{inner: reg["collator"], on: func(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+		cancel()
+		return modelcall.Result{}, ctx.Err()
+	}}
+	res, err := Run(ctx, reg, plan, compareTask(), Options{}, nil)
+	if err == nil || !isCancelled(err) {
+		t.Fatalf("a run cancelled during the narrative call must halt as cancelled, got %v", err)
+	}
+	if res.Output != nil || res.NarrativeUnavailable != "" || res.Degraded != nil {
+		t.Errorf("a cancelled run is neither completed nor degraded: output %T, narrativeUnavailable %q, degraded %v", res.Output, res.NarrativeUnavailable, res.Degraded != nil)
+	}
+}
 
 // TestCompare_ConsolidatedMatrixSurfacesPerCellDisagreement is the headline Compare test: a declared
 // option set × criteria run on fakes yields the consolidated matrix, and the ONE cell the evaluators
@@ -512,18 +650,20 @@ func TestFixedSpaceModes_CollatorNarrativeCarriesNoGovernanceValue(t *testing.T)
 	if len(badOut.CollatorNarrative) != 1 || !strings.Contains(badOut.CollatorNarrative[0].Prose, "[host note]") {
 		t.Errorf("the missing narrative must be recorded as a host note, got %+v", badOut.CollatorNarrative)
 	}
+	if !strings.Contains(bad.NarrativeUnavailable, "unusable") || good.NarrativeUnavailable != "" {
+		t.Errorf("only the unusable narrative is recorded as unavailable: good %q, bad %q", good.NarrativeUnavailable, bad.NarrativeUnavailable)
+	}
 }
 
 // garbleCollator answers the terminal narrative call with prose that is not JSON, leaving every other phase
 // to the wrapped fake.
-type garbleCollator struct{ inner model.Adapter }
+type garbleCollator struct{ inner modelcall.Adapter }
 
-func (g garbleCollator) Name() string                    { return g.inner.Name() }
-func (g garbleCollator) Available() (bool, string)       { return g.inner.Available() }
-func (g garbleCollator) Evidence() core.IdentityEvidence { return core.EvidenceInvocationTag }
-func (g garbleCollator) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (g garbleCollator) Name() string              { return g.inner.Name() }
+func (g garbleCollator) Available() (bool, string) { return g.inner.Available() }
+func (g garbleCollator) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	r, err := g.inner.Invoke(ctx, c)
-	if err == nil && c.Phase == schema.PhaseSynthesize {
+	if err == nil && calllabel.Phase(ctx) == schema.PhaseSynthesize {
 		r.Stdout = []byte("I would rather explain this in prose than JSON.")
 	}
 	return r, err

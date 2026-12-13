@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"flag"
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/mcpserve"
 )
 
 // --- aimesh mcp ---------------------------------------------------------------------------------
@@ -33,6 +35,17 @@ func TestMCP_OnlyIsValidatedNotDefaulted(t *testing.T) {
 	}
 }
 
+// An unknown --framing is refused rather than served as newline framing.
+func TestMCP_FramingIsValidated(t *testing.T) {
+	code, _, errb := run(t, "mcp", "--framing", "lsp")
+	if code != int(fault.Usage) {
+		t.Errorf("--framing lsp: exit = %d, want %d", code, fault.Usage)
+	}
+	if !strings.Contains(errb, "unknown --framing") {
+		t.Errorf("--framing lsp must say why: %q", errb)
+	}
+}
+
 // A domain-specific flag whose domain is not served is refused rather than ignored.
 func TestMCP_AFlagWhoseDomainIsNotServedIsRefused(t *testing.T) {
 	cases := []struct{ only, flag string }{
@@ -56,11 +69,32 @@ func TestMCP_AFlagWhoseDomainIsNotServedIsRefused(t *testing.T) {
 }
 
 // A flag is accepted when its domain is served.
+// The domain rule is driven directly, since a launch without --help would serve stdio.
 func TestMCP_AFlagIsAcceptedWhenItsDomainIsServed(t *testing.T) {
-	// Only the flag-domain refusal is checked; the launch itself is not driven.
-	_, _, errb := run(t, "mcp", "--only", "review", "--allow-writes", "--help")
-	if strings.Contains(errb, "would do nothing") {
-		t.Errorf("--allow-writes is review's own flag and --only review serves review: %q", errb)
+	cases := []struct {
+		flag   string
+		domain mcpserve.Domain
+		want   int
+	}{
+		{"allow-writes", mcpserve.DomainReview, int(fault.OK)},
+		{"allow-writes", mcpserve.DomainAll, int(fault.OK)},
+		{"no-capture", mcpserve.DomainExplore, int(fault.OK)},
+		{"no-capture", mcpserve.DomainAll, int(fault.OK)},
+		// Controls: the same flags are refused when their domain is not served.
+		{"allow-writes", mcpserve.DomainExplore, int(fault.Usage)},
+		{"no-capture", mcpserve.DomainReview, int(fault.Usage)},
+	}
+	for _, c := range cases {
+		fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+		fs.Bool("allow-writes", false, "")
+		fs.Bool("no-capture", false, "")
+		if err := fs.Parse([]string{"--" + c.flag}); err != nil {
+			t.Fatal(err)
+		}
+		var errb strings.Builder
+		if got := refuseForeignFlags(fs, c.domain, &errb); got != c.want {
+			t.Errorf("--%s with domain %q: exit = %d, want %d (%s)", c.flag, c.domain, got, c.want, errb.String())
+		}
 	}
 }
 

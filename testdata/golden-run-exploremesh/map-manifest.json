@@ -1,10 +1,11 @@
 {
-  "schemaVersion": 7,
+  "schemaVersion": 11,
   "runId": "<RUNID>",
   "status": "complete",
   "mode": "map",
+  "callTimeoutSeconds": 600,
   "envelopeIdAlgo": "v1",
-  "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+  "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
   "explorers": [
     {
       "adapter": "fake",
@@ -27,22 +28,23 @@
     "model": "fake-collator",
     "effort": "high"
   },
+  "collatorStatus": "verified",
   "envelopes": [
     {
       "alias": "envelope#0",
-      "id": "env-d768f874387c56dd",
+      "id": "env-cf5a5b564616102f",
       "order": 0,
       "primaryEligible": true
     },
     {
       "alias": "envelope#1",
-      "id": "env-719be15071a13114",
+      "id": "env-948a8226596631b8",
       "order": 1,
       "primaryEligible": true
     },
     {
       "alias": "envelope#2",
-      "id": "env-60414a7b990568b8",
+      "id": "env-540866b66e7907ce",
       "order": 2,
       "primaryEligible": true
     }
@@ -50,8 +52,8 @@
   "artifacts": [
     {
       "path": "synthesize-prompt.txt",
-      "bytes": 3178,
-      "sha256": "985fc6bb80d941b6df99992426c991d43db56254e978f67fc60f6490c26dfde6"
+      "bytes": 3676,
+      "sha256": "7cefd897c73d34d8cf9c449b711ed63f04ca5c5938297d173b38394a0592affc"
     },
     {
       "path": "raw-synthesis.txt",
@@ -65,8 +67,8 @@
     },
     {
       "path": "formulation.json",
-      "bytes": 1898,
-      "sha256": "c3564a4f631160ab91e8e123756bd2bec2dfd7dbaa668a333123edacd7753c33"
+      "bytes": 1976,
+      "sha256": "b2e20a3fca6357028bf35958ca9c524e7686a371d7a1d187f98dadf413010666"
     },
     {
       "path": "synthesis.json",
@@ -75,13 +77,18 @@
     },
     {
       "path": "preflight.json",
-      "bytes": 204,
-      "sha256": "b7678ef80ba80adc2b3ffba739e25f96e36d6a2ab8d13f62857429e409e2704f"
+      "bytes": 236,
+      "sha256": "b6ef5367650a59e2f891ff35b59422c79fd2ec2ec9811ed6137a140341775f05"
     },
     {
       "path": "rounds.json",
-      "bytes": 2600,
-      "sha256": "ce20c43b0e9d4d180d5394cd9113d8f3984945ef36eff6379c61565eb2b4b6b0"
+      "bytes": 2582,
+      "sha256": "0e8ffcfc5804dd0238b8a92fefaa6879d2ed566137e49ff6b98eb75333435536"
+    },
+    {
+      "path": "panel.json",
+      "bytes": 676,
+      "sha256": "f87e909bac3e777ec2a08460f7f688f5b70b2fd10c5406fb3a17af03bb5df2bc"
     },
     {
       "path": "calls/envelope-0/raw.txt",
@@ -90,28 +97,28 @@
     },
     {
       "path": "calls/envelope-0/envelope.json",
-      "bytes": 619,
-      "sha256": "8068536d29b84e9ec9c9e19de2b3325c952c6942c328c270173b00b7b9385668"
+      "bytes": 613,
+      "sha256": "41c72ba48f168e420a9ac59fce402abd67852b9df63b1158caad2fa045c0f861"
     },
     {
       "path": "calls/envelope-1/raw.txt",
       "bytes": 205,
-      "sha256": "29b85d2fa1a40a9ca6a22b3e0783c107d1760caa37a09e433b7bdfa762be71ac"
+      "sha256": "e93c0907717ae137067d9fda00cac507d85aba2b240eeca1540d5e4effc8b3db"
     },
     {
       "path": "calls/envelope-1/envelope.json",
-      "bytes": 621,
-      "sha256": "723e02792c3c7f75d710de36c933eb1f25870bdc2b869688a540121cb65c5704"
+      "bytes": 615,
+      "sha256": "d39a521cc9549a4b2a12bfd1ff21a81f22444d4fdb2f86be692fee4e48969099"
     },
     {
       "path": "calls/envelope-2/raw.txt",
       "bytes": 205,
-      "sha256": "29b85d2fa1a40a9ca6a22b3e0783c107d1760caa37a09e433b7bdfa762be71ac"
+      "sha256": "fd9c5df79efdab157c9bf30e3d0cd7efc413c25076ff763cce39275493a26a50"
     },
     {
       "path": "calls/envelope-2/envelope.json",
-      "bytes": 618,
-      "sha256": "32786b934336820f508cb0abb9e0b9d7a88a3456c381e9f97226ae8a98d7ef61"
+      "bytes": 612,
+      "sha256": "064db184a8b2005b9ddffc1d771dbd88155ac80b15b0da4b61f1c5131b154468"
     }
   ],
   "countingPolicyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf"

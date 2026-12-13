@@ -6,18 +6,18 @@
 
 Nothing in the pipeline is code-specific: the same review loop that critiques an implementation can just as well critique the design or requirements that implementation is meant to fulfil.
 
-reviewmesh is one of the two applications in the [aimesh](../README.md) monorepo. It builds its review domain — lanes, roles, the `Finding` schema, and the review pipeline — on top of the [meshcore](../meshcore/) governance substrate (adapters, model-identity verification, containment, config, doctor, ACP transport, halt taxonomy, audit).
+reviewmesh is one of the two applications in the [aimesh](../README.md) monorepo. Its review domain — lanes, roles, the `Finding` schema, and the review pipeline — lives in `internal/review`. It invokes models through the [modelcall](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md) library (adapters and model-identity judgement) and shares aimesh's own internal substrate (containment, path confinement, configuration, doctor, the ACP and MCP transports, the halt taxonomy, audit).
 
-Module path: `github.com/Tim-Butterfield/aimesh/reviewmesh`.
+Code: `internal/review` in the module `github.com/Tim-Butterfield/aimesh`.
 
 ## How a review runs
 
-1. **Resolve a plan** from configuration and auto-detection — no flags required — and announce the `role → adapter → model` mapping once.
+1. **Resolve a plan** — from a panel composed in the call (`--reviewer`, `--set`) or a saved profile; the shipped `default` profile is unconfigured, so one of the two is required — and announce the `role → adapter → model` mapping once.
 2. The **blind reviewer panel** (read-only, each seat in its own contained copy of the workspace) produces structured `Finding`s.
 3. The **host** (`author_remediator`) adjudicates the union: accept, reject, or request remediation, then optionally `cross_check` and `verifier`.
 4. Depending on mode, the host **reports** findings, **emits a patch**, or **applies** accepted changes. Only the host writes.
 
-**Roles** are configuration, not components: `author_remediator` (the host), `reviewer`, `cross_check`, `verifier`. **Modes** — `report` (findings only), `patch` (emit a diff), `apply` (write changes) — are gated by `min(requested, surface, policy)`.
+**Roles** are configuration, not components: `author_remediator` (the host), `reviewer`, `cross_check`, `verifier`, and the optional `remediation_worker` (see [The remediation team](#the-remediation-team)). **Modes** — `report` (findings only), `patch` (emit a diff), `apply` (write changes) — are gated by `min(requested, surface, policy)`.
 
 ### The blind reviewer panel
 
@@ -26,9 +26,12 @@ The primary review stage is a **panel**: an ordered list of reviewer seats, each
 perfectly ordinary and is exactly what a single-reviewer configuration has always done.
 
 - **Blind.** Every seat runs in parallel and sees only the workspace and *its own* earlier rounds — never a peer's findings, never the host's decisions. Host adjudication starts only after every seat has finished.
-- **Nothing is trimmed.** N seats requested is N seats executed, or the run fails with a reason. An unresolvable seat, a duplicate seat identity, or a panel above the cap is a configuration error *before* anything is spent; a seat that fails at runtime (identity mismatch, adapter failure, unparseable output) halts the whole run rather than yielding a quiet partial panel.
+- **Nothing is trimmed silently.** An unresolvable seat, a duplicate seat identity, or a panel above the cap is a configuration error *before* anything is spent. A seat that fails at runtime for an integrity reason (identity mismatch, adapter failure, unparseable output) halts the whole run. A seat lost to **capacity** — a call classified `quota_exhausted` or `timeout` — is the one exception: the run continues with the seats that answered and reports the loss in `partialPanel` (see [When a provider runs out](#when-a-provider-runs-out-capacity-is-not-integrity)).
 - **The host counts.** Each finding carries the seats that reported it, a host-computed `agreementCount`, and the seats that ran and did *not* report it. No model is ever asked how many agreed. Each supporting seat carries its model-identity tier so you can see what the support consists of; a weak tier never changes what happens to the finding (see [docs/model-identity.md](../docs/model-identity.md)).
+- **Findings at the same place merge, and nothing is lost.** The host resolves each finding's location to lines: a line number or range as given, and a location that is just a name (`Mean`, `Stats.Mean`, `func Mean`, `Mean()`) by finding its one declaration in the file the reviewers were shown (to the line before the next declaration at the same indent). Findings of one file whose lines overlap share an anchor, the group's first line, so `7-9` and `Mean` for the same function are one place, and the seats that reported either count as agreeing on it. A location that does not resolve (prose such as "Mean call in Max", a name declared more than once, a span longer than 80 lines) is identified by its own normalized text (a location that starts with a line number by `line:<n>`), unless an earlier finding in the same file has the same location text or the same title, whose identity it takes; a finding with no location is identified by its title. The panel's findings are grouped together and first; a later lane's finding (the cross-check, the verifier, then the host self-review) joins the first group it overlaps, and groups that already exist are never merged afterwards, because their anchors are identities already in use. On an apply run, a later cycle starts from the places earlier cycles fixed, so a finding reported there again keeps the identity the run knows was addressed. Findings with the same file and anchor share a fingerprint and become one finding: a defect rather than a `pass`, and the most severe of them. A merged finding with a different title is listed in `alsoReported` (and under the finding in `review-summary.md`) and carried into the kept finding's detail ("Also reported at this location: …", with its own detail and suggested fix), so the host judges it and the remediator sees it. A reworded copy of the same title adds nothing. A cross-check finding at a place already decided is carried the same way (it raises the place's severity when it is more severe, and replaces a `pass` there); a verifier or host self-review finding there is only listed in `alsoReported`, marked "(report-only)", because a report-only pass never adds to what is fixed. Overlap can chain (7-9, 8-12 and 11-20 are one place), which is why nothing merged is dropped.
+- **A write run says what it wrote for each finding.** On a patch or apply run, each finding the write path was offered records `remediation`: `fix` (its fix is in the written tree, or in the patch), `marker` (only a review marker comment) or `none` (nothing written). The summary shows it as "fixed", "fixed in the patch", "review marker only" or "nothing written". Each finding's severity in `review-summary.md` is the host-adjusted one, the value the decision was made on.
 - **`cross_check` and `verifier` are not seats.** They are separate roles with deliberately different information: cross-check sees the *adjudicated* set (informed, and its findings can be applied), the verifier is report-only. Growing the panel never changes either.
+- **Report-only findings are never written.** A finding raised or recovered by a report-only pass — the verifier, the host self-review (`--include-host-review`, MCP and ACP `includeHostReview`), or a host dismissal the final self-critique overturned — is reported and marked `applyable: false` with `applyRefusalReason: report_only_lane`. No write applies it, including a later `fromRun` replay of the run's decision set, because the flag is persisted with that set.
 
 Compose a panel ad hoc from the CLI — the flag order is the panel's order:
 
@@ -40,28 +43,37 @@ aimesh review run \
   .
 ```
 
-`--reviewer` may name only adapters and models your configuration already defines (it composes, it
-never configures), and it cannot be combined with `--profile` — a panel is composed *or* selected.
+`--reviewer` composes, it never configures: the adapter must be one aimesh knows (a shipped shell or
+hosted-API recipe, or an ACP instance your configuration defines), and the model is either a
+`modelCatalog` key or any other string, passed to the adapter verbatim and reported as `passthrough`
+(see [Composing a panel](#composing-a-panel-the-adapter-is-checked-the-model-is-yours)). It cannot be
+combined with `--profile` — a panel is composed *or* selected.
 To save one instead, put a `reviewers` list on a profile ([configuration](../docs/configuration.md#profiles-and-the-reviewer-panel))
-or `aimesh review setup --profile <name>`. Over MCP and ACP every review composes its panel per call
+or run `aimesh review setup` (the wizard). Over MCP and ACP every review composes its panel per call
 (`panel` / `_meta.reviewmesh.panel`) — see [Driving it over MCP or ACP](#driving-it-over-mcp-or-acp).
 
 ## Commands
 
 ```
-reviewmesh <command> [flags]
+aimesh review <command> [flags]
 
-  review <path>   review an artifact/workspace
+  run [<path>]    review an artifact/workspace
                   --report | --patch | --apply | --mode report|patch|apply
                   --profile, --config, --set role.adapter=NAME|role.model=NAME (repeatable),
                   --reviewer adapter=NAME,model=M[,effort=E] (repeatable; ad-hoc blind panel,
                     1..16 seats, mutually exclusive with --profile),
+                  --path <path|glob> (repeatable), --changed-since <2h|RFC3339>,
+                    --changed-vs <diff|staged|ref>   (file-level scope)
+                  --select <fingerprint> (repeatable), --dry-run, --verify-readiness,
+                  --max-parallel <n> (0 or absent: the whole panel; negative is a usage error), --call-timeout <dur> (each model call; 1s..2h, default 10m),
+                  --allow-protected-path <path> (repeatable),
+                  --verify-cmd <command> (repeatable), --verify-timeout <dur>, --verify-baseline,
                   --fail-on-findings, --ci, --include-host-review, --json, --debug,
                   --authority <path> (repeatable), --authority-hash <name>=<sha256>,
                   --authority-manifest <file.json>
   list            configured adapters + profiles (--json for the machine projection)
-  doctor [<path>] static readiness checks (no model calls)
-                  --probe, --fix, --interactive, --profile, --json
+  doctor [<path>] readiness checks (no model calls unless --probe-deep)
+                  --probe, --probe-deep, --fix, --interactive, --profile, --json
                   (--json cannot be combined with --fix/--interactive)
   setup           write/update config (defaults to user scope: ~/.aimesh/review)
                   --scope user|project, --profile, --adapter <name> --path <path>,
@@ -69,31 +81,40 @@ reviewmesh <command> [flags]
                   --acp detect|add|remove [--path <p>] [--name <k>] [--title <t>]
                     [--acp-arg <a> ...]   (user-defined ACP adapter instances)
   config          config housekeeping
-                  clean-model-keys [--apply]  rename generated modelCatalog keys an older
-                    UI build materialized with a redundant adapter prefix (preview by default)
-  init            create the local, VCS-excluded .aimesh/ state directory
-                  (variants: init | repo init | folder init)
+                  clean-model-keys [--apply]  rename generated modelCatalog keys off their
+                    adapter-key prefix and repoint the seats that use them (preview by default)
   acp             run as an ACP agent server (JSON-RPC 2.0 over stdio; --framing newline|content-length)
                   reads no aimesh configuration
                   --adapter <name>[=<path>] (repeatable; or AIMESH_ADAPTERS) adapters a turn may use
                   --allow-writes (an apply turn may write; without it an apply turn is refused)
                   --root <dir> (repeatable, optional) ceiling every declared workspace must lie inside
                   --allow-broad-root (opt in to a --root the degenerate rule refuses; never waives the denylist)
-                  --turn-timeout <dur> (wall-clock budget for one turn; default 10m)
+                  --allow-protected-path <path> (repeatable; operator waiver for one path inside agent/IDE configuration)
+                  --verify-cmd <command> (repeatable), --verify-timeout <dur>, --verify-baseline
+                  --turn-timeout <dur> (wall-clock budget for one turn; default 10m; a turn's
+                    callTimeoutSeconds may not exceed it)
   mcp             run as an MCP server (Model Context Protocol over stdio)
-                  tools: review_report (writes nothing), review_remediate, list, doctor, run_status, run_result
+                  tools: review_report (writes nothing), review_remediate, review_list,
+                    review_doctor, review_run_status, review_run_result
                   reads no aimesh configuration
                   --adapter <name>[=<path>] (repeatable; or AIMESH_ADAPTERS) adapters a call may use
                   --allow-writes (review_remediate output=apply may write; output=patch works without it)
                   --root <dir> (repeatable, optional) ceiling, --allow-broad-root
+                  --allow-protected-path <path> (repeatable)
+                  --verify-cmd <command> (repeatable), --verify-timeout <dur>, --verify-baseline
                   --protocol dual|legacy  era posture (default dual; legacy = a
                     pre-2026-07-28 server, a compatibility fallback, not conformance)
-                  --framing, --wait-seconds, --turn-timeout
+                  --framing, --wait-seconds, --turn-timeout, --strict-schema
 
   --version [--json], --help
 ```
 
-A command is required. `review` needs **no configuration flags** — it resolves a complete plan from auto-detection and defaults.
+The `.aimesh/` state directory is created by the shared `aimesh init` (`--require-repo` or
+`--require-folder` turn its adaptive choice into an assertion).
+
+A command is required. `run` needs either a panel composed in the call (`--reviewer`, `--set`) or a
+saved profile: the shipped `default` profile is unconfigured, so nothing runs until a panel is
+composed or saved (see [Quick start](#quick-start)).
 
 ## Quick start
 
@@ -127,8 +148,8 @@ aimesh review run --dry-run --report . \
 Over MCP the same composition is the `panel` argument of `review_report` (`{reviewers[], author_remediator, …}`);
 over ACP it is `_meta.reviewmesh.panel` — see [Driving it over MCP or ACP](#driving-it-over-mcp-or-acp).
 
-**Saving a panel.** A run that names neither `--reviewer` nor `--profile` binds to the profile named
-**`default`**, which ships deliberately **unconfigured** — `doctor` reports it as needing adapters until
+**Saving a panel.** A run that names neither `--reviewer` nor `--profile` binds to the resolved
+`defaultProfile` — **`default`** unless a configuration layer names another — which ships deliberately **unconfigured** — `doctor` reports it as needing adapters until
 you save one:
 
 ```bash
@@ -154,15 +175,21 @@ It stops in the window after the last knowable configuration error and before th
 so it either prints the run's shape — every seat with its adapter, model and effort; every other
 lane; the outer-cycle and panel-round caps; the model-call range; and what those calls would carry
 — or it hands you the exact refusal the real run would have hit, at no cost. That includes an
-unresolvable seat, a duplicate panel identity, a missing adapter binary, an oversized authority
-document, and a workspace the containment copy would refuse.
+unresolvable seat, a duplicate panel identity, a missing adapter binary, more than 8 authority
+documents, and a workspace the containment copy would refuse. An authority document has no size
+limit; the dry run reports the payload size so you can see what a large one costs.
 
 Three things worth knowing:
 
 - **The call count is a range.** The floor is a run that converges on its first cycle with nothing
   contested; the ceiling is every configured cap multiplied out. A single number would understate
-  the iterating run or overstate the ordinary one. Neither bound counts a bounded retry after a
-  schema-invalid response.
+  the iterating run or overstate the ordinary one. The floor counts each call once; the ceiling counts
+  every analysis or adjudication call together with its one corrective retry after a schema-invalid
+  response.
+- **Remediation is not in the range.** On a patch or apply run, fixing the accepted findings costs one
+  call per finding, and more with a [remediation team](#the-remediation-team) (worker drafts, lead
+  checks, a takeover). How many findings will be accepted is not known before the run, so the dry run
+  says so rather than guessing.
 - **It prices the mode you name.** `--apply --dry-run` prices an apply run and writes nothing. The
   mode is the expensive variable, so a dry run that silently became a report run would answer a
   question nobody asked.
@@ -190,43 +217,61 @@ plus a `shape` object.
 `go install` writes to `go env GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN` is unset; that
 directory has to be on your `PATH`. See the [README quick start](../README.md#quick-start) for the
 `PATH` setup and the `make install` variant. Prebuilt, provenance-attested archives are on the
-[Releases page](https://github.com/Tim-Butterfield/aimesh/releases). `go install …/cmd/aimesh@latest` is
-not available: the root module `replace`s the unpublished meshcore module, and that form refuses
-modules with a `replace` directive.
+[Releases page](https://github.com/Tim-Butterfield/aimesh/releases).
+`go install github.com/Tim-Butterfield/aimesh/cmd/aimesh@latest` installs the latest tagged release
+without a checkout.
 
-## How long a review takes, and why nothing here is on a stopwatch
+## How long a review takes, and why the only clock is a generous per-call limit
 
 A panel is several real provider CLIs, each doing real work on your code. **A review takes minutes,
 not seconds.** It is a pre-merge gate, not an editor-latency tool, and treating it as the latter will
 disappoint you no matter how it is tuned.
 
-**There is no per-seat time limit, deliberately.** Elapsed time is not evidence: a seat thinking hard
-about a large diff and a seat that is hung look identical under a stopwatch. A deadline would discard
-real work, and it would do so *systematically on the hardest inputs* — the ones most worth reviewing.
-A long run is allowed to be long.
+**Every model call runs under one per-call time limit**, **10 minutes** by default: each reviewer
+seat, the cross-check and verifier lanes, host adjudication and remediation. A call that exceeds it is
+killed. Nothing else is on a clock: there is no latency heuristic, and no cap on a seat's total time
+across rounds. Elapsed time is not evidence: a seat thinking hard about a large diff and a seat that
+is hung look identical under a stopwatch. A tight deadline would discard real work, and it would do so
+*systematically on the hardest inputs* — the ones most worth reviewing. A long run is allowed to be
+long, and the per-call limit is deliberately generous.
+
+`--call-timeout <dur>` sets the limit for the run (a Go duration such as `30m` or
+`1h`; whole seconds from `1s` to `2h`). Zero, a negative value, a fractional second or anything above
+two hours is a usage error (exit 2), never clamped. MCP and ACP take the same limit per call as
+`callTimeoutSeconds` (see [Driving it over MCP or ACP](#driving-it-over-mcp-or-acp)), where it
+may not exceed the server's `--turn-timeout`. A call that runs it out is killed and recorded as Class F
+with the `timeout` signal: on a blind reviewer seat that is a
+[capacity loss](#when-a-provider-runs-out-capacity-is-not-integrity), and on any other lane it halts the
+run. Either way the message — the lost seat's `detail`, the halt record — names the limit, the option
+that raises it, and the seat's effort. A slow model at a high effort on a large prompt is the usual
+cause, so the remedies are a longer limit or a lower effort. The run records the limit it ran under as
+`callTimeoutSeconds`: in `run-state.json` and in the `--dry-run` shape.
 
 What answers "is it actually running?" is not a clock:
 
-- **Before dispatch** — the readiness preflight probes every configured agent, and `--probe-deep`
-  runs one real bounded invocation in a throwaway directory. The things that make a CLI hang forever
-  — an unanswered folder-trust prompt, a login it needs, an update notifier blocking on input — are
-  classified and caught *at the front door*, before a single seat is paid for.
+- **Before dispatch** — every run's static preflight checks that each configured adapter is
+  available; it invokes nothing, so it cannot see a login or trust blocker. Two opt-in checks can,
+  and both spend one real, bounded call per agent in a throwaway directory: `run --verify-readiness`
+  asks every agent of *this* run before any seat is dispatched, and `doctor --probe-deep` does the
+  same as a standalone check. The things that make a CLI hang forever — an unanswered folder-trust
+  prompt, a login it needs, an update notifier blocking on input — are then classified and caught
+  *at the front door*, before a single seat is paid for. Neither can preflight quota: a window can
+  empty between the probe and the call.
 - **During the run** — a seat whose call dies is a
   [capacity loss](#when-a-provider-runs-out-capacity-is-not-integrity): the panel degrades and reports
   `partialPanel` rather than discarding the seats that answered.
 
-**The only time-based bound is the turn budget** (`--turn-timeout`, default 10m on the agent
+**The run-level time bound is the turn budget** (`--turn-timeout`, default 10m on the agent
 surfaces), and it is *yours*. It exists so an agent-driven turn cannot run unbounded with nobody
-waiting for it — not as a judgement about how long good work should take. Raise it for a large review;
-nothing else will cut a run short.
+waiting for it — not as a judgement about how long good work should take. Raise it for a large review.
+The other time bound is `--verify-timeout` (default 5m), the per-command budget for
+[`--verify-cmd`](#did-the-change-break-anything---verify-cmd); a verification command that hits it is
+recorded as timed out, and the run is not cut short.
 
 Per-seat progress is streamed on both agent surfaces, and MCP hands a long run back as
 `{runId, state: "running"}` with polling tools, so a slow panel is visible rather than silent.
 
 ## Reviewing part of a tree (scope)
-
-Until recently there was no file-level scope at all: the collector took a root and collected it, so
-narrowing meant pointing at a smaller directory.
 
 The primitive is **a set of files**. Everything else is a *baseline* — a way of producing that set —
 and which baselines are available depends on what the tree can offer:
@@ -237,8 +282,17 @@ and which baselines are available depends on what the tree can offer:
 | `--changed-since <2h \| RFC3339>` (modification time) | ✓ | ✓ |
 | `--changed-vs <diff\|staged\|ref>` | ✓ | refused |
 
-**Not all usage is repo-focused**, and that ordering is the design rather than a convenience. `folder
-init` is a peer of `repo init`, so a plain folder needs a real answer to "review what I just changed"
+**Every surface takes them.** MCP `review_report` takes `paths`, `changedSince` and `changedVs`, and an
+ACP review turn takes the same three in `_meta.reviewmesh`, with the CLI's semantics. On those surfaces
+`paths` are workspace-relative and resolve against the call's absolute workspace: an absolute path is
+refused (`scope_invalid`), and each path is judged by the call's scope resolver, so one outside the
+declared roots or on the read denylist is a containment halt (M6, `scope_outside_root` /
+`scope_read_denied`). The selectors are refused on MCP `review_remediate` and on an ACP `fromRun` turn
+(`from_run_args_refused`): a remediation writes the files its source run selected. See
+[mcp.md → File scope](mcp.md#file-scope-paths-changedsince-changedvs).
+
+**Not all usage is repo-focused**, and that ordering is the design rather than a convenience. `aimesh
+init` works in a plain folder exactly as in a repository, so a plain folder needs a real answer to "review what I just changed"
 — which `--changed-since` gives it. Making a git ref the organising idea would have handed half the
 usage a first-class feature and the other half a documented gap. The VCS baselines are **one resolver
 among several**.
@@ -252,13 +306,62 @@ phrasing.
 
 **A selector that matches nothing is refused.** Falling back to the whole tree would review everything
 at full cost while you believed you had narrowed it; proceeding with nothing would report "no
-findings" about nothing. Likewise `--changed-vs` in a directory under no version control is **refused,
+findings" about nothing. Each explicit `--path` or glob must match at least one file, even beside other
+selectors that do, and a selection whose every file containment would withhold is refused the same way
+(`scope_selected_nothing`, naming the selector) before anything is spent. Likewise `--changed-vs` in a directory under no version control is **refused,
 not ignored** — and the refusal points you at the two baselines that do work there.
 
-**Scope narrows what reviewers are SHOWN, and nothing else.** Containment is unchanged: the copy still
-holds what it always did. And because a narrowed review is silent about everything it was not shown,
-the result carries a `scope` block with the selected count, the file list, and a fixed note saying so
-— the absence of a finding elsewhere means nobody looked, not that there is nothing there.
+**Scope narrows what reviewers are SHOWN, and nothing else.** A selector decides which files are
+embedded in the prompt and listed in the scope record; it is not an access limit. Containment is
+unchanged: the copy still holds what it always did, and an agentic CLI can still open other files in
+that copy on its own (see [security.md](security.md)). And because a narrowed review is silent about
+everything it did not show, the result carries a `scope` block with the selected count, the file
+list, and a fixed note saying so — the absence of a finding elsewhere means those files were not
+presented for review, not that there is nothing there.
+
+## What a review leaves out (workspace exclusions)
+
+Every review applies one exclusion rule set to everything it does with the tree: the prompt, the
+isolated copy, scope selection, inline workspaces and the write-back. Three kinds of path are excluded:
+
+- **Protected names**, at any depth: `.git`, `.aimesh`, the agent and IDE configuration directories
+  (`.claude`, `.cursor`, `.codex`, `.gemini`, `.vscode`, `.idea`, `.windsurf`) and the files
+  `.mcp.json`, `claude_desktop_config.json` and `.DS_Store`. Nothing re-includes them, and secrets on
+  the read denylist are never shown either (see [security.md](security.md)).
+- **Generic build and dependency directories**, at any depth: `tmp`, `node_modules`, `vendor`, `dist`,
+  `build`, `coverage` and `.cache`. These names usually hold generated or third-party files, but not
+  always: `internal/build` can be source. One excluded *below* the workspace root is reported as a
+  withheld caveat (`workspace_excluded`, rule `build/**`) naming the setting that brings it back; one at the
+  root is left out silently.
+- **Your own exclusions**, from `workspace.exclude`.
+
+The `workspace` section adjusts the generic set per repository:
+
+```yaml
+# .aimesh/review/config.yaml
+workspace:
+  include: [internal/build]   # review this directory although its name is generic
+  exclude: [testdata/large]   # never show this path to a reviewer
+```
+
+- **`include`** re-includes a path that is excluded only by a generic name, and only on that path:
+  `internal/build` comes back while a top-level `build/` stays excluded. A protected name inside an
+  included subtree stays excluded. An include may also name a directory above the generic one
+  (`internal` brings back every generic directory under it).
+- **`exclude`** adds exclusions; it can only narrow what is shown. A user exclusion produces no caveat.
+- Each entry is a workspace-relative path. An absolute or escaping entry, or the root itself, is refused
+  (`workspace_override_path_invalid`); an include that names or lies inside a protected name or a
+  secret is refused (`workspace_include_protected`); an entry that does not exist when the run starts
+  is refused (`workspace_override_path_missing`). An invalid configured entry refuses the configuration
+  layer when it loads; an invalid invocation value is a usage error (exit 2); either way nothing runs.
+
+On the CLI, `--set workspace.include=PATH` and `--set workspace.exclude=PATH` (repeatable, one path per
+value) replace the configured list for one run; `--set workspace.include=` with no path empties it.
+MCP `review_report` and `review_remediate` take `workspaceOverrides: {include, exclude}` per call, and an
+ACP turn takes the same object in `_meta.reviewmesh`; the servers read no saved configuration, so the
+call's value is the whole rule. A run that applies overrides records them as a `workspace_overrides`
+event and in `decisions/decision-set.json`; a `fromRun` remediation reuses the recorded overrides, and a
+per-call value that differs from them is refused (`workspace_overrides_conflict`).
 
 ## When a provider runs out (capacity is not integrity)
 
@@ -274,12 +377,15 @@ play at once — an enterprise quota, a flat subscription, purchased tokens, sta
 seat hitting its wall late in a panel is ordinary, and discarding three completed seats because the
 fourth was out of credit is the tool wasting your money on your behalf.
 
-So a capacity failure **degrades the panel** instead of halting the run:
+So a capacity failure **degrades the panel** instead of halting the run (unless it takes every seat of a
+cycle, see below):
 
 ```
-PARTIAL PANEL: 2 of 4 configured seat(s) answered.
-  lost reviewer-3     vendor-a/m3 — quota_exhausted
-  lost reviewer-4     vendor-b/m4 — timeout
+PARTIAL PANEL: 2 of 4 configured seat(s) answered the latest cycle.
+  lost reviewer-3     vendor-a/m3 — quota_exhausted (cycle 1)
+  lost reviewer-4     vendor-b/m4 — timeout (cycle 1)
+       adapter invocation failed: … (per-call limit 10m0s; raise it with --call-timeout (CLI)
+       or callTimeoutSeconds (MCP/ACP), or lower this seat's effort, currently "high")
   A provider ran out of capacity and the run continued rather than discarding the
   seats that had already answered. …read every agreement count against the seats
   that ANSWERED, not the panel you configured.
@@ -290,6 +396,13 @@ the review is not declared fine. The run reports a smaller panel, names which se
 what, and lets the denominator speak. The findings that survive came from the seats that ran — as
 true as it ever was, over a smaller number.
 
+**Losses accumulate across cycles.** A run with more than one outer cycle (a converging `apply` run;
+`report` and `patch` run one cycle) can lose a seat in any of them. Each `partialPanel.lost[]` entry names the `cycle` (1-based)
+that lost it, and a seat lost in two cycles appears once per cycle. `answered` counts the seats that
+answered the **latest** cycle — the denominator of that cycle's agreement counts. A seat lost in an
+earlier cycle was missing from the panel whose findings that cycle reported or applied, even when a
+later cycle ran in full, so the block stays present once any cycle lost a seat.
+
 **Its presence is the signal.** `partialPanel` is absent on a full panel rather than zeroed, so you
 never have to compare two counts to notice. The classification is the one already in the audit record
 (`clihint`), read rather than re-derived — a second classifier that disagreed with the first would be
@@ -298,6 +411,13 @@ the difference between a delivered review and a discarded one.
 **There is no minimum-seat floor**, deliberately. No threshold can be justified from anything: the
 honest denominator is however many answered, reported plainly, and the panel echo already accounts
 for every requested seat by name. A floor would be a number we made up standing where a fact belongs.
+
+**The one exception is zero.** A cycle in which no seat answered (every seat was lost to capacity before
+a round completed) reviewed nothing, so it halts with `panel_no_seat_answered` instead of completing:
+the run is not declared fine. The exit code, halt class and signal come from the lowest-index lost seat
+(a quota loss exits 4, class A; a timeout exits 8, class F), the message names every lost seat and its
+cause, and the halted outcome carries `partialPanel` with `answered: 0`. A cycle in which at least one
+seat answered is unaffected.
 
 **An unrecognized signal halts.** The capacity set is small and explicit — quota and timeout — rather
 than default-allow, so adding a failure mode to the classifier can never silently widen what a panel
@@ -309,7 +429,7 @@ will continue past.
 arithmetic and it does not say how *independent* those seats were — three seats agreeing means less
 when two of them run the same model behind two different vendor CLIs, because their errors correlate.
 
-So every result now carries what the panel **was**, and every panel finding carries what its
+So every result carries what the panel **was**, and every panel finding carries what its
 agreement was worth:
 
 - `composition` — the seats as configured, `distinctModels`, and `independence`
@@ -342,18 +462,18 @@ describes two proposers, here a whole panel.
 `--reviewer adapter=<name>,model=<m>[,effort=<e>]` composes an ad-hoc panel. The two halves are held
 to different standards, on purpose:
 
-- **The adapter must be one your configuration defines.** It is fail-closed and stays that way: an
+- **The adapter must be one aimesh knows** — a shipped shell or hosted-API recipe (a shell CLI on
+  `PATH` needs no configuration) or an ACP instance your configuration defines. It is fail-closed: an
   adapter is a binary this machine executes, and it is the thing that carries trust and
   identity-evidence capability.
 - **The model may be anything the adapter accepts.** A `modelCatalog` key (run `aimesh review list`
   to see them) resolves to that entry's pinned per-adapter argument and effort. Anything else is
   handed to the adapter **verbatim** and reported back as `modelSource: passthrough`.
 
-Requiring the model *string* to be pre-registered established nothing the identity layer does not
-establish independently — it verifies what answered, whatever the string said — while making real
-panels unexpressible: composing one meant editing your global config mid-task, which is a bad thing
-to have to do on someone else's behalf. exploremesh's `--explorer` has always worked this way; this
-is review agreeing with it.
+Pre-registering the model *string* would establish nothing the identity layer does not: it judges
+what answered from the evidence the adapter returns, whatever the string said. It would also make
+real panels unexpressible without editing your global config mid-task, which is a bad thing to have
+to do on someone else's behalf. exploremesh's `--explorer` works the same way.
 
 **A profile's own lanes are still held to the catalog.** The split is on who wrote the seat, not on
 what the string looks like: a config file declares the vocabulary it is then read against, so an
@@ -416,6 +536,51 @@ something a second *blind seat* does not — is plausible and unmeasured. Making
 precondition for measuring it: until you can see what the panel already disagreed about, there is
 nothing to compare a rebuttal against.
 
+## The remediation team
+
+By default the `author_remediator` writes each accepted finding's fix itself. Naming an optional
+**`remediation_worker`** seat makes that step a lead/worker team: the worker, usually a cheaper model,
+drafts the fix, and the `author_remediator` (the lead) checks it. The team logic comes from the
+[modelteam](https://github.com/Tim-Butterfield/modelteam) library; every policy around it is aimesh's.
+
+```bash
+aimesh review run --mode apply --profile my-profile \
+  --set remediation_worker.adapter=codex-cli --set remediation_worker.model=gpt-mini .
+```
+
+A saved profile can hold the seat as a `remediation_worker` lane instead, and MCP and ACP name it as
+`panel.remediation_worker`. On the CLI, a profile without the lane needs both `--set` halves; one half
+alone is refused (`remediation_worker_incomplete`). On every surface, a worker with the same adapter and
+model as the `author_remediator` is refused before anything is spent
+(`remediation_worker_same_as_lead`). Effort comes from the model the seat names, as for the
+`author_remediator`.
+
+For each finding the team works like this:
+
+1. The worker drafts the edits, or a `noEdit` decline. aimesh parses every draft first: a draft that does
+   not parse goes back to the worker with the parse error, and the lead never sees it.
+2. The lead checks a draft that parses against fixed criteria: one JSON object in the remediation shape,
+   a correct fix for exactly this finding, a minimal change, anchors copied verbatim from the file, and a
+   decline only when no safe fix is possible. A rejection goes back to the worker with the lead's
+   feedback.
+3. After two worker attempts the lead takes over and writes the fix itself. A takeover that does not
+   parse is asked once more.
+4. An accepted fix is applied like any other remediation, and an accepted decline writes nothing. When the
+   team produces nothing usable, the finding gets the deterministic `reviewmesh[…]` marker comment, as a
+   failed remediation does without a team, and the run records a warning.
+
+Every team call is held to the same governance as any other lane's call. Each runs in its own fresh
+containment copy, and a copy the model changed halts the run (M5). A proven identity mismatch on either
+seat halts it (Class E) rather than escalating to the lead. Each call has its own directory under the
+finding's call directory, `calls/<id>/<n>-<worker|lead>-<step>[-a<attempt>][-reask]`, holding its
+prompt, output, `call-status.json` and `model-verification.json`.
+
+`run-state.json` records the team in a `remediationTeam` section: both seats, one record per finding
+(its `fingerprint`, which matches the finding in the `--json` projection, who produced the result, any escalation to the lead, the outcome, and every call with its identity
+status, duration and reported token and cost figures), and the team's total spend. Usage a model did not
+report is absent, never zero. A report run writes nothing, so it never calls the worker and lists
+`remediation_worker` in `shape.skippedSteps`.
+
 ## Applying into a tree you were already working in
 
 `--mode apply` writes into your working tree, and **it does not care whether that tree was clean.**
@@ -423,10 +588,32 @@ Working with uncommitted changes is the normal state of the work, not an anomaly
 would fire on nearly every real invocation — and a precondition that fires constantly is one you
 learn to override by reflex, which makes it worth nothing anyway.
 
-**What you get instead is a precise undo.** `patches/changes.patch` is a complete reverse-appliable
-delta of everything the run wrote, produced on the apply path as well as the patch path. So
-`git apply -R` takes out exactly this run's edits and leaves yours alone. The blunt undo
-(`git checkout -- .`) takes both, so the precise one is the one to reach for.
+**What you get instead is a precise undo.** Every write window records a reverse-appliable delta of
+exactly what it wrote, on the apply path as well as the patch path: the first window in
+`patches/changes.patch`, and each later window of a converging apply (`review.maxOuterCycles` above 1)
+in `patches/cycle-<n>/changes.patch`, each beside its own `patch-summary.json`. Each window's receipt
+names its own patch (`patchArtifact`). `git apply -R` on those patches — every window's, the latest
+first — takes out exactly this run's edits and leaves yours alone; a run with one window has just
+`patches/changes.patch`. The blunt undo (`git checkout -- .`) takes both, so the precise one is the
+one to reach for. `patch-summary.json` is written before the commit with every file `applied: false`,
+and rewritten after a commit that succeeded with `applied: true` on each file it wrote, so it never
+claims a write that did not happen.
+
+**The patch format.** `changes.patch` is a git-style unified diff (`diff --git a/<f> b/<f>` headers,
+three lines of context, `--- /dev/null` for a created file, and the `\ No newline at end of file` marker),
+so `git apply` and `patch -p1` accept it and its reverse. Its body is **LF-normalized**: a line of a CRLF
+file appears without its CR. An apply run writes CRLF files with their own endings, but the patch does
+not carry them, so plain `git apply` (or `patch -p1`) of the patch, or of its reverse, to a CRLF file
+fails with "patch does not apply". `--ignore-whitespace` makes it apply but leaves the changed lines
+LF-only in a CRLF file. To apply or reverse it cleanly, convert the file to LF, apply, and convert back:
+
+```
+perl -pi -e 's/\r\n/\n/' path/to/file
+git apply <run>/patches/changes.patch          # or: git apply -R … to undo
+perl -pi -e 's/\n/\r\n/' path/to/file
+```
+
+This assumes the file was uniformly CRLF; a file that mixes endings comes back uniformly CRLF.
 
 The tree's state **is** recorded: an apply into a dirty tree emits a `workspace_dirty` event with
 the paths involved, so a run read later says plainly that the tree was not clean when it was
@@ -440,42 +627,80 @@ this tree is under no version control, so reverse-applying <run>/patches/changes
 ONLY way to undo what this run is about to write (`git apply -R <patch>`, or `patch -R -p1 < <patch>`)
 ```
 
-Such a tree gets a project state directory created for it before the run, so its only recovery
+On a later window the message names that window's patch and adds that the run wrote in more than one
+window, so every window's `changes.patch` under `<run>/patches` must be reversed, that one first.
+
+Prefer `git apply -R` for the undo: the BSD `patch` that ships with macOS cannot reverse a change
+whose new side is an empty file (one the run emptied), while `git apply -R` can. `git apply` works
+outside a repository.
+
+Such a tree (one with no `.git` or `.hg` marker) gets a project state directory created for it before
+an `apply` run — not a dry run, and only once the workspace has passed admission (and, for a `fromRun`
+write, the trusted-root and identity checks) — so its only recovery
 artifact does not land in the OS temp directory, the most disposable place there is. That is the one
 case where creating state unasked is right: we are
 already about to write into this tree by explicit instruction, and declining to also write the means
 of undoing that is restraint aimed at the wrong thing. A configured artifact directory is never
 relocated — only the unconfigured fallback is.
 
-What the write path *does* defend hard against is a **targeted file changing during the run**:
-base-hash pins, verified twice, the second time inside the commit window. That is a different
+What the write path *does* defend hard against is a **targeted file changing during the run**. A
+full-cycle `patch` or `apply` run hashes the reviewable files when each cycle starts. When that cycle's
+write window opens, every target must still hold those bytes: one that changed while the reviewers and
+the adjudicator ran halts the run with `stale_decision_set` (exit 7) and **nothing is written** — the
+findings were judged against content that no longer exists. The live destinations are then checked
+against the same pins again inside the commit (for a patch, against the diff's base). A `fromRun`
+write is held to the same rule against the base hashes its source run recorded. That is a different
 question from whether the tree was already dirty, and it is the one that can actually corrupt a
 write.
 
-## Reviewing a tree the denylist protects (`--allow-protected-paths`)
+A write run, whether a full cycle or a `fromRun` replay, preflights its remediation lanes the way a
+review does: a remediator or worker adapter that is not registered (`adapter_not_registered`) or not
+available (`adapter_unavailable`) refuses the run before any write rather than being skipped silently.
+The reviewed root's identity is re-verified once the write window is entered and before anything is
+committed (`remediation_workspace_identity_changed`). A write cancelled before its window opens makes
+no further copy or model call, so it may leave no `journal.json`; the receipt still records every
+finding as `remediate_cancelled`. A staged file the copy could not have shown is refused with
+`remediation_copy_file_withheld`, and a write-guard refusal at the diff is an M6 containment halt with
+the resolver's reason, not `remediation_diff_failed` (see [security.md](security.md#5-remediation-over-mcp-and-acp-what-the-write-grant-does-and-does-not-protect)).
 
-Containment refuses `.git`, `.claude`, `.cursor`, `.codex`, `.gemini`, `.vscode`, `.idea` and
-`.windsurf` as write destinations, and refuses a workspace root that sits inside one. The reason is
-specific: `.git/hooks/**` and `.vscode/mcp.json` **execute code on the next command**, so an edit
-there escapes the review that proposed it.
+## Reviewing a tree the denylist protects (`--allow-protected-path`)
 
-**`.aimesh` is not on that list.** Run artifacts live in `.aimesh/{review,explore}/runs/**`, and
-reading a previous run is ordinary work that some modes exist to do — so a run directory can be
-named as a workspace with no flag at all. It stays write-denied (nothing model-authored edits the
-config beside those runs) and stays excluded from a walk (reviewing a *project* does not drag its
-run artifacts into the payload). Naming a run directory and walking past one are different acts.
+Containment refuses `.git`, `.claude`, `.cursor`, `.codex`, `.gemini`, `.vscode`, `.idea`,
+`.windsurf`, `.mcp.json` and `claude_desktop_config.json` as write destinations, and refuses a
+workspace root that sits inside one. The reason is specific: `.git/hooks/**` and `.vscode/mcp.json`
+**execute code on the next command**, so an edit there escapes the review that proposed it.
 
-But those are also ordinary directories that people own, and `~/.claude/hooks` is somebody's actual
-source tree. `--allow-protected-paths` admits such a root and permits writes inside it. It is an
-operator act on every surface — a flag on `review run`, a launch flag on `review acp` / `review mcp`
-— and for a sharper reason than the other waivers: a caller that could grant itself this could
-arrange to run its own code on your machine later.
+**`.aimesh` is never written, but a root inside it is admitted.** Run artifacts live in
+`.aimesh/{review,explore}/runs/**`, and reading a previous run is ordinary work that some modes exist
+to do — so a run directory can be named as a workspace with no flag at all. Nothing model-authored is
+ever written there, and no flag changes that. It stays excluded from a walk (reviewing a *project*
+does not drag its run artifacts into the payload), so a `.aimesh` directory *below* the workspace root
+is never copied or targeted. Naming a run directory and walking past one are different acts.
+
+But the agent and IDE configuration directories are also ordinary directories that people own, and
+`~/.claude/hooks` is somebody's actual source tree. `--allow-protected-path <path>` (repeatable) names
+one file, or one directory meaning its subtree, at or under which that configuration family is
+lifted: a workspace root there is admitted and writes inside it are permitted. It is an operator act
+on every surface — a flag on `review run`, a launch flag on `review acp` / `review mcp` — and for a
+sharper reason than the other waivers: a caller that could grant itself this could arrange to run its
+own code on your machine later.
+
+Each waiver is checked before anything runs, and a refusal is a usage error (exit 2):
+
+- a waiver that names a secret, a `.git` component or `.aimesh` is refused with
+  `scope_waiver_unwaivable` — no waiver reaches `.git` or `.aimesh`;
+- a waiver outside the roots it applies to (the workspace on the CLI, the `--root` ceiling on a
+  server) is refused with `scope_waiver_outside_root`. A server launched with no `--root` applies a
+  waiver only inside each call's own paths.
+
+The waivers in force are announced on stderr and recorded as a `protected_path_waivers` warning event
+in `logs/events.jsonl`, with the canonical paths in `data.paths`.
 
 **It does not unlock secrets, and no flag does.** `.env*`, `.ssh`, `.gnupg`, `.aws`, `.azure`,
 `.gcloud`, `.kube`, `.docker`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials` and
 private-key material stay refused for **reads as well as writes**. The asymmetry is deliberate: an
 unwanted edit is recoverable from the journal and the patch artifact, while a secret that reached a
-prompt has reached a vendor and cannot be recalled. Root confinement is untouched too — the waiver
+prompt has reached a vendor and cannot be recalled. Root confinement is untouched too — a waiver
 widens which *names* are allowed inside a root, never which roots exist.
 
 ## Judging against a large specification
@@ -503,11 +728,20 @@ copy** — before any edit, and again after every edit — and record what happe
 aimesh review run . --mode apply --verify-cmd "go build ./..." --verify-cmd "go test ./..."
 ```
 
-**Nothing model-authored is ever executed.** The commands come from your command line, and they run in
-a copy of your own project. These are commands you already run on that tree, so the threat model is
-exactly what it was. (Running reviewer-proposed reproducers would be a different thing entirely — it
-inverts the containment guarantee, needs a real sandbox this project does not have, and is refused
-until it does.)
+**You choose the command; it can still run model-authored code.** The commands come only from the
+operator — your command line, or a launch flag on `review acp` / `review mcp` — and a caller can never
+name one. Choosing is not the same as triggering, though: on a server launched with `--verify-cmd`,
+every caller's `patch` or `apply` turn runs them, and a caller's `report` turn runs the
+baseline pass when the server was also launched with `--verify-baseline`. The second pass runs the command on the copy **after the
+remediation edits are in it**, and a build or test command executes the code it builds: a remediated
+`_test.go`, `Makefile`, `package.json` script or build file runs as your user, with your environment,
+and with no sandbox. Enable `--verify-cmd` only on a tree whose remediated code you are willing to
+execute, exactly as you would before running your test suite on a model-written change by hand.
+aimesh never runs a command a reviewer proposes (a reviewer-supplied reproducer would need a real
+sandbox this project does not have).
+
+**The post-commit pass cannot prevent the write.** In `apply` mode the second pass runs after the
+commit to your tree has finished; a `broken` delta reports the damage, it does not stop it.
 
 **Read the `delta`, not the colour.**
 
@@ -540,7 +774,15 @@ artifacts look exactly like source.
 
 On **report** runs the commands do not run unless you add `--verify-baseline`: there is no "after", so
 you would pay the full cost of your suite for a single baseline fact. `--verify-timeout` bounds each
-command (default 5m); at most 8 commands, since each is a real process run twice.
+command (default 5m); at most 8 commands, since each is a real process run twice. Each command runs
+through the platform shell (`/bin/sh -c`, or `cmd.exe /C` on Windows). A command cut short by its
+timeout or by the run's cancellation is recorded as timed out, which makes the delta `not_comparable`.
+A command that exits 0 but leaves a background process holding its output is a pass. Only the last 4 KiB
+of each command's combined output is kept, while it runs.
+
+On a converging apply with more than one write window, the run-level verification report compares the
+first window's baseline with the latest window's after-pass, so it spans every window; each window's
+own `verification.json` stays under `remediation/` and `remediation/cycle-<n>/`.
 
 On the **agent surfaces** it is a launch flag — `aimesh review acp --verify-cmd …`, `aimesh review mcp
 --verify-cmd …` — and this is the strictest case of that rule in the codebase rather than another
@@ -562,8 +804,8 @@ reported exactly like any other, at its own severity, in its own place in the li
 leniency. A reviewer that named the wrong file may have found a real defect a line away, in a file it
 half-remembered, or in a file the collector never showed it — and a host that cannot read the code is
 in no position to decide which. The host knows one thing, that the pointer did not resolve, and
-reporting that is the whole of what it is entitled to say. (Same rule as
-[model identity](model-identity.md): recorded, never acted on.)
+reporting that is the whole of what it is entitled to say. (The same rule applies to any
+[model identity](model-identity.md) short of a proven mismatch: recorded, never acted on.)
 
 **`grounded` is a floor, not a verification.** It says the finding points at something real. It says
 nothing about whether the code there does what the finding claims — no execution, no semantics, just
@@ -585,8 +827,9 @@ The per-finding `status` is one of:
 
 That last-but-one row is a deliberate design choice rather than a gap. A `Location` is model-authored
 free text, so it is often a sentence — *"the retry loop near the top"*. The pass will only treat a
-location as a symbol when it is a single identifier-shaped token; anything wordier is reported
-unchecked. It would rather say "I did not check this" than accuse a correct finding of pointing
+location as a symbol when it is a single identifier-shaped token, and as lines only when it is a pure
+line reference or says so explicitly (`line 42`, `lines 10-20`, `L42`); anything wordier, including a
+number that is not a line (`HTTP 404`), is reported unchecked. It would rather say "I did not check this" than accuse a correct finding of pointing
 nowhere, because an unchecked location costs a reader nothing while a false `symbol_absent`
 discredits a real finding.
 
@@ -626,7 +869,7 @@ aimesh review run --report --authority docs/design.md:1012-3033 .
 ```
 
 The first names a top-level section; the second is an explicit byte range (start inclusive, end
-exclusive) — the form the budget refusal prints, so it can be pasted back verbatim. Both resolve, at
+exclusive), counted in the file's raw bytes. Both resolve, at
 the flag boundary, into the same `ranges` declaration `--authority-manifest` takes: the run records
 concrete byte offsets rather than a heading that might resolve differently on a later read, the
 inclusion manifest says `complete: false` with its own embedded hash, and the omitted spans are
@@ -656,7 +899,7 @@ What it guarantees, and what it refuses:
 |---|---|
 | **Root-scoped reads.** Naming a path is consent to read *that path*; the non-overridable read denylist still applies, so a `.env` or key file is never admitted as "authority". | exit **6**, `scope_read_denied` / `scope_outside_root` |
 | **Hash pinning.** `--authority-hash` is checked against the bytes read, so a document cannot change between a report run and the apply run acting on it. | exit **7**, `authority_hash_mismatch` |
-| **No silent truncation.** A declared document is embedded exactly as declared, at any size — there is no byte budget, because how much context a model can take is the model's business. Partial inclusion happens **only** through declared `ranges`, and the manifest then records `complete: false` with both hashes. The one cap left is the **count**: 8 documents. | exit **7**, `authority_too_many_docs` |
+| **No silent truncation.** A declared document is embedded exactly as declared, at any size — there is no byte budget, because how much context a model can take is the model's business. Partial inclusion happens **only** through declared `ranges`, and the manifest then records `complete: false` with both hashes. The one cap is the **count**: 8 documents. | exit **3**, `authority_too_many_docs` |
 | **Provenance split.** Inline `content` authority is **report-mode only** and never reaches the host adjudicator — otherwise a model could supply the intent, its peers "find deviations" from it, and the host would write the result with no human artifact in the loop. | exit **3**, `authority_inline_mode_invalid` |
 | **The write-path rule.** An applied hunk must trace to evidence in the workspace copy. A finding supported only by authority text is **reported** and marked `applyable: false` (`applyRefusalReason: authority_only`) — never written. | — (reported, not applied) |
 
@@ -668,7 +911,7 @@ The same capability is available on the ACP surface as `_meta.reviewmesh.authori
 
 Point lanes at real model CLIs with `aimesh review setup` — install and authenticate whichever you use (Claude Code, Codex, Ollama, Antigravity via `agy`, a Devin CLI gateway). reviewmesh **detects and safely probes** configured binaries and surfaces native CLI auth/trust/model errors, but it never logs in for you — browser/device login and folder-trust stay native to each CLI.
 
-Each reviewer call records a **model-identity** status (`verified` / `self_reported` / `unknown` / `mismatch`) and surfaces it as a caveat on the run. It is reported, never enforced: a lane's findings are used whatever its identity says, because what a reviewer *found* is what decides whether it matters. See [docs/model-identity.md](../docs/model-identity.md) and the per-adapter recipes in [docs/adapters.md](../docs/adapters.md).
+Each model call records a **model-identity** status (`verified`, `observed`, `ambiguous`, `accepted`, `reported`, `self_reported` or `unknown`); anything short of `verified` is surfaced as a caveat on the run and never changes what happens: a lane's findings are used whatever such a status says, because what a reviewer *found* is what decides whether it matters. The one exception is a **proven mismatch** — proving evidence (tier `envelope`) that a model violating the seat's request served the call — which fails the call and halts the run (Class E, reason `model_identity_mismatch`, exit 5). See [docs/model-identity.md](../docs/model-identity.md) and the per-adapter recipes in [docs/adapters.md](../docs/adapters.md).
 
 For sensitive material, configure local (Ollama) models for every role to keep reviews entirely on your machine — e.g. create the example profile with `aimesh review setup --profile fully-local-ollama`. See [docs/security.md](../docs/security.md).
 
@@ -687,12 +930,12 @@ A halt reports a plain-English reason; audit files (`call-status.json` / `halt-r
 | Class A | Adapter/auth/binary problem (CLI not found, non-zero exit) |
 | Class B | Provider quota exhausted *(reserved)* |
 | Class C | Provider capacity/overload *(reserved)* |
-| Class D | Requested model unavailable *(reserved)* |
-| Class E | Silent model fallback, or a proven strong-evidence model-identity mismatch |
-| Class F | Transient failure or cancellation |
+| Class D | Requested model unavailable: the executor refused the call before the prompt because it does not offer the requested model (reason `model_unavailable`) |
+| Class E | A proven model-identity mismatch: proving evidence shows a model that violates the seat's request served the call |
+| Class F | Transient failure or cancellation. On a blind reviewer seat, a call that fails with the `timeout` signal is a [capacity loss](#when-a-provider-runs-out-capacity-is-not-integrity), not a halt |
 | Class G | Output not parseable as schema-valid JSON (after one retry) |
 | M5 | Containment breach: the isolated reviewer copy was modified |
-| M6 | Path confinement: a read or write was refused by the workspace scope policy (outside every allowed root, or a protected path — `.env*`, key material, `.git`, local state/agent config) |
+| M6 | Path confinement: a path was refused by the workspace scope policy (outside every allowed root, or a protected path — `.env*`, key material, `.git`, local state/agent config) — a halt. A *remediation target* on the write denylist is not M6: that finding is a recorded refusal (`apply_refused_protected_path`, exit 7, no halt record) and the rest of the write proceeds |
 
 These map to process exit codes: `0` success · `1` findings (with `--fail-on-findings`/`--ci`) · `2` usage · `3` config · `4` adapter · `5` model/identity · `6` containment · `7` policy/cap · `8` internal.
 
@@ -714,7 +957,8 @@ fresh install with no setup step.
   [adapters.md → Which adapters are available where](adapters.md#which-adapters-are-available-where).
 - **The panel is composed per call.** `reviewers[]` (1..16 seats) and `author_remediator` are required;
   `cross_check` and `verifier` run only when named, and a run without them lists them in
-  `shape.skippedSteps`. Each seat names a launched adapter and the exact model identifier that adapter's
+  `shape.skippedSteps`. `remediation_worker` is optional too, and makes remediation a
+  [team](#the-remediation-team). Each seat names a launched adapter and the exact model identifier that adapter's
   CLI accepts; the server passes it through verbatim. Effort is per seat on `reviewers[]` only.
 - **Scope is declared per call.** `workspace` is an absolute directory and is the call's root; `roots`
   adds other absolute directories the call reads (for example a project folder holding authority
@@ -728,6 +972,14 @@ fresh install with no setup step.
   reviewed; a different workspace is refused.
 - **Before paying:** `dryRun` prices the run with no model call; `verifyReadiness` spends one bounded call
   per distinct adapter/model to prove each can do real work before the panel runs.
+- **The per-call time limit** is `callTimeoutSeconds` on `review_report`, `review_remediate` and an ACP
+  turn's `_meta.reviewmesh` (1..7200, default 600 — the CLI's `--call-timeout`). It may not exceed the
+  server's `--turn-timeout`; a larger value is refused as invalid params, so a caller that needs longer
+  calls asks the operator to raise `--turn-timeout` too.
+- **The host self-review** (`--include-host-review` on the CLI) is `includeHostReview` on `review_report`
+  and `_meta.reviewmesh.includeHostReview` on an ACP `report` turn. It is report-only on every surface:
+  `review_remediate` and a `patch` or `apply` turn refuse it before any spend
+  (`host_self_review_mode_invalid`).
 
 ## Documentation
 

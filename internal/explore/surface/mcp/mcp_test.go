@@ -15,10 +15,10 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -96,7 +96,7 @@ func (f *fakeExplorer) Run(ctx context.Context, plan roster.Plan, raw schema.Raw
 	}
 	return pipeline.Result{
 		Mode:           raw.Mode,
-		Formulation:    schema.Formulation{Source: schema.FormulationFreeMap},
+		Formulation:    schema.Formulation{Source: schema.FormulationFreeSource},
 		CollatorStatus: schema.IdentityVerified,
 		Envelopes:      envs,
 		Output:         schema.CollatorOutput{SynthesisSummary: "synthesized", Findings: []schema.Finding{{Statement: "f1"}}},
@@ -124,7 +124,7 @@ func (f *fakeExplorer) opts() pipeline.Options {
 }
 
 // fakeConfig supplies the `list`/`doctor` projections. The readiness detail deliberately CONTAINS an
-// absolute path, because meshcore composes those details and the surface's job is to strip them.
+// absolute path, because internal/doctor composes those details and the surface's job is to strip them.
 type fakeConfig struct{}
 
 func (fakeConfig) Adapters() []mcp.AdapterFact {
@@ -285,6 +285,9 @@ func TestToolsList_DeclaresTheContract(t *testing.T) {
 		if byName[n] == nil {
 			t.Fatalf("tool %q is not declared (got %v)", n, byName)
 		}
+	}
+	if len(res.Tools) != len(want) {
+		t.Errorf("declared tools = %d, want exactly %v (the model-facing text is checked against this list)", len(res.Tools), want)
 	}
 	// ANNOTATIONS. Only the read-only tools may claim readOnlyHint: the explore tools spawn
 	// processes and spend money, and a host uses this hint to decide whether to ask the human first.
@@ -807,14 +810,32 @@ func TestGovernor_ThereIsNoAdmissionCap(t *testing.T) {
 	}
 }
 
-// maxParallel is refused rather than clamped: a caller who says "two at a time" because that is what
-// their machine can host must not silently get the whole panel.
-func TestExploreArgs_MaxParallelIsRefusedBelowOne(t *testing.T) {
-	s := connect(t, newServer(t, &fakeExplorer{}))
+// A negative maxParallel is refused rather than clamped, and nothing runs; 0, like an omitted value, is
+// the whole panel, as on the CLI and ACP.
+func TestExploreArgs_MaxParallel(t *testing.T) {
+	exp := &fakeExplorer{}
+	s := connect(t, newServer(t, exp))
 	if _, err := s.CallTool(context.Background(), &sdk.CallToolParams{
-		Name: "explore", Arguments: exploreArgs(map[string]any{"maxParallel": 0}),
+		Name: "explore", Arguments: exploreArgs(map[string]any{"maxParallel": -1}),
 	}); err == nil {
-		t.Fatal("maxParallel: 0 must be refused")
+		t.Fatal("maxParallel: -1 must be refused")
+	}
+	exp.mu.Lock()
+	calls := exp.calls
+	exp.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("a refused value ran %d exploration(s)", calls)
+	}
+	for _, n := range []int{0, 2} {
+		if out := structured(t, call(t, s, "explore", exploreArgs(map[string]any{"maxParallel": n}))); out["state"] != "complete" {
+			t.Fatalf("maxParallel %d: %v", n, out)
+		}
+		exp.mu.Lock()
+		got := exp.gotOpts.MaxParallel
+		exp.mu.Unlock()
+		if got != n {
+			t.Errorf("maxParallel %d reached the pipeline as %d", n, got)
+		}
 	}
 }
 
@@ -837,11 +858,15 @@ func TestGovernor_OversizedArgumentsAreRefusedBeforeAnySpend(t *testing.T) {
 	s := connect(t, newServer(t, exp))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, err := s.CallTool(ctx, &sdk.CallToolParams{Name: "explore", Arguments: map[string]any{
-		"purpose": "x", "criteria": []string{"c"}, "mode": "challenge", "artifact": strings.Repeat("A", (1<<20)+64),
-	}})
+	// The call is valid in every other respect, so only the size bound can refuse it.
+	_, err := s.CallTool(ctx, &sdk.CallToolParams{Name: "explore", Arguments: exploreArgs(map[string]any{
+		"mode": "challenge", "artifact": strings.Repeat("A", (1<<20)+64),
+	})})
 	if err == nil {
 		t.Fatal("an oversized artifact must be refused")
+	}
+	if !strings.Contains(err.Error(), "byte limit for one call") {
+		t.Errorf("refusal = %v, want the argument size limit named", err)
 	}
 	if exp.callCount() != 0 {
 		t.Errorf("explorer ran %d times; an oversized request must be refused BEFORE any spend", exp.callCount())

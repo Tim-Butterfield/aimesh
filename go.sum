@@ -1,3 +1,7 @@
+github.com/Tim-Butterfield/modelcall v0.2.0 h1:xjqlNH2FB8GAG2jTgmCDwBQZXyLi7GiaHxlczU76lLQ=
+github.com/Tim-Butterfield/modelcall v0.2.0/go.mod h1:7pB8A1gabj1WK5IMAiwCUuReDb8RlhXhbEG5SMd6Thk=
+github.com/Tim-Butterfield/modelteam v0.1.0 h1:ulSWHBLFrPpvOtgEcrQ7S+pzHV1AFuV5+PGcQ/9/FrQ=
+github.com/Tim-Butterfield/modelteam v0.1.0/go.mod h1:z/8LrbvYh4kmmeGxLf3WFfLg+TavIH7LGO+blMcr9is=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
 github.com/golang-jwt/jwt/v5 v5.3.0 h1:pv4AsKCKKZuqlgs5sUmn4x8UlGa0kEVt/puTpKx9vvo=

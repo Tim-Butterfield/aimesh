@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+
+	"github.com/Tim-Butterfield/aimesh/internal/gitenv"
 )
 
 // gitRepo turns a directory into a git repository with one committed file, or skips.
@@ -29,7 +30,7 @@ func gitRepo(t *testing.T, dir string) {
 		{"commit", "-q", "--no-gpg-sign", "-m", "base"},
 	} {
 		c := exec.Command("git", args...)
-		c.Dir, c.Env = dir, model.CleanGitEnv()
+		c.Dir, c.Env = dir, gitenv.Clean()
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Skipf("git %v: %v: %s", args, err, out)
 		}
@@ -109,7 +110,7 @@ func TestApply_ADirtyTreeIsRecordedNotRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := exec.Command("git", "add", "-A")
-	c.Dir, c.Env = ws, model.CleanGitEnv()
+	c.Dir, c.Env = ws, gitenv.Clean()
 	_ = c.Run()
 
 	req := baseRequest(t, ws, review.ModeApply)
@@ -158,7 +159,7 @@ func TestApply_APlainFolderIsNotRefused(t *testing.T) {
 func TestEnsureDurableRunDir_OnlyForTheTreeWithNoOtherWayBack(t *testing.T) {
 	t.Run("no VCS and no init: the state dir is created", func(t *testing.T) {
 		ws := t.TempDir()
-		got, ok := EnsureDurableRunDir(context.Background(), ws, "apply", localstate.TempRunDir(reviewComponent))
+		got, ok := EnsureDurableRunDir(ws, "apply", localstate.TempRunDir(reviewComponent))
 		if !ok {
 			t.Fatal("the tree with no other way back must get a durable run directory")
 		}
@@ -177,7 +178,7 @@ func TestEnsureDurableRunDir_OnlyForTheTreeWithNoOtherWayBack(t *testing.T) {
 			t.Fatal(err)
 		}
 		gitRepo(t, ws)
-		if _, ok := EnsureDurableRunDir(context.Background(), ws, "apply", localstate.RunDir(reviewComponent, "")); ok {
+		if _, ok := EnsureDurableRunDir(ws, "apply", localstate.TempRunDir(reviewComponent)); ok {
 			t.Error("a repository already has a way back; nothing should be created")
 		}
 		if _, err := os.Stat(filepath.Join(ws, localstate.HomeDirName)); !os.IsNotExist(err) {
@@ -185,9 +186,27 @@ func TestEnsureDurableRunDir_OnlyForTheTreeWithNoOtherWayBack(t *testing.T) {
 		}
 	})
 
+	// A repository whose status query fails is still a repository: an unanswered query is not
+	// evidence that the tree has no version control.
+	t.Run("a repository whose status cannot be read is left alone", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.Mkdir(filepath.Join(ws, ".git"), 0o755); err != nil { // a marker git cannot read
+			t.Fatal(err)
+		}
+		if d := ProbeWorkspaceDirtiness(context.Background(), ws); d.Known {
+			t.Skipf("git answered for an empty .git directory (%+v); this case needs an unanswered query", d)
+		}
+		if _, ok := EnsureDurableRunDir(ws, "apply", localstate.TempRunDir(reviewComponent)); ok {
+			t.Error("an unanswered status query was read as no version control")
+		}
+		if _, err := os.Stat(filepath.Join(ws, localstate.HomeDirName)); !os.IsNotExist(err) {
+			t.Error("a state directory was created in a repository")
+		}
+	})
+
 	t.Run("a report run is left alone", func(t *testing.T) {
 		ws := t.TempDir()
-		if _, ok := EnsureDurableRunDir(context.Background(), ws, "report", localstate.TempRunDir(reviewComponent)); ok {
+		if _, ok := EnsureDurableRunDir(ws, "report", localstate.TempRunDir(reviewComponent)); ok {
 			t.Error("a run that writes nothing needs no undo, so it needs no state directory")
 		}
 	})
@@ -197,7 +216,7 @@ func TestEnsureDurableRunDir_OnlyForTheTreeWithNoOtherWayBack(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(ws, localstate.HomeDirName), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		got, ok := EnsureDurableRunDir(context.Background(), ws, "apply", localstate.TempRunDir(reviewComponent))
+		got, ok := EnsureDurableRunDir(ws, "apply", localstate.TempRunDir(reviewComponent))
 		want := filepath.Join(ws, localstate.HomeDirName, reviewComponent, localstate.RunsSubdir)
 		if !ok || got != want {
 			t.Errorf("dir = %q, %v; want %q", got, ok, want)
@@ -206,7 +225,7 @@ func TestEnsureDurableRunDir_OnlyForTheTreeWithNoOtherWayBack(t *testing.T) {
 
 	t.Run("a configured artifact directory is never relocated", func(t *testing.T) {
 		ws := t.TempDir()
-		if _, ok := EnsureDurableRunDir(context.Background(), ws, "apply", t.TempDir()); ok {
+		if _, ok := EnsureDurableRunDir(ws, "apply", t.TempDir()); ok {
 			t.Error("a directory an operator chose must not be overruled")
 		}
 	})

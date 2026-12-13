@@ -1,9 +1,15 @@
 package run
 
 import (
+	"time"
+
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
+
+// callAttempts is how many times one analysis or adjudication call can be made: the call and its one
+// corrective retry on a result that does not parse (runSemanticPass, hostAdjudicationCall).
+const callAttempts = 2
 
 // shapeOf computes what this run would do, for a dry run to disclose (see review.RunShape). It uses
 // the already-resolved plan and panel. It fails on the same round-budget error and containment refusal
@@ -23,8 +29,10 @@ func (m *Manager) shapeOf(req Request, plan review.RunPlan, seats []review.LaneR
 		Mode:        plan.Mode,
 		Surface:     plan.Surface,
 		MaxParallel: req.MaxParallel,
-		PanelRounds: budget.total,
-		Writes:      plan.Mode == review.ModePatch || plan.Mode == review.ModeApply,
+		// The limit this manager's registry was built with (see forCall).
+		CallTimeoutSeconds: int(m.callTimeout / time.Second),
+		PanelRounds:        budget.total,
+		Writes:             plan.Mode == review.ModePatch || plan.Mode == review.ModeApply,
 	}
 	for _, s := range seats {
 		shape.Seats = append(shape.Seats, review.ShapeSeat{
@@ -60,20 +68,21 @@ func (m *Manager) shapeOf(req Request, plan review.RunPlan, seats []review.LaneR
 	// Floor: every seat runs one round, every informed lane runs once, and no adjudication call is
 	// needed.
 	cycleMin := len(seats)
-	// Ceiling: the panel spends its whole round budget and every lane's output needs a host
-	// adjudication.
-	cycleMax := budget.total + hostCall
+	// Ceiling: the panel spends its whole round budget, every lane's output needs a host
+	// adjudication, and every one of those calls takes its corrective retry (callAttempts).
+	adjMax := callAttempts * hostCall
+	cycleMax := callAttempts*budget.total + adjMax
 	if req.IncludeHostReview && hasHost {
 		cycleMin++
-		cycleMax += 1 + hostCall
+		cycleMax += callAttempts + adjMax
 	}
 	if hasCC {
 		cycleMin++
-		cycleMax += 1 + hostCall
+		cycleMax += callAttempts + adjMax
 	}
 	if hasVerifier {
 		cycleMin++
-		cycleMax += 1 + hostCall
+		cycleMax += callAttempts + adjMax
 	}
 
 	// Report and patch commit nothing, so the outer cycle breaks after one pass whatever
@@ -83,16 +92,10 @@ func (m *Manager) shapeOf(req Request, plan review.RunPlan, seats []review.LaneR
 		shape.OuterCycles = maxOuter
 	}
 
-	// Run-level calls outside the cycle: the final self-critique (only when something was dismissed),
-	// or the host readiness check when ValidateHostAdjudication is set.
-	runLevelMax := 0
-	if req.ValidateHostAdjudication {
-		if plan.Mode == review.ModeReport {
-			runLevelMax += hostCall
-		}
-	} else {
-		runLevelMax += hostCall
-	}
+	// Run-level calls outside the cycle: the final self-critique, only when something was dismissed.
+	runLevelMax := adjMax
+	// Per-finding remediation calls on a write run are not counted: their number follows the accepted
+	// findings, which only the run itself learns.
 
 	// Readiness probes always run when enabled, so they count in both bounds.
 	if req.VerifyReadiness {
@@ -102,12 +105,13 @@ func (m *Manager) shapeOf(req Request, plan review.RunPlan, seats []review.LaneR
 	shape.MaxModelCalls = shape.OuterCycles*cycleMax + runLevelMax + shape.ReadinessProbes
 
 	// Preview the payload the calls would carry by walking the live tree under the collector's rules,
-	// copying nothing. The protected-path waiver is passed so the preview matches the real run.
-	pay, perr := workspace.PreviewPayloadWith(req.Workspace, req.AllowProtectedPaths)
+	// copying nothing. The protected-path waiver and the workspace overrides are passed so the preview
+	// matches the real run.
+	pay, perr := workspace.PreviewPayloadWith(req.Workspace, req.ProtectedWaivers, req.exclusions)
 	if perr != nil {
 		return review.RunShape{}, collectFault(perr)
 	}
-	shape.Payload = payloadOf(pay)
+	shape.Payload = payloadOf(scopedPayload(pay, req.scopeFiles))
 	return shape, nil
 }
 

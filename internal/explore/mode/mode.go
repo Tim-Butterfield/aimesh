@@ -134,12 +134,16 @@ func (s ModeSpec) CheckTask(raw schema.RawTask) error {
 	return s.ValidateTask(raw)
 }
 
-// ValidateTask runs the task check of the mode named name. It returns nil for an unknown mode, which
-// callers reject separately.
+// ValidateTask is the check every surface runs on a task before any spend: it refuses a parameter that
+// belongs to another mode and a blank declared option, then runs the mode's own task check. It returns
+// nil for an unknown mode, which callers reject separately.
 func ValidateTask(name string, raw schema.RawTask) error {
 	spec, ok := Resolve(name)
 	if !ok {
 		return nil
+	}
+	if err := checkParameters(spec.Name, raw); err != nil {
+		return err
 	}
 	return spec.CheckTask(raw)
 }

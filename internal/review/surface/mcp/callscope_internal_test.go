@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 func mkdir(t *testing.T, parent, name string) string {

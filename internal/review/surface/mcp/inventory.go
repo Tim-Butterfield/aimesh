@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // This file builds the sanitized configuration projection behind review_list and review_doctor.
@@ -20,9 +20,11 @@ import (
 type AdapterFact struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"displayName,omitempty"`
-	// Kind is "shell" for a built-in CLI recipe, or "fake" for the internal test adapter.
+	// Kind is "shell" for a built-in CLI recipe, "http" for a built-in hosted-API recipe, or "fake" for
+	// the internal test adapter.
 	Kind string `json:"kind"`
-	// Available reports whether the adapter's CLI can be started right now; Reason says why not.
+	// Available reports whether the adapter can be used right now (its CLI can be started, or its API
+	// key is set); Reason says why not.
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
 	// Source is where the operator named the adapter: "flag" or "env".
@@ -49,8 +51,12 @@ type Config interface {
 }
 
 // pathRE matches an absolute or home-relative path appearing as its own token. Readiness details come
-// from meshcore and may name binary locations, so they are sanitized here.
-var pathRE = regexp.MustCompile(`(^|[\s"'(\[=:,])((?:[A-Za-z]:[\\/]|~[\\/]|[\\/])[^\s"'\)\],;]{2,})`)
+// from internal/doctor and may name binary locations, so they are sanitized here.
+//
+// A directory name may contain spaces (`/Users/jo/My Projects/app`), so the match runs on across
+// spaces for as long as a later word still contains a separator. That over-redacts prose followed by
+// another path, which is the safe direction.
+var pathRE = regexp.MustCompile(`(^|[\s"'(\[=:,])((?:[A-Za-z]:[\\/]|~[\\/]|[\\/])[^\s"'\)\],;]{2,}(?:(?: [^\s"',;\\/]+)* [^\s"',;]*[\\/][^\s"'\],;]*)*)`)
 
 const maxDetailBytes = 400
 
@@ -179,7 +185,7 @@ func renderList(payload map[string]any) string {
 	}
 	rem, _ := payload["remediation"].(map[string]any)
 	fmt.Fprintf(&b, "Writes: %v. %v\n", rem["writes"], rem["note"])
-	b.WriteString("Full detail, including the admission limits, is in structuredContent.")
+	b.WriteString("Full detail, including the run counters and per-call bounds, is in structuredContent.")
 	return b.String()
 }
 

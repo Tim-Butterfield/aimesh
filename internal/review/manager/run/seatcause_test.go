@@ -8,21 +8,21 @@ import (
 	"testing"
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
-// failingSeat exits non-zero with a chosen stderr, so a panel can be given two seats that fail for
-// different, independently fixable reasons.
+// failingSeat exits non-zero with a chosen stderr and the signal a real adapter classifies from it, so a
+// panel can be given two seats that fail for different, independently fixable reasons.
 type failingSeat struct {
 	name   string
 	stderr string
+	signal modelcall.Signal
 }
 
-func (f failingSeat) Name() string                      { return f.name }
-func (f failingSeat) Available() (bool, string)         { return true, "failing seat (test)" }
-func (f failingSeat) Evidence() review.IdentityEvidence { return review.EvidenceInvocationTag }
-func (f failingSeat) Invoke(context.Context, model.Call) (model.Result, error) {
-	return model.Result{ExitCode: 1, Stderr: []byte(f.stderr)}, nil
+func (f failingSeat) Name() string              { return f.name }
+func (f failingSeat) Available() (bool, string) { return true, "failing seat (test)" }
+func (f failingSeat) Invoke(context.Context, modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{ExitCode: 1, Stderr: []byte(f.stderr), Signal: f.signal}, nil
 }
 
 // TestPanelHalt_EverySeatRecordsItsOwnCause checks that a panel whose seats fail for different reasons
@@ -37,10 +37,12 @@ func TestPanelHalt_EverySeatRecordsItsOwnCause(t *testing.T) {
 	m.Adapters["seat-a"] = failingSeat{
 		name:   "seat-a",
 		stderr: `ERROR: {"error":{"message":"The 'gpt-5-codex' model is not supported on your account."}}`,
+		signal: modelcall.SignalModelInvalid,
 	}
 	m.Adapters["seat-b"] = failingSeat{
 		name:   "seat-b",
 		stderr: "Error: not logged in — please sign in first",
+		signal: modelcall.SignalLoginRequired,
 	}
 	ws, _ := makeWorkspace(t)
 

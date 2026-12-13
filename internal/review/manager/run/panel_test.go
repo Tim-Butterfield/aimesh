@@ -6,14 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/adjudication"
 	"github.com/Tim-Butterfield/aimesh/internal/review/schema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // seatFake is one panel seat's adapter. It reports one finding with its own title and file, so a union
@@ -23,27 +26,46 @@ type seatFake struct {
 	name     string
 	title    string
 	file     string
+	location string // "1" when empty
 	evidence review.IdentityEvidence
 	// actual overrides the echoed model (an identity mismatch when it differs from the request).
 	actual string
+	// signal is the classified hint the adapter attaches to its result.
+	signal modelcall.Signal
+	// unavailable refuses every call as an executor that does not offer the requested model.
+	unavailable bool
+	// quotaOnCall makes the seat's Nth call (1-based, counted in calls) fail with a quota signal.
+	quotaOnCall map[int32]bool
+	calls       *atomic.Int32
 }
 
 func (f seatFake) Name() string              { return f.name }
 func (f seatFake) Available() (bool, string) { return true, "seat fake (test)" }
 func (f seatFake) Evidence() review.IdentityEvidence {
 	if f.evidence == "" {
-		return review.EvidenceInvocationTag
+		return review.EvidenceEnvelope
 	}
 	return f.evidence
 }
-func (f seatFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	actual := string(c.ModelArg)
+func (f seatFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if f.unavailable {
+		err := fmt.Errorf("%s: model %q is not offered: %w", f.name, c.Model, modelcall.ErrModelUnavailable)
+		return modelcall.Result{ExitCode: 2, Stderr: []byte(err.Error())}, err
+	}
+	if f.calls != nil && f.quotaOnCall[f.calls.Add(1)] {
+		return modelcall.Result{ExitCode: 1, Stderr: []byte("quota exhausted (test)"), Signal: modelcall.SignalQuotaExhausted}, nil
+	}
+	actual := c.Model
 	if f.actual != "" {
 		actual = f.actual
 	}
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"S1","kind":"fail","severity":"high","title":%q,"file":%q,"location":"1","source":"reviewer"}]}`,
-		string(c.Role), string(c.Phase), f.title, f.file)
-	return model.Result{ExitCode: 0, ActualModel: actual, Evidence: f.Evidence(), Stdout: []byte(js)}, nil
+	loc := f.location
+	if loc == "" {
+		loc = "1"
+	}
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"S1","kind":"fail","severity":"high","title":%q,"file":%q,"location":%q,"source":"reviewer"}]}`,
+		calllabel.Role(ctx), calllabel.Phase(ctx), f.title, f.file, loc)
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js), Signal: f.signal}, f.Evidence(), actual)
 }
 
 // panelManager builds a manager whose `panel` profile has an ordered `reviewers` list of the given
@@ -51,7 +73,7 @@ func (f seatFake) Invoke(ctx context.Context, c model.Call) (model.Result, error
 func panelManager(t *testing.T, seats ...seatFake) *Manager {
 	t.Helper()
 	cfg := config.Default()
-	adapters := map[string]model.Adapter{"fake": fake.New(fake.Valid)}
+	adapters := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}
 	var reviewers []config.Lane
 	for _, s := range seats {
 		cfg.Adapters[s.name] = config.Adapter{ModelIdentity: "invocation_tag"}
@@ -130,6 +152,9 @@ func TestPanel_SeatsAreBlindToEachOther(t *testing.T) {
 		seatFake{name: "seat-a", title: "issue A", file: "a.go"},
 		seatFake{name: "seat-b", title: "issue B", file: "b.go"},
 	)
+	// Two rounds per seat and a budget for both, so each seat's second-round prompt exists.
+	two, four := 2, 4
+	m.Cfg.Review.MaxInnerIterations, m.Cfg.Review.MaxPanelRounds = &two, &four
 	ws, _ := makeWorkspace(t)
 	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
 	if err != nil {
@@ -153,10 +178,182 @@ func TestPanel_SeatsAreBlindToEachOther(t *testing.T) {
 		t.Error("seat 2's prompt contains seat 1's finding — blindness violated")
 	}
 	// Later rounds carry only the seat's own prior finding.
-	if b, rerr := os.ReadFile(filepath.Join(out.RunDir, "calls", "c-0001-s2-i2", "prompt.md")); rerr == nil {
-		if strings.Contains(string(b), "issue A") {
-			t.Error("seat 2's round-2 prompt contains seat 1's finding — blindness violated between rounds")
+	for _, tc := range []struct{ callID, own, other string }{
+		{"c-0001-i2", "issue A", "issue B"},
+		{"c-0001-s2-i2", "issue B", "issue A"},
+	} {
+		p := read(tc.callID)
+		if !strings.Contains(p, tc.own) {
+			t.Errorf("%s: the round-2 prompt must carry the seat's own prior finding %q", tc.callID, tc.own)
 		}
+		if strings.Contains(p, tc.other) {
+			t.Errorf("%s: the round-2 prompt contains the other seat's finding %q — blindness violated between rounds", tc.callID, tc.other)
+		}
+	}
+}
+
+// TestPanel_SeatLostAfterARoundKeepsItsFindings: a seat that completed a round and then ran out of
+// capacity has answered. Its findings from the completed round are kept and supported by it, it counts
+// in `answered`, and the partial-panel disclosure still names it with the rounds it completed.
+func TestPanel_SeatLostAfterARoundKeepsItsFindings(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "a.go"},
+		seatFake{name: "seat-b", title: "issue B", file: "b.go", quotaOnCall: map[int32]bool{2: true}, calls: &atomic.Int32{}},
+	)
+	two, four := 2, 4
+	m.Cfg.Review.MaxInnerIterations, m.Cfg.Review.MaxPanelRounds = &two, &four
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if err != nil {
+		t.Fatalf("a capacity loss must not halt the run: %v", err)
+	}
+	var found bool
+	for i, f := range out.Findings {
+		if f.Title != "issue B" {
+			continue
+		}
+		found = true
+		d := out.Decisions[i]
+		if d.AgreementCount != 1 || len(d.SupportingSeats) != 1 || d.SupportingSeats[0].SeatID != "reviewer-2" {
+			t.Errorf("the kept finding must be supported by the seat that raised it, got %+v", d.SupportingSeats)
+		}
+	}
+	if !found {
+		t.Fatalf("the lost seat's round-1 finding was discarded: %+v", out.Findings)
+	}
+	partial, ok := out.PartialPanel.(*PartialPanel)
+	if !ok || partial == nil {
+		t.Fatalf("a seat lost to capacity must be disclosed, got %#v", out.PartialPanel)
+	}
+	if partial.Configured != 2 || partial.Answered != 2 || len(partial.Lost) != 1 || partial.Lost[0].RoundsCompleted != 1 {
+		t.Errorf("partial panel = %+v, want 2 configured, 2 answered, one lost seat after 1 round", partial)
+	}
+	if s := out.Panel[1]; s.Status != "completed" || s.ReasonCode != ReasonPanelDegraded || s.Rounds != 1 {
+		t.Errorf("roster seat 2 = %q/%q after %d round(s), want completed/%s after 1", s.Status, s.ReasonCode, s.Rounds, ReasonPanelDegraded)
+	}
+}
+
+// TestPanel_PartialPanelAccumulatesAcrossCycles: a seat lost to capacity in one outer cycle and
+// answering in the next stays disclosed, naming the cycle that lost it, because the panel that decided
+// cycle 1's write was short a seat. Answered describes the latest cycle, which ran in full. A finding
+// applied in the first cycle stays on the final result, so the list agrees with the count.
+func TestPanel_PartialPanelAccumulatesAcrossCycles(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "main.go"},
+		seatFake{name: "seat-b", title: "issue B", file: "absent.go", quotaOnCall: map[int32]bool{1: true}, calls: &atomic.Int32{}},
+	)
+	three := 3
+	m.Cfg.Review.MaxOuterCycles = &three
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Profile: "panel"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	p, _ := out.PartialPanel.(*PartialPanel)
+	if p == nil {
+		t.Fatalf("a seat lost in cycle 1 must stay disclosed after a full later cycle, got %#v", out.PartialPanel)
+	}
+	if p.Configured != 2 || p.Answered != 2 {
+		t.Errorf("partial panel = %d of %d answered, want 2 of 2 (the latest cycle ran in full)", p.Answered, p.Configured)
+	}
+	if len(p.Lost) != 1 || p.Lost[0].SeatID != "reviewer-2" || p.Lost[0].Cycle != 1 {
+		t.Errorf("lost = %+v, want reviewer-2 lost in cycle 1 only", p.Lost)
+	}
+	if s := p.Summary(); !strings.Contains(s, "cycle 1") || !strings.Contains(s, "latest cycle") {
+		t.Errorf("the summary must name the cycle that lost the seat: %s", s)
+	}
+	if out.Applied != 1 {
+		t.Fatalf("applied = %d, want 1", out.Applied)
+	}
+	applied := 0
+	for i, f := range out.Findings {
+		if f.Title == "issue A" && out.Decisions[i].State == review.StateApplied {
+			applied++
+		}
+	}
+	if applied != 1 {
+		t.Errorf("the finding applied in cycle 1 must be listed as applied on the final result, got %+v / %+v", out.Findings, out.Decisions)
+	}
+}
+
+// TestPanel_SeatLostInEveryCycleIsListedPerCycle: a seat lost in two cycles appears once per cycle,
+// and Answered is the latest cycle's count.
+func TestPanel_SeatLostInEveryCycleIsListedPerCycle(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "main.go"},
+		seatFake{name: "seat-b", title: "issue B", file: "absent.go", quotaOnCall: map[int32]bool{1: true, 2: true}, calls: &atomic.Int32{}},
+	)
+	three := 3
+	m.Cfg.Review.MaxOuterCycles = &three
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Profile: "panel"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	p, _ := out.PartialPanel.(*PartialPanel)
+	if p == nil {
+		t.Fatalf("lost seats must be disclosed, got %#v", out.PartialPanel)
+	}
+	if len(p.Lost) != 2 || p.Lost[0].Cycle != 1 || p.Lost[1].Cycle != 2 {
+		t.Errorf("lost = %+v, want reviewer-2 in cycle 1 and in cycle 2", p.Lost)
+	}
+	if p.Answered != 1 || p.Configured != 2 {
+		t.Errorf("partial panel = %d of %d answered, want 1 of 2", p.Answered, p.Configured)
+	}
+}
+
+// TestPanel_NoSeatAnsweredHalts: a cycle in which every seat was lost to capacity before answering
+// reviewed nothing, so it halts (panel_no_seat_answered) rather than completing as a clean review. The
+// halt takes the lowest-index lost seat's exit code and signal, and names every seat with its cause.
+// MUTATION: remove the zero-answered check in runPanel and the run completes.
+func TestPanel_NoSeatAnsweredHalts(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "a.go", quotaOnCall: map[int32]bool{1: true}, calls: &atomic.Int32{}},
+		seatFake{name: "seat-b", title: "issue B", file: "b.go", quotaOnCall: map[int32]bool{1: true}, calls: &atomic.Int32{}},
+	)
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if err == nil || out.Status != "halted" {
+		t.Fatalf("a panel no seat answered must halt, got status %q err %v", out.Status, err)
+	}
+	if got := fault.ReasonOf(err); got != ReasonPanelNoSeatAnswered {
+		t.Errorf("reasonCode = %q, want %q", got, ReasonPanelNoSeatAnswered)
+	}
+	if got := fault.CodeOf(err); got != fault.Adapter {
+		t.Errorf("exit code = %d, want %d (the lost seat's own: a quota failure exits non-zero)", got, fault.Adapter)
+	}
+	if got := fault.SignalOf(err); got != string(modelcall.SignalQuotaExhausted) {
+		t.Errorf("signal = %q, want %q", got, modelcall.SignalQuotaExhausted)
+	}
+	for _, want := range []string{"reviewer (seat-a/", "reviewer-2 (seat-b/", "quota_exhausted"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the halt must name every seat and its cause; missing %q in %q", want, err.Error())
+		}
+	}
+	if len(out.Panel) != 2 {
+		t.Errorf("roster = %+v, want both seats", out.Panel)
+	}
+	if len(out.Decisions) != 0 {
+		t.Errorf("a cycle no seat answered must adjudicate nothing, got %d decision(s)", len(out.Decisions))
+	}
+}
+
+// TestPanel_LaterCycleNoSeatAnsweredHalts: the rule is per cycle. Cycle 1 answered and applied; cycle 2
+// lost every seat, so the run halts there instead of declaring the review stable.
+func TestPanel_LaterCycleNoSeatAnsweredHalts(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "main.go", quotaOnCall: map[int32]bool{2: true}, calls: &atomic.Int32{}},
+		seatFake{name: "seat-b", title: "issue B", file: "absent.go", quotaOnCall: map[int32]bool{1: true, 2: true}, calls: &atomic.Int32{}},
+	)
+	one, three := 1, 3
+	m.Cfg.Review.MaxInnerIterations, m.Cfg.Review.MaxOuterCycles = &one, &three
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Profile: "panel"})
+	if err == nil || fault.ReasonOf(err) != ReasonPanelNoSeatAnswered {
+		t.Fatalf("want a %s halt in cycle 2, got status %q err %v", ReasonPanelNoSeatAnswered, out.Status, err)
+	}
+	if !strings.Contains(err.Error(), "cycle 2") {
+		t.Errorf("the halt must name the cycle no seat answered: %v", err)
 	}
 }
 
@@ -178,48 +375,101 @@ func TestPanel_OneSeatKeepsHistoricalCallIDs(t *testing.T) {
 	}
 }
 
-// TestPanel_IdentityMismatchKeepsTheSeatAndItsFindings: a mismatch on one seat of a blind panel does
-// not halt the run and does not drop that seat. Its findings enter adjudication alongside every other
-// seat's, and the mismatch is recorded as a caveat. Discarding the seat would silently shrink the panel
-// — the two-seat agreement counts the rest of the run reports would then be computed over a panel the
-// reader was told had two members.
-func TestPanel_IdentityMismatchKeepsTheSeatAndItsFindings(t *testing.T) {
+// TestPanel_IdentityMismatchHaltsTheRun: proof that a different model served one seat of a blind panel
+// halts the run (Class E, a model fault). The seat is never silently dropped: dropping it would shrink
+// the panel the agreement counts are computed over, and keeping it would count a model nobody chose.
+func TestPanel_IdentityMismatchHaltsTheRun(t *testing.T) {
 	m := panelManager(t,
 		seatFake{name: "seat-a", title: "issue A", file: "a.go"},
 		seatFake{name: "seat-b", title: "issue B", file: "b.go", actual: "some-other-model"},
 	)
 	ws, _ := makeWorkspace(t)
 	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
-	if err != nil {
-		t.Fatalf("a seat identity mismatch must not halt the panel: %v", err)
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a seat identity mismatch must halt as a model fault, got %v", err)
 	}
-	if out.Halt != nil {
-		t.Errorf("halt class = %v, want none", out.Halt)
+	if out.Halt == nil || *out.Halt != "E" {
+		t.Errorf("halt class = %v, want E", out.Halt)
 	}
 	if len(out.Panel) != 2 {
-		t.Fatalf("roster = %d seats, want 2", len(out.Panel))
+		t.Fatalf("roster = %d seats, want 2 — the mismatching seat must stay on the record", len(out.Panel))
 	}
-	for _, s := range out.Panel {
-		if s.Status != "completed" {
-			t.Errorf("seat %s = %q, want completed; a mismatched identity must not fail its seat", s.SeatID, s.Status)
+	if s := out.Panel[1]; s.Status != "halted" || s.ReasonCode != "model_identity_mismatch" {
+		t.Errorf("seat %s = %q (%q), want halted for model_identity_mismatch", s.SeatID, s.Status, s.ReasonCode)
+	}
+}
+
+// TestPanel_MismatchWithQuotaSignalHalts: a seat whose identity mismatches halts the run as Class E
+// even when its output also carried a capacity signal; it is never recorded as a lost seat.
+func TestPanel_MismatchWithQuotaSignalHalts(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "a.go"},
+		seatFake{name: "seat-b", title: "issue B", file: "b.go", actual: "some-other-model", signal: modelcall.SignalQuotaExhausted},
+	)
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a mismatch must halt as a model fault even with a quota signal, got %v", err)
+	}
+	if out.Halt == nil || *out.Halt != "E" {
+		t.Errorf("halt class = %v, want E", out.Halt)
+	}
+}
+
+// TestPanel_ModelUnavailableHaltsClassD: an executor that refuses because it does not offer the
+// requested model halts the run as a model fault, Class D, reason model_unavailable.
+func TestPanel_ModelUnavailableHaltsClassD(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "issue A", file: "a.go"},
+		seatFake{name: "seat-b", unavailable: true},
+	)
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_unavailable" {
+		t.Fatalf("an unavailable model must halt as a model fault with reason model_unavailable, got %v", err)
+	}
+	if out.Halt == nil || *out.Halt != "D" {
+		t.Errorf("halt class = %v, want D", out.Halt)
+	}
+}
+
+// TestPanel_IdentityMismatchOutranksAnEarlierSeatFailure: when an earlier seat fails for an ordinary
+// reason and a later seat proves a substitution, the run halts as Class E. Seat order must not let
+// the unrelated failure hide the mismatch.
+func TestPanel_IdentityMismatchOutranksAnEarlierSeatFailure(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", unavailable: true},
+		seatFake{name: "seat-b", title: "issue B", file: "b.go", actual: "some-other-model"},
+	)
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("the proven mismatch must decide the halt, got %v", err)
+	}
+	if out.Halt == nil || *out.Halt != "E" {
+		t.Errorf("halt class = %v, want E", out.Halt)
+	}
+}
+
+func TestWeakestTier(t *testing.T) {
+	order := []string{review.VerifVerified, review.VerifObserved, review.VerifReported, review.VerifAmbiguous, review.VerifUnknown, review.VerifMismatch}
+	for i := range order {
+		for j := i + 1; j < len(order); j++ {
+			if got := weakestTier(order[i], order[j]); got != order[j] {
+				t.Errorf("weakestTier(%s, %s) = %s, want %s", order[i], order[j], got, order[j])
+			}
+			if got := weakestTier(order[j], order[i]); got != order[j] {
+				t.Errorf("weakestTier(%s, %s) = %s, want %s", order[j], order[i], got, order[j])
+			}
 		}
 	}
-	// Both seats' findings survived into the run's findings.
-	titles := map[string]bool{}
-	for _, f := range out.Findings {
-		titles[f.Title] = true
-	}
-	if !titles["issue A"] || !titles["issue B"] {
-		t.Errorf("both seats' findings must survive, got %v", titles)
-	}
-	found := false
-	for _, c := range out.IdentityCaveats {
-		if c.Status == review.VerifMismatch {
-			found = true
+	for _, peer := range []string{review.VerifAccepted, review.VerifSelfReported} {
+		if got := weakestTier(review.VerifReported, peer); got != review.VerifReported {
+			t.Errorf("equal ranks keep the earlier tier: got %s", got)
 		}
 	}
-	if !found {
-		t.Errorf("the mismatching seat must be recorded as a caveat, got %+v", out.IdentityCaveats)
+	if got := weakestTier("", review.VerifObserved); got != review.VerifObserved {
+		t.Errorf("an empty tier yields the other: %s", got)
 	}
 }
 
@@ -257,6 +507,38 @@ func TestPanel_ProvenanceIsHostComputed(t *testing.T) {
 	lone := byTitle["lone issue"]
 	if lone.AgreementCount != 1 {
 		t.Errorf("single-source finding: agreement %d, want 1", lone.AgreementCount)
+	}
+}
+
+// TestPanel_DifferentLabelsForOnePlaceAgree: one seat names the function, another gives its lines.
+// Both resolve to overlapping spans of the file the seats were shown, so they are one finding that two
+// seats support, not two findings each "contested".
+func TestPanel_DifferentLabelsForOnePlaceAgree(t *testing.T) {
+	m := panelManager(t,
+		seatFake{name: "seat-a", title: "main ignores errors", file: "main.go", location: "main"},
+		seatFake{name: "seat-b", title: "unchecked error in main", file: "main.go", location: "3"},
+		seatFake{name: "seat-c", title: "elsewhere", file: "main.go", location: "Unknown thing"},
+	)
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "panel"})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(out.Findings) != 2 {
+		t.Fatalf("findings = %+v, want the two labels of main merged and the unresolved one apart", out.Findings)
+	}
+	for i, f := range out.Findings {
+		d := out.Decisions[i]
+		switch f.Location {
+		case "main", "3":
+			if d.AgreementCount != 2 || !strings.Contains(f.Detail, "Also reported at this location") {
+				t.Errorf("merged finding: agreement %d, detail %q; want 2 seats and the other title carried", d.AgreementCount, f.Detail)
+			}
+		default:
+			if d.AgreementCount != 1 {
+				t.Errorf("unresolved finding: agreement %d, want 1", d.AgreementCount)
+			}
+		}
 	}
 }
 

@@ -5,12 +5,16 @@ package pipeline
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -87,26 +91,26 @@ func runSpec(t *testing.T, reg Registry, plan roster.Plan, spec mode.ModeSpec, o
 // countingAdapter wraps an adapter and counts invocations per phase, so a test can show a halt came before
 // the explorer fan-out.
 type countingAdapter struct {
-	inner model.Adapter
+	inner modelcall.Adapter
 	mu    sync.Mutex
 	calls map[string]int
 }
 
-func counted(inner model.Adapter) *countingAdapter {
+func counted(inner modelcall.Adapter) *countingAdapter {
 	return &countingAdapter{inner: inner, calls: map[string]int{}}
 }
 
 func (c *countingAdapter) Name() string              { return c.inner.Name() }
 func (c *countingAdapter) Available() (bool, string) { return c.inner.Available() }
-func (c *countingAdapter) Evidence() core.IdentityEvidence {
-	if ev, ok := c.inner.(interface{ Evidence() core.IdentityEvidence }); ok {
+func (c *countingAdapter) Evidence() identity.Tier {
+	if ev, ok := c.inner.(interface{ Evidence() identity.Tier }); ok {
 		return ev.Evidence()
 	}
-	return core.EvidenceNone
+	return identity.TierNone
 }
-func (c *countingAdapter) Invoke(ctx context.Context, call model.Call) (model.Result, error) {
+func (c *countingAdapter) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
 	c.mu.Lock()
-	c.calls[call.Phase]++
+	c.calls[calllabel.Phase(ctx)]++
 	c.mu.Unlock()
 	return c.inner.Invoke(ctx, call)
 }
@@ -129,74 +133,93 @@ func (c *countingAdapter) total() int {
 }
 
 // swappedIdentityAdapter reports a different model than requested, like a provider that silently fell back.
-type swappedIdentityAdapter struct{ inner model.Adapter }
+type swappedIdentityAdapter struct{ inner modelcall.Adapter }
 
-func (s swappedIdentityAdapter) Name() string                    { return s.inner.Name() }
-func (s swappedIdentityAdapter) Available() (bool, string)       { return s.inner.Available() }
-func (s swappedIdentityAdapter) Evidence() core.IdentityEvidence { return core.EvidenceInvocationTag }
-func (s swappedIdentityAdapter) Invoke(ctx context.Context, call model.Call) (model.Result, error) {
+func (s swappedIdentityAdapter) Name() string              { return s.inner.Name() }
+func (s swappedIdentityAdapter) Available() (bool, string) { return s.inner.Available() }
+func (s swappedIdentityAdapter) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
 	r, err := s.inner.Invoke(ctx, call)
-	r.ActualModel = "some-other-model-9"
-	return r, err
+	return served(call, r, err, "some-other-model-9")
 }
 
 // driftingAdapter swaps models mid-run: the alias `opus` resolves to `claude-opus-4-1` on the pre-flight
 // probe and to `claude-opus-4-5` afterwards. Both match the alias, so per-call identity checks pass and only
 // the same-identity invariant catches the swap.
 type driftingAdapter struct {
-	inner model.Adapter
+	inner modelcall.Adapter
 	mu    sync.Mutex
 	calls int
 }
 
-func (d *driftingAdapter) Name() string                    { return d.inner.Name() }
-func (d *driftingAdapter) Available() (bool, string)       { return d.inner.Available() }
-func (d *driftingAdapter) Evidence() core.IdentityEvidence { return core.EvidenceInvocationTag }
-func (d *driftingAdapter) Invoke(ctx context.Context, call model.Call) (model.Result, error) {
+func (d *driftingAdapter) Name() string              { return d.inner.Name() }
+func (d *driftingAdapter) Available() (bool, string) { return d.inner.Available() }
+func (d *driftingAdapter) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
 	r, err := d.inner.Invoke(ctx, call)
 	d.mu.Lock()
 	d.calls++
 	n := d.calls
 	d.mu.Unlock()
-	r.ActualModel = "claude-opus-4-1"
+	m := "claude-opus-4-1"
 	if n > 1 {
-		r.ActualModel = "claude-opus-4-5"
+		m = "claude-opus-4-5"
 	}
-	return r, err
+	return served(call, r, err, m)
+}
+
+// laterSwapAdapter serves its requested model on its first explorer-phase call and a different model,
+// with proving evidence, on every later one: a seat that switches models in round 2 and so both
+// mismatches its own request and changes identity across rounds.
+type laterSwapAdapter struct {
+	inner modelcall.Adapter
+	mu    sync.Mutex
+	calls int
+}
+
+func (l *laterSwapAdapter) Name() string              { return l.inner.Name() }
+func (l *laterSwapAdapter) Available() (bool, string) { return l.inner.Available() }
+func (l *laterSwapAdapter) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
+	r, err := l.inner.Invoke(ctx, call)
+	switch calllabel.Phase(ctx) {
+	case schema.PhasePreflight, schema.PhaseConfirm:
+		return r, err
+	}
+	l.mu.Lock()
+	l.calls++
+	n := l.calls
+	l.mu.Unlock()
+	if n == 1 {
+		return r, err
+	}
+	return served(call, r, err, "some-other-model-9")
+}
+
+// A seat that mismatches in a later round halts as a proven mismatch of its own request, not as the
+// cross-round identity change: the seat's own halt is the stronger evidence.
+func TestRunSpec_LaterRoundMismatch_HaltsAsModelFault(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["explorer-B"] = &laterSwapAdapter{inner: reg["explorer-B"]}
+	_, err := runSpec(t, reg, plan, governedSpec(false, true, 2, exampleLaterRound{}), Options{})
+	assertMismatchHalt(t, err)
 }
 
 // failAfterPreflight passes the identity pre-flight and fails every later call: a collator lost after the
 // fan-out, which produces the degraded terminal artifact.
-type failAfterPreflight struct{ inner model.Adapter }
+type failAfterPreflight struct{ inner modelcall.Adapter }
 
-func (f failAfterPreflight) Name() string                    { return f.inner.Name() }
-func (f failAfterPreflight) Available() (bool, string)       { return f.inner.Available() }
-func (f failAfterPreflight) Evidence() core.IdentityEvidence { return core.EvidenceInvocationTag }
-func (f failAfterPreflight) Invoke(ctx context.Context, call model.Call) (model.Result, error) {
-	if call.Phase == schema.PhasePreflight {
+func (f failAfterPreflight) Name() string              { return f.inner.Name() }
+func (f failAfterPreflight) Available() (bool, string) { return f.inner.Available() }
+func (f failAfterPreflight) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
+	if calllabel.Phase(ctx) == schema.PhasePreflight {
 		return f.inner.Invoke(ctx, call)
 	}
-	return model.Result{ExitCode: 1, Stderr: []byte("collator gone: 503 service unavailable")}, context.DeadlineExceeded
+	return modelcall.Result{ExitCode: 1, Stderr: []byte("collator gone: 503 service unavailable")}, context.DeadlineExceeded
 }
 
 // panelOf builds a registry + plan from per-explorer scenarios and a collator scenario, letting a test wrap any
-// adapter afterwards.
+// adapter afterwards. It is env under the name the governed tests use.
 func panelOf(t *testing.T, explorers []fake.Scenario, collator fake.Scenario) (Registry, roster.Plan) {
 	t.Helper()
-	reg := Registry{}
-	tags := []string{"A", "B", "C", "D"}
-	var exs []roster.Explorer
-	for i, sc := range explorers {
-		name := "explorer-" + tags[i]
-		reg[name] = fake.New(name, tags[i], sc)
-		exs = append(exs, roster.Explorer{Adapter: name, Model: "model-" + tags[i], Effort: "high"})
-	}
-	reg["collator"] = fake.New("collator", "C", collator)
-	plan, err := roster.Roster{Explorers: exs, Collator: roster.Collator{Adapter: "collator", Model: "collator-model"}}.Plan()
-	if err != nil {
-		t.Fatalf("plan: %v", err)
-	}
-	return reg, plan
+	return env(t, explorers, collator)
 }
 
 // --- 1. Typed round artifacts + the multi-round pipeline ---
@@ -271,34 +294,35 @@ func TestRunSpec_MultiRound_CarriesPriorArtifactAsUntrustedData(t *testing.T) {
 // A later round that accepts a different artifact kind or schema version is rejected before any round-2 model
 // call.
 func TestRunSpec_IncompatibleRoundEdge_RejectedBeforeSpend(t *testing.T) {
-	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
-	// Count explorer calls so we can prove round 2 never dispatched.
-	cA := counted(reg["explorer-A"])
-	cB := counted(reg["explorer-B"])
-	reg["explorer-A"], reg["explorer-B"] = cA, cB
+	for _, tc := range []struct {
+		name    string
+		accepts round.Accepts
+		want    string
+	}{
+		{"artifact kind", round.Accepts{Kinds: []round.Kind{round.KindProvisionalPartition}, SchemaVersion: round.SchemaVersion}, "rejected before spend"},
+		{"schema version", round.Accepts{Kinds: []round.Kind{round.KindCanonicalUniques}, SchemaVersion: round.SchemaVersion + 1}, "schemaVersion"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+			// Fresh counters per case, so each case proves its own round 2 never dispatched.
+			cA := counted(reg["explorer-A"])
+			cB := counted(reg["explorer-B"])
+			reg["explorer-A"], reg["explorer-B"] = cA, cB
 
-	spec := governedSpec(false, true, 2, exampleLaterRound{accepts: round.Accepts{
-		Kinds: []round.Kind{round.KindProvisionalPartition}, SchemaVersion: round.SchemaVersion,
-	}})
-	_, err := runSpec(t, reg, plan, spec, Options{})
-	if err == nil {
-		t.Fatal("an incompatible round→round edge must halt")
-	}
-	if !strings.Contains(err.Error(), "edge rejected before any model call") || !strings.Contains(err.Error(), "rejected before spend") {
-		t.Errorf("the halt must name the rejected edge, got: %v", err)
-	}
-	// One explore call per explorer (round 1): round 2 was never dispatched.
-	for name, c := range map[string]*countingAdapter{"A": cA, "B": cB} {
-		if got := c.count(schema.PhaseExplore); got != 1 {
-			t.Errorf("explorer %s: expected 1 explore call (round 1 only), got %d — round 2 must not spend tokens on a rejected edge", name, got)
-		}
-	}
-	// A schemaVersion mismatch is rejected the same way.
-	spec2 := governedSpec(false, true, 2, exampleLaterRound{accepts: round.Accepts{
-		Kinds: []round.Kind{round.KindCanonicalUniques}, SchemaVersion: round.SchemaVersion + 1,
-	}})
-	if _, err := runSpec(t, reg, plan, spec2, Options{}); err == nil || !strings.Contains(err.Error(), "schemaVersion") {
-		t.Errorf("a schemaVersion mismatch must be rejected before spend, got: %v", err)
+			_, err := runSpec(t, reg, plan, governedSpec(false, true, 2, exampleLaterRound{accepts: tc.accepts}), Options{})
+			if err == nil {
+				t.Fatal("an incompatible round→round edge must halt")
+			}
+			if !strings.Contains(err.Error(), "edge rejected before any model call") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("the halt must name the rejected edge (%q), got: %v", tc.want, err)
+			}
+			// One explore call per explorer (round 1): round 2 was never dispatched.
+			for name, c := range map[string]*countingAdapter{"A": cA, "B": cB} {
+				if got := c.count(schema.PhaseExplore); got != 1 {
+					t.Errorf("explorer %s: expected 1 explore call (round 1 only), got %d — round 2 must not spend tokens on a rejected edge", name, got)
+				}
+			}
+		})
 	}
 }
 
@@ -440,6 +464,117 @@ func TestRunSpec_DualCanonicalizer_ContestedSplitsAndWithholdsCorroborated(t *te
 	}
 }
 
+// Without a confirmation round, a refused dual merge still makes the dependent counts conditional.
+func TestRunSpec_DualWithoutConfirmation_ContestedClaimsWithheld(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["merger"] = fake.New("merger", "M", fake.CanonMergeAll)
+	opts := Options{Canonicalizers: []roster.Explorer{
+		{Adapter: "collator", Model: "collator-model"},
+		{Adapter: "merger", Model: "merger-model"},
+	}}
+	res, err := runSpec(t, reg, plan, governedSpec(true, false, 1, nil), opts)
+	if err != nil {
+		t.Fatalf("dual-only governed run: %v", err)
+	}
+	if res.Confirmation != nil {
+		t.Fatal("this spec runs no confirmation round")
+	}
+	if res.Governance == nil || len(res.Governance.Claims) == 0 {
+		t.Fatal("a ranking-grade run must emit governance claims")
+	}
+	for _, c := range res.Governance.Claims {
+		if c.Label != govern.LabelWithheldContested || c.Sensitivity == nil {
+			t.Errorf("a claim over a refused dual merge must be withheld with a range: %+v", c)
+		}
+	}
+}
+
+// A usable confirmation reply's challenges are applied whatever its identity evidence, and weaker evidence
+// is recorded with them.
+func TestRunSpec_ConfirmationReplyWithWeakIdentity_IsRecorded(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["explorer-B"] = phaseHook{inner: reg["explorer-B"], phase: schema.PhaseConfirm,
+		hook: func(_ context.Context, _ modelcall.Call, r modelcall.Result, err error) (modelcall.Result, error) {
+			r.Identity = modelcall.Identity{}
+			return r, err
+		}}
+	res, err := runSpec(t, reg, plan, governedSpec(false, true, 1, nil), Options{})
+	if err != nil {
+		t.Fatalf("governed run: %v", err)
+	}
+	if res.Confirmation == nil || len(res.Confirmation.IdentityCaveats) != 1 {
+		t.Fatalf("the weak confirmation reply must be recorded: %+v", res.Confirmation)
+	}
+	got := res.Confirmation.IdentityCaveats[0]
+	if got.Explorer.Adapter != "explorer-B" || !got.IdentityStatus.IsWeak() || got.Caveat == "" {
+		t.Errorf("caveat = %+v, want explorer-B with a weak status and its caveat", got)
+	}
+	if len(res.Confirmation.Absent) != 0 {
+		t.Errorf("a weak identity does not make the reply absent: %+v", res.Confirmation.Absent)
+	}
+}
+
+// swapAtPhase passes every call through but, in one phase, reports a different served model as proving
+// evidence: a provider that substituted a model after the pre-flight.
+type swapAtPhase struct {
+	inner modelcall.Adapter
+	phase string
+}
+
+func (s swapAtPhase) Name() string              { return s.inner.Name() }
+func (s swapAtPhase) Available() (bool, string) { return s.inner.Available() }
+func (s swapAtPhase) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
+	r, err := s.inner.Invoke(ctx, call)
+	if calllabel.Phase(ctx) == s.phase {
+		return served(call, r, err, "some-other-model-9")
+	}
+	return r, err
+}
+
+// A canonicalizer whose proposal call proves a different model served it halts the run as a model
+// fault, and its call record carries the mismatch status.
+func TestRunSpec_CanonicalizerMismatch_Halts(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["merger"] = swapAtPhase{inner: fake.New("merger", "M", fake.Valid), phase: schema.PhaseCanonicalize}
+	opts := Options{Canonicalizers: []roster.Explorer{
+		{Adapter: "collator", Model: "collator-model"},
+		{Adapter: "merger", Model: "merger-model"},
+	}}
+	res, err := runSpec(t, reg, plan, governedSpec(true, false, 1, nil), opts)
+	if !errors.Is(err, modelcall.ErrMismatch) || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a canonicalizer mismatch must halt as a model fault, got %v", err)
+	}
+	var found bool
+	for _, rec := range res.CanonicalizerCalls {
+		if rec.Status == schema.IdentityMismatch {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the canonicalizer's call record must carry the mismatch: %+v", res.CanonicalizerCalls)
+	}
+}
+
+// A confirmation-round reply that proves a different model served it halts the run and records the
+// explorer's judged identity.
+func TestRunSpec_ConfirmMismatch_HaltsAndRecordsIdentity(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["explorer-B"] = swapAtPhase{inner: reg["explorer-B"], phase: schema.PhaseConfirm}
+	res, err := runSpec(t, reg, plan, governedSpec(true, true, 1, nil), Options{})
+	if !errors.Is(err, modelcall.ErrMismatch) {
+		t.Fatalf("a confirmation mismatch must halt, got %v", err)
+	}
+	var rec *Dropped
+	for i := range res.Dropped {
+		if res.Dropped[i].IdentityStatus == schema.IdentityMismatch {
+			rec = &res.Dropped[i]
+		}
+	}
+	if rec == nil || rec.ServedModel != "some-other-model-9" || rec.IdentityEvidence == "" {
+		t.Errorf("the confirming explorer's judged identity must be recorded: %+v", res.Dropped)
+	}
+}
+
 // A canonicalizer that cannot be invoked halts the run at the pre-flight probe, before the explorer fan-out.
 func TestRunSpec_DualCanonicalizer_UnreachableHalts(t *testing.T) {
 	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
@@ -546,6 +681,63 @@ func TestRunSpec_Confirmation_WrongMergeSplitsAsNewRevision(t *testing.T) {
 	}
 }
 
+// With several provisional entities, the confirmation order is the seeded permutation the host persists:
+// it covers every entity once, it is recomputable from the persisted seed input, it depends on that
+// seed, and it is the order the panel was shown.
+func TestRunSpec_Confirmation_PresentationIsTheSeededOrderShown(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	res, err := runSpec(t, reg, plan, governedSpec(false, true, 1, nil), Options{})
+	if err != nil {
+		t.Fatalf("confirmed governed run: %v", err)
+	}
+	prov, conf := res.Provisional, res.Confirmation
+	if prov == nil || conf == nil {
+		t.Fatal("a confirmed run must record the provisional partition and the confirmation")
+	}
+	if len(prov.Clusters) < 3 {
+		t.Fatalf("the fixture must yield several provisional entities, got %d", len(prov.Clusters))
+	}
+	ids := map[string]bool{}
+	for _, c := range prov.Clusters {
+		ids[c.CanonicalID] = true
+	}
+	seen := map[string]bool{}
+	for _, id := range conf.Presentation.Order {
+		if !ids[id] || seen[id] {
+			t.Fatalf("the order must list each provisional entity exactly once: %v vs %v", conf.Presentation.Order, ids)
+		}
+		seen[id] = true
+	}
+	if len(seen) != len(ids) {
+		t.Fatalf("the order omits entities: %v vs %v", conf.Presentation.Order, ids)
+	}
+	seedInput := res.Envelopes[0].PayloadHash + "\x00" + prov.PartitionRevisionHash
+	want := canon.Present(*prov, seedInput)
+	if strings.Join(want.Order, ",") != strings.Join(conf.Presentation.Order, ",") || want.Seed != conf.Presentation.Seed {
+		t.Errorf("the persisted presentation must be recomputable from its seed input: got %+v, want %+v", conf.Presentation, want)
+	}
+	// The order depends on the seed: some other seed input permutes the same entities differently.
+	differs := false
+	for i := range 32 {
+		if strings.Join(canon.Present(*prov, fmt.Sprintf("other-%d", i)).Order, ",") != strings.Join(conf.Presentation.Order, ",") {
+			differs = true
+			break
+		}
+	}
+	if !differs {
+		t.Error("the presentation order does not depend on its seed")
+	}
+	// The panel was shown the entities in the recorded order.
+	last := -1
+	for _, id := range conf.Presentation.Order {
+		at := strings.Index(res.ConfirmationPrompt, id)
+		if at < 0 || at < last {
+			t.Fatalf("the confirmation prompt must show %s in the recorded order %v", id, conf.Presentation.Order)
+		}
+		last = at
+	}
+}
+
 // With no challenge and no dual disagreement the partition is settled and the definitive label is allowed,
 // showing that withholding is caused by contest.
 func TestRunSpec_Confirmation_NoChallenges_SettledAndCorroborated(t *testing.T) {
@@ -598,9 +790,34 @@ func TestRunSpec_AntiEcho_LaterRoundNeverRaisesCounts(t *testing.T) {
 	if len(echoed) == 0 {
 		t.Fatal("no round-2 envelopes recorded")
 	}
-	cands, _ := echoed[0].Response["candidates"].([]any)
-	if len(cands) == 0 {
-		t.Fatal("the round-2 fake must echo the pooled candidates back for this test to be meaningful")
+	// The case that matters: explorer A echoes MySQL, which only explorer B nominated in the blind round.
+	// Counting later rounds would raise that candidate to two sources.
+	echoedPeer := false
+	for _, e := range echoed {
+		if e.Identity.Model != "model-A" {
+			continue
+		}
+		cands, _ := e.Response["candidates"].([]any)
+		for _, c := range cands {
+			if s, _ := c.(string); strings.Contains(s, "MySQL") {
+				echoedPeer = true
+			}
+		}
+	}
+	if !echoedPeer {
+		t.Fatal("explorer A must echo explorer B's single-source candidate (MySQL) in round 2 for this test to be meaningful")
+	}
+	var mysql *govern.Claim
+	for i, c := range multi.Governance.Claims {
+		if strings.Contains(c.SubjectLabel, "MySQL") {
+			mysql = &multi.Governance.Claims[i]
+		}
+	}
+	if mysql == nil {
+		t.Fatalf("no claim for the single-source candidate MySQL: %+v", multi.Governance.Claims)
+	}
+	if mysql.Value != 1 || len(mysql.ContributingSourceIDs) != 1 || mysql.Label != govern.LabelSingleSource {
+		t.Errorf("ANTI-ECHO VIOLATION: MySQL, nominated only by B and echoed by A in round 2, must stay single-source with one contributing source: %+v", mysql)
 	}
 	// Counts match the single-round run: the echo added nothing.
 	bySubject := map[string]int{}
@@ -664,28 +881,28 @@ func TestRun_Preflight_UnreachableRoleHaltsBeforeFanout(t *testing.T) {
 	}
 }
 
-// A collator that resolves to a different model is recorded as a mismatch at pre-flight, and the run still
-// completes: pre-flight checks reachability, not the identity it reports.
-func TestRun_Preflight_SwappedIdentityIsRecordedNotHalted(t *testing.T) {
+// A collator proven at pre-flight to resolve to a different model halts there, before any explorer is
+// paid for, with the mismatch recorded on the pre-flight verdict.
+func TestRun_Preflight_SwappedIdentityHaltsBeforeFanout(t *testing.T) {
 	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	cA := counted(reg["explorer-A"])
+	reg["explorer-A"] = cA
 	reg["collator"] = swappedIdentityAdapter{fake.New("collator", "C", fake.Valid)}
 
 	res, err := Run(context.Background(), reg, plan,
 		schema.RawTask{Purpose: "explore X", Criteria: []string{"c1"}}, Options{}, nil)
-	if err != nil {
-		t.Fatalf("a swapped collator identity must not halt: %v", err)
+	assertMismatchHalt(t, err)
+	if !strings.Contains(err.Error(), "pre-flight") || !strings.Contains(err.Error(), "no explorer tokens were spent") {
+		t.Errorf("the halt must name the pre-flight stage, got: %v", err)
 	}
-	if res.Output == nil {
-		t.Error("the run must still produce a synthesis")
+	if got := cA.count(schema.PhaseExplore); got != 0 {
+		t.Errorf("an explorer was called %d time(s) — the pre-flight halt must precede the fan-out", got)
 	}
 	if len(res.Preflight) == 0 || res.Preflight[0].Role != "collator" {
 		t.Fatalf("the pre-flight verdict must be recorded: %+v", res.Preflight)
 	}
-	if got := res.Preflight[0].Status; got != schema.IdentityMismatch {
-		t.Errorf("pre-flight status = %q, want mismatch RECORDED", got)
-	}
-	if res.Preflight[0].Caveat == "" {
-		t.Error("the recorded pre-flight verdict must carry a caveat a reader will see")
+	if got := res.Preflight[0]; got.Status != schema.IdentityMismatch || got.ResolvedModel != "some-other-model-9" {
+		t.Errorf("pre-flight verdict = %+v, want the mismatch and the served model RECORDED", got)
 	}
 }
 
@@ -745,6 +962,11 @@ func TestRun_DualDenominators_WithAbstainingExplorer(t *testing.T) {
 	}
 	if res.Panel.PolicyHash == "" {
 		t.Error("the counting policy must be frozen + hashed before any judgment")
+	}
+	// One claim per confirmed entity; an abstention must not suppress them.
+	if res.Governance == nil || res.Canonicalization == nil || len(res.Governance.Claims) == 0 ||
+		len(res.Governance.Claims) != len(res.Canonicalization.Clusters) {
+		t.Fatalf("an abstention must leave one claim per confirmed entity: governance %v", res.Governance)
 	}
 	for _, c := range res.Governance.Claims {
 		if c.KOfPanel.M != 3 || c.KOfRespondents.M != 2 {
@@ -957,4 +1179,15 @@ func TestRun_MapAndSynthesize_UnaffectedByGovernance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// served re-judges an inner fake's result as proving evidence that model produced it, the way a
+// real adapter that observed a different served model would report it.
+func served(call modelcall.Call, r modelcall.Result, err error, model string) (modelcall.Result, error) {
+	if err != nil {
+		return r, err
+	}
+	return modelcall.Finish(call, r, modelcall.Observation{
+		Evidence: modelcall.EvidenceProving, Source: "test", Candidates: []modelcall.Candidate{{Model: model}},
+	})
 }

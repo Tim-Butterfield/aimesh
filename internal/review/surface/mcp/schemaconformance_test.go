@@ -4,13 +4,13 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // These tests validate every result builder's payload, at every state it can produce, against the
@@ -32,6 +32,9 @@ func conformanceOutcome() review.RunOutcome {
 				{SeatID: "reviewer", Adapter: "fake", Model: "m1", IdentityTier: review.SeatIdentityVerified},
 			},
 			AgreementCount: 1, DissentingSeats: []string{"reviewer-2"},
+			Grounding: &review.CitationGrounding{
+				File: "sample.go", Location: "1", Status: "grounded", Detail: "line 1 exists", LineCount: 3,
+			},
 		}},
 		Panel: []review.SeatStatus{
 			{SeatID: "reviewer", Index: 1, Adapter: "fake", Model: "m1", Status: "completed", Rounds: 1, Findings: 1, IdentityTier: "verified"},
@@ -125,8 +128,11 @@ func TestEmittedPayloadsSatisfyTheirDeclaredOutputSchema(t *testing.T) {
 	reportRec := conformanceRecord(toolReport, string(review.ModeReport))
 	remediateRec := conformanceRecord(toolRemediate, string(review.ModeApply))
 
-	completePayload, _, _ := completeResult(reportRec, conformancePick(), conformanceView(nil), false, true)
-	inlinePayload, _, _ := completeResult(reportRec, conformancePick(), conformanceView(nil), true, false)
+	completePayload, _ := completeResult(reportRec, conformancePick(), conformanceView(nil), false, 1, true)
+	inlinePayload, _ := completeResult(reportRec, conformancePick(), conformanceView(nil), true, 1, false)
+	if _, ok := completePayload["findings"].([]map[string]any)[0]["grounding"]; !ok {
+		t.Fatal("the fixture's finding carries grounding, but the payload does not, so the schema below never sees it")
+	}
 	haltPayload, _ := haltResult(reportRec, conformancePick(), conformanceView(halt), halt, false)
 	haltCancelledPayload, _ := haltResult(reportRec, conformancePick(), conformanceView(halt), halt, true)
 	// A refusal with no run id, as for an authority document refused before the run exists.
@@ -136,25 +142,41 @@ func TestEmittedPayloadsSatisfyTheirDeclaredOutputSchema(t *testing.T) {
 		WithHalt("usage").WithReason("unknown_run_id"))
 
 	reportRunning, _ := runningResult(reportRec, conformancePick(), 25)
-	reportCancelled, _ := runningResult(reportRec, conformancePick(), 25)
-	reportCancelled["state"] = StateCancelled
-	reportCancelled["haltClass"], reportCancelled["reasonCode"] = "cancelled", "run_cancelled"
+	reportCancelled, _ := cancelledResult(reportRec, conformancePick(), 25)
 
 	remediateRunning, _ := runningResult(remediateRec, panelPick{}, 25)
-	remediateCancelledInline, _ := runningResult(remediateRec, panelPick{}, 25)
-	remediateCancelledInline["state"] = StateCancelled
-	remediateCancelledInline["haltClass"], remediateCancelledInline["reasonCode"] = "cancelled", "run_cancelled"
+	remediateCancelledInline, _ := cancelledResult(remediateRec, panelPick{}, 25)
 
-	receiptComplete, _, _ := remediateResult(remediateRec, conformanceReceipt("complete", true), nil, nil)
+	verified := conformanceReceipt("complete", true)
+	verified.Verification = &review.VerificationReport{
+		Root: "/private/tmp/copy", Commands: []string{"go test ./..."},
+		Before: []review.VerificationResult{{Command: "go test ./...", OK: true}},
+		After:  []review.VerificationResult{{Command: "go test ./...", OK: false, ExitCode: 1, Output: "FAIL"}},
+		Delta:  "broken", Note: "a record, not a verdict",
+	}
+	receiptComplete, _, _ := remediateResult(remediateRec, verified, nil, nil)
+	if _, ok := receiptComplete["verification"]; !ok {
+		t.Fatal("a fromRun receipt drops the verification record")
+	}
 	receiptRefused, _, refusedIsErr := remediateResult(remediateRec, conformancePartialRefusal(), nil, nil)
 	if !refusedIsErr {
 		t.Fatal("a partial refusal must ride isError; the payload below would then be declaring a clean success")
 	}
-	// run_status's projection of the same run, which has its own schema.
-	refusedStatus := map[string]any{
-		"runId": remediateRec.ID, "state": StateComplete, "tool": toolRemediate,
-		"mode": remediateRec.Mode, "elapsedSeconds": 1.5,
-		"outcome": receiptRefused["outcome"], "refusedCount": 1,
+	// run_status's projection of the same run, built by the handler from a registry record that finished
+	// with that receipt.
+	statusSrv := &Server{runs: newRegistry()}
+	statusRec, aerr := statusSrv.runs.admit(remediateRec.ID, toolRemediate, remediateRec.Mode, "", "", "run-source", func() {})
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	statusRec.finish(StateComplete, receiptRefused, "refused", true)
+	statusRes, serr := statusSrv.runStatusHandler(t.Context(), &proto.Call{Arguments: json.RawMessage(`{"runId":"` + remediateRec.ID + `"}`)})
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	refusedStatus := structuredOf(t, statusRes)
+	if refusedStatus["refusedCount"] != 1 {
+		t.Fatalf("run_status refusedCount = %v, want 1", refusedStatus["refusedCount"])
 	}
 	receiptPatch, _, _ := remediateResult(remediateRec, conformanceReceipt("complete", false), nil, nil)
 	receiptHalted, _, _ := remediateResult(remediateRec, conformanceReceipt("halted", false), halt, nil)
@@ -222,10 +244,18 @@ func TestTheDriftTheSchemaNowCatches(t *testing.T) {
 		t.Fatal("the old cancelled payload (running shape, state overwritten) validates — the schema has no teeth")
 	}
 
-	// (2) run_result on a running review without the panel echo.
+	// (2) run_result on a running review without the panel echo, judged against review_report's schema
+	// and against review_run_result's, whose remediation arm must not admit a review payload.
+	runResult, err := jsonschema.Compile([]byte(runResultSchema))
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
 	noPanel := map[string]any{"runId": rec.ID, "state": StateRunning, "tool": rec.Tool, "mode": rec.Mode}
 	if err := report.Validate(mustRoundTrip(t, noPanel)); err == nil {
 		t.Fatal("a running payload with no panel echo validates — the governance field is not actually required")
+	}
+	if err := runResult.Validate(mustRoundTrip(t, noPanel)); err == nil {
+		t.Fatal("review_run_result accepts a running review with no panel echo — it routes through the remediation arm")
 	}
 
 	// (3) A remediation receipt judged against the report schema.

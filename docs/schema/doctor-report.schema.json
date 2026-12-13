@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://aimesh.dev/schema/doctor-report.schema.json",
   "title": "DoctorReport",
-  "description": "The machine-readable readiness projection emitted by `doctor --json`. It is produced by meshcore's domain-free doctor primitives, so both applications emit the identical shape. Exit semantics are unchanged by the rendering: a report with ok=false still exits 3.",
+  "description": "The machine-readable readiness projection emitted by `doctor --json`. It is produced by internal/doctor's domain-free primitives, so both applications emit the identical shape. Exit semantics are unchanged by the rendering: a report with ok=false still exits 3.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "ok", "checks"],

@@ -6,9 +6,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
 
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/mcpflags"
@@ -31,8 +31,8 @@ func runMCP(args []string, stdout, errw io.Writer) int {
 	sh := mcpflags.Register(fs, mcp.DefaultWaitSeconds)
 	adapters := launchflags.RegisterAdapters(fs)
 	build := RegisterMCPFlags(fs, sh, adapters)
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 	srv, code := build(errw)
 	if srv == nil {
@@ -66,8 +66,8 @@ func RegisterMCPFlags(fs *flag.FlagSet, sh *mcpflags.Shared, adapters *launchfla
 // buildMCPServer resolves the launch adapters and returns the server. A nil server means the int is the
 // exit code to return.
 func buildMCPServer(adapters *launchflags.Adapters, noCapture *bool, sh *mcpflags.Shared, errw io.Writer) (*mcp.Server, int) {
-	era, ok := sh.Era(errw, "exploremesh mcp")
-	if !ok {
+	era, ok := sh.Era(errw, "aimesh explore mcp")
+	if !ok || !sh.ValidFraming(errw, "aimesh explore mcp") {
 		return nil, int(fault.Usage)
 	}
 	set, err := adapters.Resolve(pathexpand.OS())
@@ -78,13 +78,13 @@ func buildMCPServer(adapters *launchflags.Adapters, noCapture *bool, sh *mcpflag
 	if set.Empty() {
 		fmt.Fprintln(errw, noAdapterNotice("mcp"))
 	}
-	reg, err := launchRegistry(set)
+	build, err := launchRegistry(set)
 	if err != nil {
 		fmt.Fprintf(errw, "aimesh explore mcp: %v\n", err)
 		return nil, codeOf(err)
 	}
 	srv := &mcp.Server{
-		Explorer:       mcpExplorer{acp.NewPipelineExplorer(reg)},
+		Explorer:       mcpExplorer{acp.NewPipelineExplorer(build)},
 		Adapters:       set,
 		Config:         launchView{set: set},
 		WaitSeconds:    *sh.WaitSeconds,
@@ -95,7 +95,7 @@ func buildMCPServer(adapters *launchflags.Adapters, noCapture *bool, sh *mcpflag
 		Protocol:       era,
 		Diagnostics:    errw,
 	}
-	sh.AnnounceStrict(errw, "exploremesh mcp")
+	sh.AnnounceStrict(errw, "aimesh explore mcp")
 	return srv, int(fault.OK)
 }
 

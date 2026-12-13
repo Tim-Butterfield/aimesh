@@ -11,7 +11,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // This file is the CONFORMANCE HARNESS: the whole protocol tail, walked
@@ -213,9 +213,9 @@ func TestConformance_CancellationStopsTheRunAndCommitsNothing(t *testing.T) {
 			Arguments: exploreArgs(map[string]any{"idempotencyKey": "cancel-me", "waitSeconds": 60})})
 		done <- err
 	}()
-	// Give the call time to reach the server and start the run, then cancel it. The SDK turns a cancelled
-	// context into `notifications/cancelled` on the wire.
-	time.Sleep(200 * time.Millisecond)
+	// Cancel once the run has started (the explorer was entered), so a run exists under the key. The SDK
+	// turns a cancelled context into `notifications/cancelled` on the wire.
+	waitFor(t, "the run to start", func() bool { return exp.callCount() == 1 })
 	cancel()
 	select {
 	case err := <-done:

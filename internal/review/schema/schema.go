@@ -1,7 +1,7 @@
 // Package schema holds the JSON payload envelopes described in docs/schema/ and validates them
 // structurally: required fields and enum membership.
 //
-// docs/schema/ is not read at runtime. Tests use meshcore/jsonschema to check the config and
+// docs/schema/ is not read at runtime. Tests use internal/jsonschema to check the config and
 // effective-config schemas against what the decoder accepts and what a run writes.
 package schema
 
@@ -140,6 +140,10 @@ func ParseReviewerResult(b []byte) (ReviewerResult, error) {
 	if err := r.Validate(); err != nil {
 		return ReviewerResult{}, err
 	}
+	// The anchor and the merge list are host-computed; a model cannot choose a finding's identity.
+	for i := range r.Findings {
+		r.Findings[i].Anchor, r.Findings[i].AlsoReported = "", nil
+	}
 	return r, nil
 }
 
@@ -264,32 +268,53 @@ func (r ReviewerResult) Validate() error {
 
 var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
 
-// NormalizeLocation normalizes a model-authored location so small restatements do not change a
-// finding's identity. A leading line number is bucketed to the nearest 10 below; otherwise
+// leadingLine ends at a delimiter, so the digits of a name such as "L2Cache" are not a line number.
+var leadingLine = regexp.MustCompile(`^(?:lines?\s*|l)?(\d+)(?:$|[^a-z0-9_])`)
+
+// NormalizeLocation is the identity of a location that has no anchor. A location that starts with a
+// line number is "line:" and that line, so "7-9" and "lines 7-9" match; the colon keeps it apart from
+// a host anchor such as "L7", which names a resolved group rather than a line. Otherwise
 // non-alphanumeric runs collapse to "-" and are trimmed from both ends, so "f (lines 1-2)" and
-// "f, lines 1-2" match. Different line ranges for the same place are not reconciled.
+// "f, lines 1-2" match.
 func NormalizeLocation(loc string) string {
 	s := strings.ToLower(strings.TrimSpace(loc))
 	if s == "" {
 		return ""
 	}
-	m := regexp.MustCompile(`^(\d+)`).FindStringSubmatch(s)
-	if m != nil {
-		var n int
-		fmt.Sscanf(m[1], "%d", &n)
-		return fmt.Sprintf("L%d", (n/10)*10)
+	if m := leadingLine.FindStringSubmatch(s); m != nil {
+		return "line:" + strings.TrimLeft(m[1], "0")
 	}
 	return strings.Trim(nonAlnum.ReplaceAllString(s, "-"), "-")
 }
 
+// NormalizeTitle lowercases a title and collapses whitespace, so a re-cased or re-spaced title is
+// the same.
+func NormalizeTitle(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
+
+// LocationKey is the location part of a finding's identity: its anchor, else its normalized
+// location, else (a finding that names no location) its normalized title, so findings without a
+// location are not all one finding. The prefixes keep the three forms apart.
+func LocationKey(f review.Finding) string {
+	if f.Anchor != "" {
+		return f.Anchor
+	}
+	if loc := NormalizeLocation(f.Location); loc != "" {
+		return loc
+	}
+	return "title:" + NormalizeTitle(f.Title)
+}
+
 // Fingerprint returns a finding's host-computed identity for deduplication and selection: a hash of
-// its file and normalized location.
+// its file and its LocationKey. engine/locate gives findings whose locations overlap one anchor, and
+// a finding whose location does not resolve the identity of an earlier finding in the same file with
+// the same title.
 //
-// Title and kind are excluded because models relabel the same defect with a different kind, which
-// would split one finding into two. SHA-1 is not a security choice: the inputs are visible in the
-// finding, and the `sha1:` prefix is part of the public `select` vocabulary.
+// Kind is excluded because models relabel the same defect with a different kind, which would split
+// one finding into two; title is used only as described above. SHA-1 is not a security choice: the
+// inputs are visible in the finding, and the `sha1:` prefix is part of the public `select`
+// vocabulary.
 func Fingerprint(f review.Finding) string {
-	identity := f.File + "|" + NormalizeLocation(f.Location)
+	identity := f.File + "|" + LocationKey(f)
 	sum := sha1.Sum([]byte(identity))
 	return fmt.Sprintf("sha1:%x", sum)
 }

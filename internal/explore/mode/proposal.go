@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
@@ -36,8 +37,9 @@ func parseClusterProposal(raw []byte, decidedByCall string, identity schema.Expl
 	}
 	clusters := make([]canon.ProposedCluster, 0, len(w.Clusters))
 	for _, c := range w.Clusters {
+		// The ID is stored trimmed, as it is validated and as challenges name it.
 		clusters = append(clusters, canon.ProposedCluster{
-			CanonicalID: c.CanonicalID,
+			CanonicalID: strings.TrimSpace(c.CanonicalID),
 			Name:        c.Name,
 			Members:     c.MemberIndices,
 		})

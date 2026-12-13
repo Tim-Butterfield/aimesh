@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 func writeLayer(t *testing.T, body string) string {
@@ -198,6 +198,65 @@ func TestResolvePanel_DuplicateIsCaughtAfterResolution(t *testing.T) {
 	}
 	if got := fault.ReasonOf(err); got != "panel_duplicate_seat" {
 		t.Errorf("reasonCode = %q, want panel_duplicate_seat", got)
+	}
+}
+
+// TestResolvePanel_DuplicateIsJudgedOnTheModelSent: two seats that send the same adapter, model argument
+// and effort are one seat, whether they name it by two catalog keys or by a key and the raw argument.
+func TestResolvePanel_DuplicateIsJudgedOnTheModelSent(t *testing.T) {
+	c := panelTestConfig()
+	c.ModelCatalog["a-alias"] = CatalogEntry{Provider: "x", CanonicalModel: "m", Adapters: map[string]AdapterModel{"a": {ModelArg: "a-arg"}}}
+	for name, req := range map[string]ResolveRequest{
+		"key and raw argument": {ReviewerPanel: []review.SeatSpec{{Adapter: "a", Model: "a-model"}, {Adapter: "a", Model: "a-arg"}}},
+		"two keys":             {ReviewerPanel: []review.SeatSpec{{Adapter: "a", Model: "a-model"}, {Adapter: "a", Model: "a-alias"}}},
+	} {
+		req.Profile = "fake-smoke"
+		if _, err := c.ResolvePanel(req); fault.ReasonOf(err) != "panel_duplicate_seat" {
+			t.Errorf("%s: err = %v, want panel_duplicate_seat", name, err)
+		}
+	}
+}
+
+// TestResolve_RefusesOverridesThatWouldNotApply: a `--set` override is applied or refused, never
+// accepted and dropped.
+func TestResolve_RefusesOverridesThatWouldNotApply(t *testing.T) {
+	c := panelTestConfig()
+	c.Profiles["panel"] = Profile{
+		Lanes:     map[string]Lane{"author_remediator": {Execution: "host", Adapter: "a", Model: "a-model"}},
+		Reviewers: []Lane{{Execution: "adapter", Adapter: "a", Model: "a-model"}, {Execution: "adapter", Adapter: "b", Model: "b-model"}},
+	}
+	c.Profiles["one"] = Profile{Lanes: map[string]Lane{
+		"author_remediator": {Execution: "host", Adapter: "a", Model: "a-model"},
+		"reviewer":          {Execution: "adapter", Adapter: "a", Model: "a-model"},
+	}}
+	for name, req := range map[string]ResolveRequest{
+		"reviewer override on a two-seat panel": {Profile: "panel", ModelOverride: map[review.Role]string{review.RoleReviewer: "b-model"}},
+		"unknown role":                          {Profile: "one", AdapterOverride: map[review.Role]string{"crosscheck": "b"}},
+		"role the profile lacks":                {Profile: "one", ModelOverride: map[review.Role]string{review.RoleCrossCheck: "b-model"}},
+		"reviewer override with a composed panel": {Profile: "one", ReviewerPanel: []review.SeatSpec{{Adapter: "b", Model: "b-model"}},
+			AdapterOverride: map[review.Role]string{review.RoleReviewer: "a"}},
+	} {
+		req.Surface = "cli"
+		_, err := c.Resolve(req)
+		if fault.ReasonOf(err) != ReasonOverrideNotApplied || fault.CodeOf(err) != fault.Usage {
+			t.Errorf("%s: err = %v (code %d), want a usage refusal %s", name, err, fault.CodeOf(err), ReasonOverrideNotApplied)
+		}
+	}
+	// A direct panel resolution refuses a reviewer override on a multi-seat panel too.
+	if _, err := c.ResolvePanel(ResolveRequest{Profile: "panel", ModelOverride: map[review.Role]string{review.RoleReviewer: "b-model"}}); fault.ReasonOf(err) != ReasonOverrideNotApplied {
+		t.Errorf("ResolvePanel: err = %v, want %s", err, ReasonOverrideNotApplied)
+	}
+
+	// Overrides that apply still do: the one saved reviewer seat, and a lane the profile defines.
+	plan, err := c.Resolve(ResolveRequest{Profile: "one", Surface: "cli",
+		AdapterOverride: map[review.Role]string{review.RoleReviewer: "b"},
+		ModelOverride:   map[review.Role]string{review.RoleReviewer: "b-model", review.RoleAuthorRemediator: "a-model"},
+	})
+	if err != nil {
+		t.Fatalf("applicable overrides were refused: %v", err)
+	}
+	if got := plan.Lanes[review.RoleReviewer]; got.Adapter != "b" || got.Model != "b-model" {
+		t.Errorf("reviewer lane = %+v, want the override applied", got)
 	}
 }
 

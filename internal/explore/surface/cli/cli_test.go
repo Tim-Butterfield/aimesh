@@ -10,7 +10,7 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // TestMain isolates the user-scope config: AIMESH_HOME points at a temp home so no test reads (or is
@@ -782,30 +782,5 @@ func TestUnknownCommand_Usage(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := Run([]string{"frobnicate"}, &out, &errb); code == 0 {
 		t.Fatal("unknown command should be non-zero")
-	}
-}
-
-// TestInit_Folder_CreatesState smoke-tests `folder init` end-to-end through the CLI dispatch: in a
-// non-repo temp dir it must create .aimesh/temp and report success.
-func TestInit_Folder_CreatesState(t *testing.T) {
-	dir := t.TempDir()
-	prev, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(prev) })
-
-	var out, errb bytes.Buffer
-	if code := Run([]string{"folder", "init"}, &out, &errb); code != 0 {
-		t.Fatalf("folder init exit %d, stderr: %s", code, errb.String())
-	}
-	if fi, err := os.Stat(dir + "/.aimesh/temp"); err != nil || !fi.IsDir() {
-		t.Fatalf(".aimesh/temp not created: err=%v", err)
-	}
-	if !strings.Contains(out.String(), "initialized") {
-		t.Errorf("init output missing confirmation:\n%s", out.String())
 	}
 }

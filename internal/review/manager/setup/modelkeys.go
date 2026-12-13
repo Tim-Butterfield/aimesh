@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	esetup "github.com/Tim-Butterfield/aimesh/internal/review/engine/setup"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // ModelKeyRename is one applyable rename in the plan.
@@ -25,8 +25,11 @@ type ModelKeyRename struct {
 	OldKey string   `json:"oldKey"`
 	NewKey string   `json:"newKey"`
 	Label  string   `json:"label"`  // readable model label (for the preview)
-	UsedBy []string `json:"usedBy"` // "profile.role" refs (all user-layer)
+	UsedBy []string `json:"usedBy"` // "profile.role" refs (all user-layer), for display
 	Reuses bool     `json:"reuses"` // true = NewKey already exists with identical content (merge into it)
+	// lanes are the same refs as {profile, role} pairs. Profile and role names are free map keys that
+	// may contain dots, so the display form cannot be split back.
+	lanes [][2]string
 }
 
 // ModelKeyCleanupSkip is a candidate that was intentionally NOT auto-repaired, with the reason.
@@ -110,6 +113,12 @@ func (m *Manager) PlanModelKeyCleanup() ModelKeyCleanupPlan {
 				Reason: "referenced by a profile lane outside your user config (project/explicit/shipped layer) — edit that file directly"})
 			continue
 		}
+		// (b2) The cleanup repoints lanes only, so a key a `reviewers` seat names would be left dangling.
+		if m.reviewerSeatNamesModel(oldKey, userProfiles) {
+			plan.Skipped = append(plan.Skipped, ModelKeyCleanupSkip{Key: oldKey,
+				Reason: "referenced by a profile's reviewers seat — rename it manually"})
+			continue
+		}
 		// (c) Two generated keys stripping to the same new target would overwrite each other's entry.
 		if claimed[newKey] {
 			plan.Skipped = append(plan.Skipped, ModelKeyCleanupSkip{Key: oldKey,
@@ -129,10 +138,15 @@ func (m *Manager) PlanModelKeyCleanup() ModelKeyCleanupPlan {
 
 		// Repoint the RAW user-layer lanes referencing oldKey (this catches user-layer refs that are
 		// shadowed by a higher layer in the merged view, which mergedRefsAllUserLayer cannot see).
-		refs := m.userLayerRefsForModel(oldKey, userProfiles)
+		lanes := userLayerLanesForModel(oldKey, userProfiles)
+		refs := make([]string, 0, len(lanes))
+		for _, l := range lanes {
+			refs = append(refs, l[0]+"."+l[1])
+		}
 		claimed[newKey] = true
 		plan.Renames = append(plan.Renames, ModelKeyRename{
 			OldKey: oldKey, NewKey: newKey, Label: m.ModelDisplayLabel(oldKey), UsedBy: refs, Reuses: reuses,
+			lanes: lanes,
 		})
 	}
 	return plan
@@ -165,10 +179,17 @@ func (m *Manager) nonUserLayerModelKeys() map[string]bool {
 				if !ok {
 					continue
 				}
-				lanes, ok := pm["lanes"].(map[string]any)
-				if !ok {
-					continue
+				// A higher layer's panel replaces the write layer's whole, so its seats are invisible
+				// in the merged view and must be read here.
+				seats, _ := pm["reviewers"].([]any)
+				for _, s := range seats {
+					if sm, ok := s.(map[string]any); ok {
+						if model, _ := sm["model"].(string); model != "" {
+							out[model] = true
+						}
+					}
 				}
+				lanes, _ := pm["lanes"].(map[string]any)
 				for _, lane := range lanes {
 					lm, ok := lane.(map[string]any)
 					if !ok {
@@ -184,9 +205,9 @@ func (m *Manager) nonUserLayerModelKeys() map[string]bool {
 	return out
 }
 
-// userLayerRefsForModel returns the "profile.role" refs whose RAW user-layer lane model == key.
-func (m *Manager) userLayerRefsForModel(key string, userProfiles map[string]any) []string {
-	var refs []string
+// userLayerLanesForModel returns the {profile, role} lanes whose RAW user-layer lane model == key.
+func userLayerLanesForModel(key string, userProfiles map[string]any) [][2]string {
+	var refs [][2]string
 	names := make([]string, 0, len(userProfiles))
 	for p := range userProfiles {
 		names = append(names, p)
@@ -212,7 +233,7 @@ func (m *Manager) userLayerRefsForModel(key string, userProfiles map[string]any)
 				continue
 			}
 			if model, _ := lm["model"].(string); model == key {
-				refs = append(refs, p+"."+r)
+				refs = append(refs, [2]string{p, r})
 			}
 		}
 	}
@@ -231,6 +252,33 @@ func (m *Manager) mergedRefsAllUserLayer(key string, userProfiles map[string]any
 		}
 	}
 	return true
+}
+
+// reviewerSeatNamesModel reports whether any `reviewers` seat names key, in the merged profiles or in
+// the write layer's raw profiles.
+func (m *Manager) reviewerSeatNamesModel(key string, userProfiles map[string]any) bool {
+	for _, prof := range m.Cfg.Profiles {
+		for _, seat := range prof.Reviewers {
+			if seat.Model == key {
+				return true
+			}
+		}
+	}
+	for _, p := range userProfiles {
+		pm, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		seats, _ := pm["reviewers"].([]any)
+		for _, s := range seats {
+			if sm, ok := s.(map[string]any); ok {
+				if model, _ := sm["model"].(string); model == key {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func userLayerLaneHasModel(userProfiles map[string]any, profile, role, key string) bool {
@@ -272,12 +320,7 @@ func (m *Manager) ApplyModelKeyCleanup(confirm string) (Result, error) {
 			}
 			cr.Entry = entryMap
 		}
-		for _, ref := range r.UsedBy {
-			parts := strings.SplitN(ref, ".", 2)
-			if len(parts) == 2 {
-				cr.LaneRefs = append(cr.LaneRefs, [2]string{parts[0], parts[1]})
-			}
-		}
+		cr.LaneRefs = append(cr.LaneRefs, r.lanes...)
 		renames = append(renames, cr)
 	}
 	patch := m.engine().PlanModelKeyCleanup(renames)

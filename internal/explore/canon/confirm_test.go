@@ -86,19 +86,39 @@ func TestConfirmationPrompt_RendersAttributionTypesAndFieldNames(t *testing.T) {
 		"wrong_merge", "wrong_split", "label_bias", "missing_item", "injected_item",
 		"canonicalId", "otherCanonicalId", "challenges", "no markdown code fences",
 		"{\"challenges\": []}",
+		"BEGIN UNTRUSTED DATA", "END UNTRUSTED DATA", "DATA ONLY",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("confirmation prompt missing %q", want)
 		}
 	}
+	// The model-authored entities sit inside the untrusted-data block.
+	begin, end := strings.Index(prompt, "BEGIN UNTRUSTED DATA"), strings.Index(prompt, "END UNTRUSTED DATA")
 	// The entities appear in the PRESENTED order, not the canonicalizer's order.
 	prev := -1
 	for _, id := range pres.Order {
 		at := strings.Index(prompt, "\""+id+"\"")
-		if at < prev {
+		if at < 0 {
+			t.Errorf("entity %q is not rendered in the prompt", id)
+			continue
+		}
+		if at <= prev {
 			t.Errorf("entities must be rendered in the presented order (%v)", pres.Order)
 		}
+		if at < begin || at > end {
+			t.Errorf("entity %q must be rendered inside the untrusted-data block", id)
+		}
 		prev = at
+	}
+	// A nomination longer than the prompt bound is clipped and marked.
+	long := provisional(t)
+	long.Clusters[0].Members[0].RawNomination = strings.Repeat("x", 4096)
+	lp, err := ConfirmationPrompt(long, Present(long, "seed"))
+	if err != nil {
+		t.Fatalf("confirmation prompt: %v", err)
+	}
+	if strings.Contains(lp, strings.Repeat("x", 600)) || !strings.Contains(lp, "[clipped by the host]") {
+		t.Error("an overlong nomination must be clipped in the confirmation prompt")
 	}
 	// An entity that is not in the partition cannot be presented (fail closed).
 	if _, err := ConfirmationPrompt(res, Presentation{Order: []string{"ghost"}}); err == nil {
@@ -112,25 +132,26 @@ func TestConfirmationPrompt_RendersAttributionTypesAndFieldNames(t *testing.T) {
 func TestParseChallenges_TypedAndHostAttributed(t *testing.T) {
 	known := map[string]bool{"canon-Postgres": true, "canon-SQLite": true}
 	by := ex("a", "m-a")
-	chs, err := ParseChallenges([]byte(`{"challenges":[{"type":"wrong_merge","canonicalId":"canon-Postgres","reason":"different things"}]}`), by, known)
-	if err != nil {
-		t.Fatalf("parse challenges: %v", err)
+	chs, rej, err := ParseChallenges([]byte(`{"challenges":[{"type":"wrong_merge","canonicalId":"canon-Postgres","reason":"different things"}]}`), by, known)
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("parse challenges: %v %+v", err, rej)
 	}
 	if len(chs) != 1 || chs[0].Type != ChallengeWrongMerge || chs[0].By != by {
 		t.Fatalf("parsed challenge wrong: %+v", chs)
 	}
 	// An empty list is valid and common.
-	if got, err := ParseChallenges([]byte(`{"challenges":[]}`), by, known); err != nil || len(got) != 0 {
-		t.Errorf("an empty challenge list must parse cleanly: %v %+v", err, got)
+	if got, rej, err := ParseChallenges([]byte(`{"challenges":[]}`), by, known); err != nil || len(got) != 0 || len(rej) != 0 {
+		t.Errorf("an empty challenge list must parse cleanly: %v %+v %+v", err, got, rej)
 	}
 	// A model cannot re-attribute a challenge: the wire has no `by` field, and the host stamps it.
-	spoof, err := ParseChallenges([]byte(`{"challenges":[{"type":"label_bias","canonicalId":"canon-SQLite","reason":"r","by":{"adapter":"z","model":"z"}}]}`), by, known)
+	spoof, _, err := ParseChallenges([]byte(`{"challenges":[{"type":"label_bias","canonicalId":"canon-SQLite","reason":"r","by":{"adapter":"z","model":"z"}}]}`), by, known)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	if spoof[0].By != by {
 		t.Errorf("the challenger identity must be HOST-stamped, got %+v", spoof[0].By)
 	}
+	// An invalid challenge is rejected on its own; it is never applied.
 	for name, body := range map[string]string{
 		"unknown type":        `{"challenges":[{"type":"burn_it_down","canonicalId":"canon-SQLite","reason":"r"}]}`,
 		"unknown target":      `{"challenges":[{"type":"wrong_merge","canonicalId":"ghost","reason":"r"}]}`,
@@ -138,13 +159,249 @@ func TestParseChallenges_TypedAndHostAttributed(t *testing.T) {
 		"wrong_split one arg": `{"challenges":[{"type":"wrong_split","canonicalId":"canon-SQLite","reason":"r"}]}`,
 		"wrong_split self":    `{"challenges":[{"type":"wrong_split","canonicalId":"canon-SQLite","otherCanonicalId":"canon-SQLite","reason":"r"}]}`,
 	} {
-		if _, err := ParseChallenges([]byte(body), by, known); err == nil {
-			t.Errorf("%s: expected a parse error, got nil", name)
+		got, rej, err := ParseChallenges([]byte(body), by, known)
+		if err != nil || len(got) != 0 || len(rej) != 1 || rej[0].Reason == "" || rej[0].Challenge.By != by {
+			t.Errorf("%s: expected one rejected challenge and none applied, got err=%v valid=%+v rejected=%+v", name, err, got, rej)
 		}
 	}
 	// missing_item needs no target (the item is by definition in no entity).
-	if _, err := ParseChallenges([]byte(`{"challenges":[{"type":"missing_item","rawNomination":"DuckDB","reason":"I nominated it"}]}`), by, known); err != nil {
-		t.Errorf("missing_item must not require a canonicalId: %v", err)
+	if got, _, err := ParseChallenges([]byte(`{"challenges":[{"type":"missing_item","rawNomination":"DuckDB","reason":"I nominated it"}]}`), by, known); err != nil || len(got) != 1 {
+		t.Errorf("missing_item must not require a canonicalId: %v %+v", err, got)
+	}
+}
+
+// TestParseChallenges_OneInvalidChallengeKeepsTheValidOnes: a malformed entry next to a valid wrong_merge
+// must not discard the wrong_merge, or a formatting slip would turn a binding objection into assent.
+func TestParseChallenges_OneInvalidChallengeKeepsTheValidOnes(t *testing.T) {
+	known := map[string]bool{"canon-Postgres": true, "canon-SQLite": true}
+	body := `{"challenges":[
+		{"type":"wrong_split","canonicalId":"canon-SQLite","reason":"no second id"},
+		{"type":"wrong_merge","canonicalId":"canon-Postgres","reason":"different things"}]}`
+	got, rej, err := ParseChallenges([]byte(body), ex("a", "m-a"), known)
+	if err != nil {
+		t.Fatalf("a reply with one invalid challenge is still a usable reply: %v", err)
+	}
+	if len(got) != 1 || got[0].Type != ChallengeWrongMerge {
+		t.Errorf("the valid wrong_merge must survive: %+v", got)
+	}
+	if len(rej) != 1 || rej[0].Challenge.Type != ChallengeWrongSplit || !strings.Contains(rej[0].Reason, "otherCanonicalId") {
+		t.Errorf("the invalid wrong_split must be recorded as rejected with its reason: %+v", rej)
+	}
+}
+
+// TestParseChallenges_MissingOrNullArrayIsNotAssent: only an explicit empty array states no objection; a
+// reply without the array, or with a null one, is unusable.
+func TestParseChallenges_MissingOrNullArrayIsNotAssent(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty object": `{}`,
+		"null array":   `{"challenges":null}`,
+		"other field":  `{"objections":[]}`,
+	} {
+		if _, _, err := ParseChallenges([]byte(body), ex("a", "m-a"), map[string]bool{}); err == nil {
+			t.Errorf("%s: a reply without a challenges array must be unusable, got nil error", name)
+		}
+	}
+}
+
+// TestConfirm_SplitEntityInAContestedMappingIsRemapped: when one entity is both a wrong_merge target and
+// part of a wrong_split pair, the contested mapping must name the entities it split into, or the claims over
+// the revision would be labelled definitive although the dispute is recorded as unsettled.
+func TestConfirm_SplitEntityInAContestedMappingIsRemapped(t *testing.T) {
+	noms := []Nomination{
+		{Raw: "Postgres", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"},
+		{Raw: "MySQL", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+		{Raw: "SQLite", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+	}
+	propose := func([]Nomination) (Proposal, error) {
+		return Proposal{
+			Clusters: []ProposedCluster{
+				{CanonicalID: "sql", Name: "SQL", Members: []int{0, 1}},
+				{CanonicalID: "lite", Name: "SQLite", Members: []int{2}},
+			},
+			DecidedByCall: "c:canonicalize", DecidedByIdentity: ex("c", "m-c"),
+		}, nil
+	}
+	prov, err := Canonicalize(context.Background(), noms, fakeCanonicalizer{propose: propose})
+	if err != nil {
+		t.Fatalf("canonicalize: %v", err)
+	}
+	prov.Nominations = noms
+	conf, cerr := Confirm(prov, Present(prov, "seed"), []Challenge{
+		{Type: ChallengeWrongMerge, CanonicalID: "sql", Reason: "different products", By: ex("a", "m-a")},
+		{Type: ChallengeWrongSplit, CanonicalID: "sql", OtherCanonicalID: "lite", Reason: "same family", By: ex("b", "m-b")},
+	})
+	if cerr != nil {
+		t.Fatalf("confirm: %v", cerr)
+	}
+	if len(conf.Contested) != 1 {
+		t.Fatalf("expected one contested mapping: %+v", conf.Contested)
+	}
+	cm := conf.Contested[0]
+	if cm.Affects("sql") {
+		t.Errorf("the mapping must not name the split-away entity %q: %+v", "sql", cm.HeldCanonicalIDs)
+	}
+	for _, c := range conf.Revision.Clusters {
+		if !cm.Affects(c.CanonicalID) {
+			t.Errorf("every revision entity in the dispute must be affected, %q is not: %+v", c.CanonicalID, cm.HeldCanonicalIDs)
+		}
+	}
+}
+
+// TestConfirm_RepeatedAndMirroredWrongSplitRecordOneMapping: two challenges against one pair, in either
+// order, are one dispute with both challengers and both reasons.
+func TestConfirm_RepeatedAndMirroredWrongSplitRecordOneMapping(t *testing.T) {
+	prov := provisional(t)
+	a, b := prov.Clusters[1].CanonicalID, prov.Clusters[2].CanonicalID
+	conf, err := Confirm(prov, Present(prov, "seed"), []Challenge{
+		{Type: ChallengeWrongSplit, CanonicalID: a, OtherCanonicalID: b, Reason: "same", By: ex("a", "m-a")},
+		{Type: ChallengeWrongSplit, CanonicalID: b, OtherCanonicalID: a, Reason: "identical", By: ex("b", "m-b")},
+		{Type: ChallengeWrongSplit, CanonicalID: a, OtherCanonicalID: b, Reason: "again", By: ex("a", "m-a")},
+	})
+	if err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if len(conf.Resolutions) != 3 {
+		t.Errorf("every challenge keeps its own resolution: %+v", conf.Resolutions)
+	}
+	if len(conf.Contested) != 1 {
+		t.Fatalf("one pair is one contested mapping, got %d: %+v", len(conf.Contested), conf.Contested)
+	}
+	cm := conf.Contested[0]
+	if len(cm.RaisedBy) != 2 || !strings.Contains(cm.Reason, "identical") || !strings.Contains(cm.Reason, "again") {
+		t.Errorf("the mapping must merge the challengers and reasons: %+v", cm)
+	}
+}
+
+// TestConfirm_SingleSourceUnsplittableMergeStaysSettled: identical strings from one source have no
+// alternative partition, so the objection is recorded and nothing is contested.
+func TestConfirm_SingleSourceUnsplittableMergeStaysSettled(t *testing.T) {
+	noms := []Nomination{{Raw: "Postgres", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"}}
+	res, err := Canonicalize(context.Background(), noms, fakeCanonicalizer{propose: clusterByRaw})
+	if err != nil {
+		t.Fatalf("canonicalize: %v", err)
+	}
+	res.Nominations = noms
+	conf, cerr := Confirm(res, Present(res, "seed"), []Challenge{
+		{Type: ChallengeWrongMerge, CanonicalID: res.Clusters[0].CanonicalID, Reason: "two things", By: ex("b", "m-b")},
+	})
+	if cerr != nil {
+		t.Fatalf("confirm: %v", cerr)
+	}
+	if len(conf.Resolutions) != 1 || conf.Resolutions[0].Action != ActionRecordedNoSplitPossible {
+		t.Fatalf("the objection must be recorded: %+v", conf.Resolutions)
+	}
+	if !conf.Settled() {
+		t.Errorf("a singleton has no alternative partition, so nothing is contested: %+v", conf.Contested)
+	}
+}
+
+// TestConfirm_SplitRowsAreNotCreditedToTheCanonicalizers: the dual pair agreed on the provisional
+// entities, not on the ones the host rule split out, and the revision keeps the dual agreement rule.
+func TestConfirm_SplitRowsAreNotCreditedToTheCanonicalizers(t *testing.T) {
+	noms := overlappingNoms()
+	prov, err := CanonicalizeDual(context.Background(), noms,
+		fakeCanonicalizer{propose: stamp("a", mergeAll)}, fakeCanonicalizer{propose: stamp("b", mergeAll)})
+	if err != nil {
+		t.Fatalf("dual: %v", err)
+	}
+	target := prov.Clusters[0].CanonicalID
+	conf, cerr := Confirm(prov, Present(prov, "seed"), []Challenge{
+		{Type: ChallengeWrongMerge, CanonicalID: target, Reason: "different products", By: ex("a", "m-a")},
+	})
+	if cerr != nil {
+		t.Fatalf("confirm: %v", cerr)
+	}
+	if conf.Revision.AgreementRuleVersion != DualRuleVersion {
+		t.Errorf("the revision must keep the agreement rule that produced its held merges, got %q", conf.Revision.AgreementRuleVersion)
+	}
+	if len(conf.Resolutions) != 1 || conf.Resolutions[0].Action != ActionSplit {
+		t.Fatalf("the wrong_merge must split the entity: %+v", conf.Resolutions)
+	}
+	held := map[string]bool{}
+	for _, c := range prov.Clusters {
+		held[c.CanonicalID] = true
+	}
+	splitRows := 0
+	for _, row := range conf.Revision.Ledger.Rows() {
+		if held[row.CanonicalID] {
+			continue
+		}
+		splitRows++
+		if len(row.AgreedBy) != 0 {
+			t.Errorf("a row the host rule split out must not claim canonicalizer agreement: %+v", row)
+		}
+	}
+	if splitRows == 0 {
+		t.Fatal("the split must produce rows under new entities")
+	}
+}
+
+// TestConfirm_SplitChildIDsNeverCollideWithHeldIDs: a held entity whose ID looks like a split child keeps
+// its ID, and the split allocates a different one, so the revision ledger stays consistent.
+func TestConfirm_SplitChildIDsNeverCollideWithHeldIDs(t *testing.T) {
+	noms := []Nomination{
+		{Raw: "Postgres", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"},
+		{Raw: "MySQL", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+		{Raw: "SQLite", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+	}
+	propose := func([]Nomination) (Proposal, error) {
+		return Proposal{
+			Clusters: []ProposedCluster{
+				{CanonicalID: "x", Name: "SQL", Members: []int{0, 1}},
+				{CanonicalID: "x#s1", Name: "SQLite", Members: []int{2}},
+			},
+			DecidedByCall: "c:canonicalize", DecidedByIdentity: ex("c", "m-c"),
+		}, nil
+	}
+	prov, err := Canonicalize(context.Background(), noms, fakeCanonicalizer{propose: propose})
+	if err != nil {
+		t.Fatalf("canonicalize: %v", err)
+	}
+	prov.Nominations = noms
+	conf, cerr := Confirm(prov, Present(prov, "seed"), []Challenge{
+		{Type: ChallengeWrongMerge, CanonicalID: "x", Reason: "different products", By: ex("a", "m-a")},
+	})
+	if cerr != nil {
+		t.Fatalf("a split next to a child-shaped held ID must not fail: %v", cerr)
+	}
+	ids := map[string]int{}
+	for _, c := range conf.Revision.Clusters {
+		ids[c.CanonicalID]++
+	}
+	if len(conf.Revision.Clusters) != 3 || ids["x#s1"] != 1 {
+		t.Errorf("expected the held x#s1 plus two distinct split children, got %v", ids)
+	}
+}
+
+// TestDistinctNominations_RepeatedCandidateIsOneNomination: an explorer naming one candidate twice gives one
+// nomination, so the partition and its export identify every nomination uniquely; the same text from a
+// different envelope stays separate.
+func TestDistinctNominations_RepeatedCandidateIsOneNomination(t *testing.T) {
+	got := DistinctNominations([]Nomination{
+		{Raw: "Postgres", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"},
+		{Raw: "Postgres", SourceExplorer: ex("a", "m-a"), EnvelopeRef: "envelope#0"},
+		{Raw: "Postgres", SourceExplorer: ex("b", "m-b"), EnvelopeRef: "envelope#1"},
+	})
+	if len(got) != 2 || got[0].EnvelopeRef != "envelope#0" || got[1].EnvelopeRef != "envelope#1" {
+		t.Errorf("expected one nomination per envelope, got %+v", got)
+	}
+}
+
+// TestDualContested_WithoutConfirmation: the refused dual merges are available to a run that has no
+// confirmation round.
+func TestDualContested_WithoutConfirmation(t *testing.T) {
+	noms := overlappingNoms()
+	prov, err := CanonicalizeDual(context.Background(), noms,
+		fakeCanonicalizer{propose: stamp("a", clusterByRaw)}, fakeCanonicalizer{propose: stamp("b", mergeAll)})
+	if err != nil {
+		t.Fatalf("dual: %v", err)
+	}
+	got, derr := DualContested(prov)
+	if derr != nil {
+		t.Fatalf("dual contested: %v", derr)
+	}
+	if len(got) != 1 || got[0].Source != SourceDualDisagreement || len(got[0].HeldCanonicalIDs) < 2 {
+		t.Fatalf("the refused merge must be a contested mapping: %+v", got)
 	}
 }
 

@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // parseSeatSpec parses one --reviewer value into a seat. Every error carries fault.Usage.

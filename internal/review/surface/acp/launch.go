@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 // ReasonWritesNotGranted refuses an apply turn on an agent launched without --allow-writes.
@@ -24,11 +25,15 @@ const (
 	ReasonPanelNoAdapters        = "panel_no_adapters"
 	ReasonPanelAdapterNotNamed   = "panel_adapter_not_launched"
 	ReasonPanelAdapterDown       = "panel_adapter_unavailable"
+	// ReasonPanelWorkerSameAsLead is the resolver's own code for a remediation_worker identical to
+	// author_remediator, so every surface refuses it with the same code.
+	ReasonPanelWorkerSameAsLead = config.ReasonRemediationWorkerSameAsLead
 )
 
 // panelMeta is `_meta.reviewmesh.panel`: the seats one review turn composes. reviewers and
-// author_remediator are required; cross_check and verifier run only when named. Each seat names an
-// adapter this agent was launched with and the exact model identifier that adapter's CLI accepts.
+// author_remediator are required; cross_check, verifier and remediation_worker run only when named.
+// Each seat names an adapter this agent was launched with and the exact model identifier that
+// adapter's CLI accepts.
 //
 // It has no field for a binary path, launch arguments or an adapter definition, and the decoder
 // refuses unknown fields, so a turn can use the adapters named at launch but never introduce one.
@@ -37,6 +42,8 @@ type panelMeta struct {
 	AuthorRemediator *review.SeatSpec  `json:"author_remediator,omitempty"`
 	CrossCheck       *review.SeatSpec  `json:"cross_check,omitempty"`
 	Verifier         *review.SeatSpec  `json:"verifier,omitempty"`
+	// RemediationWorker, when named, drafts each remediation for author_remediator to check.
+	RemediationWorker *review.SeatSpec `json:"remediation_worker,omitempty"`
 }
 
 const panelExample = `{"panel": {"reviewers": [{"adapter": "<adapter>", "model": "<model>"}], "author_remediator": {"adapter": "<adapter>", "model": "<model>"}}}`
@@ -53,6 +60,7 @@ func (p *panelMeta) roleSeats() []roleSeat {
 		{review.RoleAuthorRemediator, "author_remediator", p.AuthorRemediator},
 		{review.RoleCrossCheck, "cross_check", p.CrossCheck},
 		{review.RoleVerifier, "verifier", p.Verifier},
+		{review.RoleRemediationWorker, "remediation_worker", p.RemediationWorker},
 	}
 }
 
@@ -82,6 +90,12 @@ func (p *panelMeta) validate() (string, error) {
 		}
 		if strings.TrimSpace(rs.seat.Effort) != "" {
 			return ReasonPanelRoleEffort, fmt.Errorf("_meta.reviewmesh.panel.%s.effort is not accepted — reasoning effort is per-seat only on `reviewers`; put an effort-bearing identifier in %s.model instead", rs.field, rs.field)
+		}
+	}
+	// A worker identical to its lead is refused with the resolver's own rule.
+	if p.RemediationWorker != nil {
+		if err := config.CheckRemediationWorker(trimSeat(*p.AuthorRemediator), trimSeat(*p.RemediationWorker)); err != nil {
+			return ReasonPanelWorkerSameAsLead, fmt.Errorf("_meta.reviewmesh.panel.%w", err)
 		}
 	}
 	return "", nil

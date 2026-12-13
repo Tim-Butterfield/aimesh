@@ -16,10 +16,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/httpident"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 // EnvVar is the environment form of `--adapter`: entries separated by the OS path-list separator.
@@ -46,6 +49,8 @@ const (
 	ReasonFlagEnvConflict  = "adapter_flag_env_conflict"
 	ReasonEmptyEntry       = "adapter_empty_entry"
 	ReasonEmptyPath        = "adapter_empty_path"
+	// ReasonPathNotApplicable refuses a path for a hosted-API adapter, which has no CLI.
+	ReasonPathNotApplicable = "adapter_path_not_applicable"
 )
 
 // Adapters holds the raw `--adapter` values until Resolve.
@@ -57,7 +62,7 @@ type Adapters struct {
 func RegisterAdapters(fs *flag.FlagSet) *Adapters {
 	a := &Adapters{}
 	fs.Var((*adapterValues)(&a.values), "adapter",
-		"an adapter this server may use: `name` (its CLI is found on PATH) or name=path (the CLI's full path; environment variables and a leading ~ are expanded — %VAR% on Windows, $VAR or ${VAR} elsewhere). Repeatable. Only named adapters are available: they are who may receive the content a call sends. Also settable as "+EnvVar+", with entries separated by the path-list separator (; on Windows, : elsewhere); give one or the other, not both")
+		"an adapter this server may use: `name` (its CLI is found on PATH; a hosted-API adapter such as openrouter reads its key from the environment) or name=path (the CLI's full path; environment variables and a leading ~ are expanded — %VAR% on Windows, $VAR or ${VAR} elsewhere). Repeatable. Only named adapters are available: they are who may receive the content a call sends. Also settable as "+EnvVar+", with entries separated by the path-list separator (; on Windows, : elsewhere); give one or the other, not both")
 	return a
 }
 
@@ -70,7 +75,8 @@ func (v *adapterValues) Set(s string) error { *v = append(*v, s); return nil }
 type Adapter struct {
 	// Name is the built-in adapter name.
 	Name string
-	// Path is the expanded binary path, or "" when the CLI is found on PATH.
+	// Path is the expanded binary path, or "" when the CLI is found on PATH. A hosted-API adapter has
+	// no binary and never has a path.
 	Path string
 	// Source is where the adapter was named.
 	Source Source
@@ -81,18 +87,27 @@ type Set struct {
 	adapters []Adapter
 }
 
-// BuiltinNames lists the adapter names `--adapter` accepts: every built-in shell recipe, plus the
-// internal test adapter while its gate is on.
+// BuiltinNames lists the adapter names `--adapter` accepts: every built-in shell and hosted-API
+// recipe, plus the internal test adapter while its gate is on.
 func BuiltinNames() []string {
-	names := make([]string, 0, len(shell.Recipes())+1)
-	for n := range shell.Recipes() {
-		names = append(names, n)
-	}
+	names := adapterinfo.Shipped()
 	if fake.Enabled() {
 		names = append(names, FakeAdapter)
 	}
 	slices.Sort(names)
 	return names
+}
+
+// Kind names a built-in adapter's family for display: "http" for a hosted-API recipe, "fake" for the
+// internal test adapter, else "shell".
+func Kind(name string) string {
+	if name == FakeAdapter {
+		return "fake"
+	}
+	if _, ok := httpapi.Recipes()[name]; ok {
+		return "http"
+	}
+	return "shell"
 }
 
 // Resolve validates the flag values and the environment form against env and returns the grant.
@@ -151,6 +166,9 @@ func (a *Adapters) Resolve(env pathexpand.Env) (Set, error) {
 		seen[name] = true
 		ad := Adapter{Name: name, Source: e.source}
 		if hasPath {
+			if _, hosted := httpapi.Recipes()[name]; hosted {
+				return Set{}, refuse(ReasonPathNotApplicable, fmt.Sprintf("%s %s= gives a path, but %s is a hosted API with no CLI; name it without a path and set its key in the environment", label, name, name))
+			}
 			if strings.TrimSpace(path) == "" {
 				return Set{}, refuse(ReasonEmptyPath, fmt.Sprintf("%s %s= has an empty path; give the CLI's full path or drop the = to find it on PATH", label, name))
 			}
@@ -211,8 +229,9 @@ func (s Set) Paths() map[string]string {
 }
 
 // Available checks, at the moment it is called, whether a named adapter's CLI can be started: its
-// explicit path exists and is executable, or its binary is on PATH. It starts no process. Checking on
-// every call is what lets a CLI installed after launch become usable without a restart.
+// explicit path exists and is executable, or its binary is on PATH. For a hosted-API adapter it checks
+// that the key is set. It starts no process and sends no request. Checking on every call is what lets
+// a CLI installed, or a key set, after launch become usable without a restart.
 func (s Set) Available(name string) (bool, string) {
 	a, ok := s.lookup(name)
 	if !ok {
@@ -220,6 +239,9 @@ func (s Set) Available(name string) (bool, string) {
 	}
 	if a.Name == FakeAdapter {
 		return true, "internal test adapter"
+	}
+	if r, ok := httpapi.Recipes()[a.Name]; ok {
+		return httpapi.New(r, 0, httpident.Options()...).Available()
 	}
 	r, ok := shell.Recipes()[a.Name]
 	if !ok {

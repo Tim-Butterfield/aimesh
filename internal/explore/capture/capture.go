@@ -13,8 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
@@ -24,7 +24,7 @@ import (
 
 // ManifestSchemaVersion is the manifest's schema version. Increment it whenever the set of possible keys
 // changes, since recordings are compared only within one version.
-const ManifestSchemaVersion = 7
+const ManifestSchemaVersion = 11
 
 // ArtifactEntry indexes one written file: run-relative path, size, and content digest.
 type ArtifactEntry struct {
@@ -58,6 +58,22 @@ type DropRecord struct {
 	// ExitCode and StderrExcerpt are the adapter process's failure signal, omitted when there was none.
 	ExitCode      int    `json:"exitCode,omitempty"`
 	StderrExcerpt string `json:"stderrExcerpt,omitempty"`
+	// IdentityStatus, ServedModel and IdentityEvidence are the judged identity of an explorer whose call
+	// halted the run on a proven identity mismatch; they are omitted for every other record.
+	IdentityStatus   schema.IdentityStatus   `json:"identityStatus,omitempty"`
+	ServedModel      string                  `json:"servedModel,omitempty"`
+	IdentityEvidence schema.IdentityEvidence `json:"identityEvidence,omitempty"`
+}
+
+// CanonicalizerCallEntry is one canonicalizer call in canonicalizer-calls.json: its role, identity and
+// identity verdict, whether a substitute replaced it, and the path of its captured raw response.
+type CanonicalizerCallEntry struct {
+	Role     string                  `json:"role"`
+	Identity schema.ExplorerIdentity `json:"identity"`
+	Status   schema.IdentityStatus   `json:"status,omitempty"`
+	Caveat   string                  `json:"caveat,omitempty"`
+	Replaced bool                    `json:"replaced,omitempty"`
+	RawPath  string                  `json:"rawPath,omitempty"`
 }
 
 // ManifestV1 is the typed index of a recorded run.
@@ -67,14 +83,20 @@ type ManifestV1 struct {
 	Status        string `json:"status"` // "complete" | "halted"
 	Fault         string `json:"fault,omitempty"`
 	// Mode is the mode the run executed.
-	Mode           string                    `json:"mode,omitempty"`
-	EnvelopeIDAlgo string                    `json:"envelopeIdAlgo"`
-	PayloadHash    string                    `json:"payloadHash"`
-	Explorers      []schema.ExplorerIdentity `json:"explorers"`
-	Collator       schema.ExplorerIdentity   `json:"collator"`
-	Envelopes      []AliasEntry              `json:"envelopes"`
-	Dropped        []DropRecord              `json:"dropped,omitempty"`
-	Artifacts      []ArtifactEntry           `json:"artifacts"`
+	Mode string `json:"mode,omitempty"`
+	// CallTimeoutSeconds is the per-call limit every model call of the run ran under.
+	CallTimeoutSeconds int                       `json:"callTimeoutSeconds,omitempty"`
+	EnvelopeIDAlgo     string                    `json:"envelopeIdAlgo"`
+	PayloadHash        string                    `json:"payloadHash"`
+	Explorers          []schema.ExplorerIdentity `json:"explorers"`
+	Collator           schema.ExplorerIdentity   `json:"collator"`
+	// CollatorStatus and CollatorCaveat are the identity verdict of the collator's synthesize call, set
+	// when that call ran.
+	CollatorStatus schema.IdentityStatus `json:"collatorStatus,omitempty"`
+	CollatorCaveat string                `json:"collatorCaveat,omitempty"`
+	Envelopes      []AliasEntry          `json:"envelopes"`
+	Dropped        []DropRecord          `json:"dropped,omitempty"`
+	Artifacts      []ArtifactEntry       `json:"artifacts"`
 	// PartitionRevisionHash, Surjectivity and LedgerRows are set for a canonicalizing mode whose partition
 	// passed the surjectivity gate.
 	PartitionRevisionHash string `json:"partitionRevisionHash,omitempty"`
@@ -86,6 +108,9 @@ type ManifestV1 struct {
 	CanonicalizerProvenance string                    `json:"canonicalizerProvenance,omitempty"`
 	// CanonicalizerIndependence is `distinct_models` or `shared_model`.
 	CanonicalizerIndependence string `json:"canonicalizerIndependence,omitempty"`
+	// CanonicalizerSubstitutions records each host-derived canonicalizer-b replaced because its provider
+	// was unavailable: the original identity, the reason, any candidate passed over, and the substitute.
+	CanonicalizerSubstitutions []pipeline.CanonicalizerSubstitution `json:"canonicalizerSubstitutions,omitempty"`
 	// The governance fields below are set only when the corresponding stage ran.
 	Rounds                int    `json:"rounds,omitempty"`
 	LedgerRevision        int    `json:"ledgerRevision,omitempty"`
@@ -98,12 +123,16 @@ type ManifestV1 struct {
 	GovernanceClaimsHash  string `json:"governanceClaimsHash,omitempty"`
 	GovernanceClaims      int    `json:"governanceClaims,omitempty"`
 	DegradedTerminalClass string `json:"degradedTerminalClass,omitempty"`
+	// NarrativeUnavailable is the reason a fixed-space run completed without the collator's narrative.
+	NarrativeUnavailable string `json:"narrativeUnavailable,omitempty"`
 	// The ballot fields are set only for a ballot-bearing mode. DecisionInputsHash is the hash of the
-	// inputs frozen before the ballot.
+	// inputs frozen before the ballot. Ranked counts the shortlisted entries; ConditionalRanking is true
+	// when a contested mapping withholds the `ranked` label from all of them.
 	DecisionRule       string `json:"decisionRule,omitempty"`
 	DecisionInputsHash string `json:"decisionInputsHash,omitempty"`
 	BallotsCast        int    `json:"ballotsCast,omitempty"`
 	Ranked             int    `json:"ranked,omitempty"`
+	ConditionalRanking bool   `json:"conditionalRanking,omitempty"`
 	// Trace is the caller's W3C trace context, if the request carried one.
 	Trace *TraceContext `json:"trace,omitempty"`
 }
@@ -180,6 +209,15 @@ func Dump(in Input) error {
 		}
 		return write(rel, b)
 	}
+	// writeLedger writes a revision's whole ledger: its rows and the merges a dual agreement refused, in
+	// hash-chain order, with the revision, prior hash and head hash, so the head can be re-derived. The JSONL
+	// beside it holds the rows only.
+	writeLedger := func(rel string, res *canon.Result) error {
+		if res.Ledger == nil {
+			return nil
+		}
+		return writeJSON(rel, res.Ledger)
+	}
 
 	r := in.Result
 	if r.SynthesizePrompt != "" {
@@ -221,12 +259,36 @@ func Dump(in Input) error {
 		if err := write("merge-ledger.jsonl", ledgerJSONL(r.Canonicalization)); err != nil {
 			return err
 		}
+		if err := writeLedger("merge-ledger.json", r.Canonicalization); err != nil {
+			return err
+		}
+	}
+	// Every canonicalizer call's response, in call order: both proposals of a dual pair, and any call a
+	// substitute replaced or that failed, so the recorded agreement can be checked against each proposal.
+	if len(r.CanonicalizerCalls) > 0 {
+		calls := make([]CanonicalizerCallEntry, 0, len(r.CanonicalizerCalls))
+		for i, cc := range r.CanonicalizerCalls {
+			e := CanonicalizerCallEntry{Role: cc.Role, Identity: cc.Identity, Status: cc.Status, Caveat: cc.Caveat, Replaced: cc.Replaced}
+			if len(cc.Raw) > 0 {
+				e.RawPath = fmt.Sprintf("canonicalizer-calls/call-%d-%s.txt", i, cc.Role)
+				if err := write(e.RawPath, cc.Raw); err != nil {
+					return err
+				}
+			}
+			calls = append(calls, e)
+		}
+		if err := writeJSON("canonicalizer-calls.json", calls); err != nil {
+			return err
+		}
 	}
 
 	// Governance artifacts, each written only when its stage ran. The provisional ledger is written beside
 	// the confirmed one so the revision chain can be checked.
 	if r.Provisional != nil {
 		if err := write("merge-ledger-provisional.jsonl", ledgerJSONL(r.Provisional)); err != nil {
+			return err
+		}
+		if err := writeLedger("merge-ledger-provisional.json", r.Provisional); err != nil {
 			return err
 		}
 	}
@@ -245,6 +307,16 @@ func Dump(in Input) error {
 			return err
 		}
 	}
+	if len(r.IdentityCaveats) > 0 {
+		if err := writeJSON("identity-caveats.json", r.IdentityCaveats); err != nil {
+			return err
+		}
+	}
+	if r.HaltedRound != nil {
+		if err := writeJSON("halted-round.json", r.HaltedRound); err != nil {
+			return err
+		}
+	}
 	if len(r.Rounds) > 0 {
 		if err := writeJSON("rounds.json", r.Rounds); err != nil {
 			return err
@@ -257,6 +329,13 @@ func Dump(in Input) error {
 	}
 	for i, p := range r.LaterRoundPrompts {
 		if err := write(fmt.Sprintf("round-%d-prompt.txt", i+2), []byte(p)); err != nil {
+			return err
+		}
+	}
+	// The frozen panel with its participation outcome, for every mode that froze one; governance-claims.json
+	// carries it only for modes that emit claims.
+	if r.Panel.PolicyHash != "" {
+		if err := writeJSON("panel.json", r.Panel); err != nil {
 			return err
 		}
 	}
@@ -300,6 +379,7 @@ func Dump(in Input) error {
 			CapturedLen: d.CapturedLen, FullLen: d.FullLen, Truncated: d.Truncated,
 			SHA256: d.SHA256, FullSHA256: d.FullSHA256,
 			ExitCode: d.ExitCode, StderrExcerpt: d.StderrExcerpt,
+			IdentityStatus: d.IdentityStatus, ServedModel: d.ServedModel, IdentityEvidence: d.IdentityEvidence,
 		}
 		if len(d.Raw) > 0 {
 			rel := fmt.Sprintf("dropped/explorer-%d/raw.txt", i)
@@ -314,9 +394,11 @@ func Dump(in Input) error {
 	payloadHash, _ := r.Formulation.Payload.Hash()
 	m := ManifestV1{
 		SchemaVersion: ManifestSchemaVersion, RunID: in.Run.ID, Status: in.Status, Fault: in.Fault,
-		Mode:           r.Mode,
-		EnvelopeIDAlgo: pipeline.EnvelopeIDVersion(), PayloadHash: payloadHash,
+		Mode:               r.Mode,
+		CallTimeoutSeconds: r.CallTimeoutSeconds,
+		EnvelopeIDAlgo:     pipeline.EnvelopeIDVersion(), PayloadHash: payloadHash,
 		Explorers: explorerIdentities(in.Plan), Collator: in.Plan.Collator.Identity(),
+		CollatorStatus: r.CollatorStatus, CollatorCaveat: r.CollatorCaveat,
 		Envelopes: aliases, Dropped: dropped, Artifacts: arts,
 		Trace: in.Trace,
 	}
@@ -331,12 +413,17 @@ func Dump(in Input) error {
 			m.PriorRevisionHash = r.Canonicalization.Ledger.PriorRevisionHash()
 		}
 	}
-	// Canonicalizers come from the calls that ran, not from the plan.
+	// Canonicalizers come from the calls that ran, not from the plan; a call whose seat a substitute took
+	// produced no proposal and is recorded under the substitutions instead.
 	for _, cc := range r.CanonicalizerCalls {
+		if cc.Replaced {
+			continue
+		}
 		m.Canonicalizers = append(m.Canonicalizers, cc.Identity)
 	}
 	m.CanonicalizerProvenance = r.CanonicalizerProvenance
 	m.CanonicalizerIndependence = r.CanonicalizerIndependence
+	m.CanonicalizerSubstitutions = r.CanonicalizerSubstitutions
 	if len(r.Rounds) > 1 {
 		m.Rounds = len(r.Rounds)
 	}
@@ -355,11 +442,13 @@ func Dump(in Input) error {
 	if r.Degraded != nil {
 		m.DegradedTerminalClass = string(r.Degraded.Class)
 	}
+	m.NarrativeUnavailable = r.NarrativeUnavailable
 	if r.Decision != nil {
 		m.DecisionRule = r.Decision.RuleVersion
 		m.DecisionInputsHash = r.Decision.Frozen.InputsHash
 		m.BallotsCast = r.Decision.Cast
 		m.Ranked = len(r.Decision.Shortlisted())
+		m.ConditionalRanking = r.Decision.Conditional != nil
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

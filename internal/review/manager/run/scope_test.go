@@ -9,12 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // targetFake is a deterministic reviewer that reports ONE finding against a caller-chosen
@@ -24,14 +25,10 @@ type targetFake struct{ target string }
 
 func (f targetFake) Name() string              { return "fake" }
 func (f targetFake) Available() (bool, string) { return true, "target fake (test)" }
-func (f targetFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (f targetFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (f targetFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"F-1","kind":"fail","severity":"high","title":"targeted","file":%q,"location":"1","source":"reviewer"}]}`,
-		string(c.Role), string(c.Phase), f.target)
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-		Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+		calllabel.Role(ctx), calllabel.Phase(ctx), f.target)
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 }
 
 // mixedFake is a deterministic reviewer that reports one finding per caller-chosen path. It
@@ -41,10 +38,7 @@ type mixedFake struct{ targets []string }
 
 func (f mixedFake) Name() string              { return "fake" }
 func (f mixedFake) Available() (bool, string) { return true, "mixed target fake (test)" }
-func (f mixedFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (f mixedFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (f mixedFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	findings := make([]string, 0, len(f.targets))
 	for i, target := range f.targets {
 		// Distinct kind+location per finding so the host's fingerprint dedup keeps both.
@@ -53,9 +47,8 @@ func (f mixedFake) Invoke(ctx context.Context, c model.Call) (model.Result, erro
 			i+1, i+1, target, (i+1)*10))
 	}
 	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[%s]}`,
-		string(c.Role), string(c.Phase), strings.Join(findings, ","))
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-		Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+		calllabel.Role(ctx), calllabel.Phase(ctx), strings.Join(findings, ","))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 }
 
 // targetManager wires a manager whose reviewer reports a finding against `target`.
@@ -70,14 +63,14 @@ func mixedTargetManager(t *testing.T, targets ...string) *Manager {
 	return managerWith(t, mixedFake{targets: targets})
 }
 
-func managerWith(t *testing.T, a model.Adapter) *Manager {
+func managerWith(t *testing.T, a modelcall.Adapter) *Manager {
 	t.Helper()
 	t.Setenv(fake.EnvVar, "1")
 	cfg := config.Default()
 	cfg.DefaultProfile = config.FakeProfile
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": a},
+		Adapters:    map[string]modelcall.Adapter{"fake": a},
 		ArtifactDir: t.TempDir(),
 		TempBase:    t.TempDir(),
 	}
@@ -168,20 +161,26 @@ func TestApply_OutOfRootTarget_Halts(t *testing.T) {
 // every surface. A recorded, surfaced refusal answers both objections.
 func TestApply_ProtectedTarget_RecordedRefusal(t *testing.T) {
 	cases := []struct {
-		name      string
-		target    string
-		untouched string // a file whose content must be unchanged afterwards
+		name   string
+		target string
 	}{
-		{"env file", ".env", ".env"},
-		{"git config", filepath.Join(".git", "config"), filepath.Join(".git", "config")},
-		{"agent client config", ".mcp.json", ""},
-		{"local state dir", filepath.Join(".aimesh", "state.json"), ""},
+		{"env file", ".env"},
+		{"git config", filepath.Join(".git", "config")},
+		{"agent client config", ".mcp.json"},
+		{"local state dir", filepath.Join(".aimesh", "state.json")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ws := scopeWorkspace(t)
 			target := filepath.ToSlash(tc.target)
 			m := targetManager(t, target)
+			// The protected path's state before the run: its bytes, or its absence.
+			livePath := filepath.Join(ws, tc.target)
+			before, berr := os.ReadFile(livePath)
+			existed := berr == nil
+			if berr != nil && !os.IsNotExist(berr) {
+				t.Fatal(berr)
+			}
 
 			out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli"})
 			if err != nil {
@@ -223,11 +222,14 @@ func TestApply_ProtectedTarget_RecordedRefusal(t *testing.T) {
 			// NOT ONE BYTE reached the protected path. This is the part that is unchanged and
 			// non-negotiable: the denylist is not overridable, and the refusal is about what
 			// happens to the OTHER findings.
-			if tc.untouched != "" {
-				got := readFileT(t, filepath.Join(ws, tc.untouched))
-				if strings.Contains(got, "reviewmesh[") {
-					t.Errorf("%s was modified: %q", tc.untouched, got)
-				}
+			after, aerr := os.ReadFile(livePath)
+			switch {
+			case existed && aerr != nil:
+				t.Errorf("%s was removed: %v", tc.target, aerr)
+			case existed && string(after) != string(before):
+				t.Errorf("%s was modified: %q", tc.target, after)
+			case !existed && !os.IsNotExist(aerr):
+				t.Errorf("%s did not exist before the run and must not exist after it (stat: %v, content %q)", tc.target, aerr, after)
 			}
 			// The receipt says the write completed and names the refused finding.
 			r := readReceipt(t, out.RunDir)

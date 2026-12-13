@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // --- fakes that report ownership the way the real providers do ---
@@ -86,6 +86,28 @@ func TestResources_ReadRoutesByOwnershipNotByParsing(t *testing.T) {
 	var re *proto.RequestError
 	if !errors.As(err, &re) || re.Code != proto.CodeResourceNotFound {
 		t.Errorf("the refusal must stay a resource-not-found RequestError, got %#v", err)
+	}
+}
+
+// errResources answers every read with one fixed error.
+type errResources struct{ err error }
+
+func (e errResources) ListResources(context.Context) ([]proto.Resource, error) { return nil, nil }
+func (e errResources) ReadResource(context.Context, string) ([]proto.ResourceContents, error) {
+	return nil, e.err
+}
+
+// The owning domain's real error reaches the client; another domain's not-found does not mask it.
+func TestResources_ReadKeepsTheOwnersError(t *testing.T) {
+	mismatch := &proto.RequestError{Code: -32603, Message: "digest mismatch", Data: map[string]any{"reasonCode": "artifact_digest_mismatch"}}
+	c := composeResources([]proto.ResourceProvider{errResources{mismatch}, &fakeResources{}})
+	if _, err := c.ReadResource(context.Background(), "u"); err != mismatch {
+		t.Errorf("got %v, want the owning domain's error", err)
+	}
+	stale := &proto.RequestError{Code: proto.CodeResourceNotFound, Message: "stale", Data: map[string]any{"reasonCode": "artifact_digest_stale"}}
+	c = composeResources([]proto.ResourceProvider{errResources{stale}, &fakeResources{}})
+	if _, err := c.ReadResource(context.Background(), "u"); err != stale {
+		t.Errorf("got %v, want the not-found that carries a reasonCode", err)
 	}
 }
 

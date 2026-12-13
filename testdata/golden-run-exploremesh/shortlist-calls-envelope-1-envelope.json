@@ -1,19 +1,19 @@
 {
-  "id": "env-4444d4e9af07f5a9",
+  "id": "env-032f0a1ead1c0651",
   "identity": {
     "adapter": "fake",
     "model": "fake-b",
     "effort": "medium"
   },
   "identityStatus": "verified",
-  "identityEvidence": "invocation_tag",
+  "identityEvidence": "envelope",
   "order": 1,
-  "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+  "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
   "response": {
     "candidates": [
       "Postgres",
-      "SQLite"
+      "MySQL"
     ],
-    "notes": "coverage notes from explorer A"
+    "notes": "coverage notes from explorer B"
   }
 }

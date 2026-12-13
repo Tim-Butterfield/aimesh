@@ -8,9 +8,9 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
 )
 
 func env(goos string, vars map[string]string) pathexpand.Env {
@@ -117,6 +117,7 @@ func TestResolve_Refusals(t *testing.T) {
 		{"env trailing separator", nil, map[string]string{EnvVar: "codex-cli:"}, ReasonEmptyEntry},
 		{"undefined variable", []string{"--adapter", "devin-cli=$NOPE/devin"}, nil, pathexpand.ReasonUndefinedVariable},
 		{"relative path", []string{"--adapter", "devin-cli=bin/devin"}, nil, pathexpand.ReasonNotAbsolute},
+		{"path for a hosted API", []string{"--adapter", "openrouter=/opt/openrouter"}, nil, ReasonPathNotApplicable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,6 +174,25 @@ func TestAvailable_IsCheckedAtCallTime(t *testing.T) {
 	}
 	if ok, _ := set.Available("devin-cli"); ok {
 		t.Fatal("an adapter that was not named is never available")
+	}
+}
+
+// A hosted-API adapter is nameable like a CLI recipe, and its availability is its key, read at call time.
+func TestHostedAPIAdapter(t *testing.T) {
+	set, err := parse(t, "--adapter", "openrouter").Resolve(env("linux", nil))
+	if err != nil || !set.Has("openrouter") {
+		t.Fatalf("Resolve = %+v, %v", set, err)
+	}
+	if Kind("openrouter") != "http" || Kind("codex-cli") != "shell" || Kind(FakeAdapter) != "fake" {
+		t.Fatalf("Kind = %q/%q/%q", Kind("openrouter"), Kind("codex-cli"), Kind(FakeAdapter))
+	}
+	t.Setenv("OPENROUTER_API_KEY", "")
+	if ok, _ := set.Available("openrouter"); ok {
+		t.Fatal("openrouter must be unavailable without its key")
+	}
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-test")
+	if ok, why := set.Available("openrouter"); !ok {
+		t.Fatalf("a key set after launch must make openrouter available: %s", why)
 	}
 }
 

@@ -1,4 +1,5 @@
 {
+  "callTimeoutSeconds": 600,
   "completedAt": "<TS>",
   "outputMode": "report",
   "roles": {
@@ -12,7 +13,7 @@
     }
   },
   "runId": "<RUNID>",
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "startedAt": "<TS>",
   "status": "stable",
   "surface": "cli"

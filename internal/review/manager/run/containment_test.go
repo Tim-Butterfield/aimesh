@@ -11,38 +11,41 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // --- every model call runs IN the isolated copy ---
 
-// callRecorder is a deterministic adapter that records the model.Call it was handed. It
+// callRecorder is a deterministic adapter that records the modelcall.Call it was handed. It
 // answers every phase with schema-valid output (reviewer/cross-check/verifier findings, a host
 // adjudication, and a remediation decline) so one apply run exercises every lane.
 type callRecorder struct {
 	mu    sync.Mutex
-	calls []model.Call
+	calls []recordedCall
+}
+
+// recordedCall is one call with the role and phase labels it carried.
+type recordedCall struct {
+	modelcall.Call
+	Role, Phase string
 }
 
 func (r *callRecorder) Name() string              { return "recorder" }
 func (r *callRecorder) Available() (bool, string) { return true, "call recorder (test)" }
-func (r *callRecorder) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
 
-func (r *callRecorder) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (r *callRecorder) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	r.mu.Lock()
-	r.calls = append(r.calls, c)
+	r.calls = append(r.calls, recordedCall{Call: c, Role: calllabel.Role(ctx), Phase: calllabel.Phase(ctx)})
 	r.mu.Unlock()
-	res := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-			Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+	res := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch review.Phase(c.Phase) {
+	switch review.Phase(calllabel.Phase(ctx)) {
 	case review.PhaseAdjudicate:
 		// An adjudication must cover exactly the ids it was asked about, so read them back
 		// out of the prompt rather than hard-coding one (the self-critique pass asks about a
@@ -54,11 +57,11 @@ func (r *callRecorder) Invoke(ctx context.Context, c model.Call) (model.Result, 
 		return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[` +
 			strings.Join(adj, ",") + `]}`)
 	case review.PhaseRemediate:
-		// Decline: the marker fallback still applies the edit, and the call is recorded.
+		// Decline: nothing is written for the finding, and the call is recorded.
 		return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_remediate","file":"main.go","noEdit":true,"reason":"declined"}`)
 	}
 	return res(fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"R1","kind":"fail","severity":"high","title":"rec","file":"main.go","location":"1","source":"reviewer"}]}`,
-		c.Role, c.Phase))
+		calllabel.Role(ctx), calllabel.Phase(ctx)))
 }
 
 var recFindingIDRe = regexp.MustCompile(`"id"\s*:\s*"([^"]+)"`)
@@ -105,7 +108,7 @@ func recorderManager(t *testing.T, rec *callRecorder) *Manager {
 	}
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"recorder": rec},
+		Adapters:    map[string]modelcall.Adapter{"recorder": rec},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 }
@@ -130,9 +133,6 @@ func TestModelCalls_RunInTheIsolatedCopy(t *testing.T) {
 		if c.WorkDir == "" {
 			t.Errorf("%s/%s ran with an EMPTY WorkDir — the CLI would inherit the orchestrator cwd", c.Role, c.Phase)
 			continue
-		}
-		if c.WorkDir != c.CopyRoot {
-			t.Errorf("%s/%s WorkDir = %q, want the isolated copy %q", c.Role, c.Phase, c.WorkDir, c.CopyRoot)
 		}
 		// The copy is under the manager's temp base, and is NOT the live workspace.
 		if !strings.HasPrefix(c.WorkDir, m.TempBase) {
@@ -185,7 +185,7 @@ func TestCollectRefusal_HaltsAndIsRecorded(t *testing.T) {
 	}
 	m := &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid)},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)},
 		ArtifactDir: t.TempDir(), TempBase: base,
 	}
 	ws, _ := makeWorkspace(t)

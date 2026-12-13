@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // composedConfig has adapters and nothing else: no profiles, no catalog, and a default profile name

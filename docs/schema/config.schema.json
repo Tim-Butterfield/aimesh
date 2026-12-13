@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://reviewmesh.dev/schema/config.schema.json",
   "title": "Config",
-  "description": "A reviewmesh configuration LAYER (any of: shipped defaults, user/global, project, invocation override) — i.e. ~/.aimesh/review/config.yaml or ./.aimesh/review/config.yaml. It does NOT describe the SHARED ~/.aimesh/adapters.yaml (adapter binary paths + user-defined 'acpAdapters' ACP instances, owned by meshcore/config/adapterlocations) nor exploremesh's ~/.aimesh/explore/profiles.yaml — neither key is valid here. WHAT THIS SCHEMA PROMISES: it accepts exactly what reviewmesh's typed strict decoder accepts, no more and no less, and a test round-trips the shipped seed and a set of real layers through both. Concretely that means (a) NOTHING is required — every layer is partial by design and the shipped seed supplies the rest; (b) unknown keys are refused wherever the decoder refuses them (additionalProperties:false on every struct-shaped object) while free map keys — profile, adapter, model-catalog and lane names — stay open; (c) 'null' is a permitted spelling of every value, because the decoder accepts it and the merge treats it as omission (there is no override-to-null mechanism); (d) where the decoder does not constrain a string's VALUE, neither does this schema, and the recognized vocabulary is stated in the description instead of pinned in an enum nothing would enforce.",
+  "description": "A reviewmesh configuration LAYER (any of: shipped defaults, user/global, project, invocation override) — i.e. ~/.aimesh/review/config.yaml or ./.aimesh/review/config.yaml. It does NOT describe the SHARED ~/.aimesh/adapters.yaml (adapter binary paths + user-defined 'acpAdapters' ACP instances, owned by internal/config/adapterlocations) nor exploremesh's ~/.aimesh/explore/profiles.yaml — neither key is valid here. WHAT THIS SCHEMA PROMISES: it accepts exactly what reviewmesh's typed strict decoder accepts, no more and no less, and a test round-trips the shipped seed and a set of real layers through both. Concretely that means (a) NOTHING is required — every layer is partial by design and the shipped seed supplies the rest; (b) unknown keys are refused wherever the decoder refuses them (additionalProperties:false on every struct-shaped object) while free map keys — profile, adapter, model-catalog and lane names — stay open; (c) 'null' is a permitted spelling of every value, because the decoder accepts it and the merge treats it as omission (there is no override-to-null mechanism); (d) where the decoder does not constrain a string's VALUE, neither does this schema, and the recognized vocabulary is stated in the description instead of pinned in an enum nothing would enforce.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "schemaVersion": { "type": ["integer", "null"], "description": "Currently 1. A layer that omits it inherits the seed's value." },
-    "defaultProfile": { "type": ["string", "null"], "description": "The profile used when nothing selects one. Only when it is empty do defaults.adapterPreference / defaults.profileForAdapter come into play." },
+    "defaultProfile": { "type": ["string", "null"], "description": "The profile used when the invocation selects none. Profile selection is the invocation's --profile, else this, and nothing else; a top-level 'defaults' section is refused as an unknown field." },
     "profiles": {
       "type": ["object", "null"],
       "description": "Named bundles of the ordered blind reviewer PANEL plus the single-slot role lanes. The shipped seed carries exactly two: 'default' (delivered UNCONFIGURED — its required lanes exist but name no adapter, so a fresh install is honestly Doctor-flagged) and 'fake-smoke' (shipped but HIDDEN from the normal profile list; the deterministic fake-adapter profile used by tests, the golden-run baseline, and the ACP-validation smoke). Every other profile is user-created or copied.",
@@ -26,7 +26,7 @@
           },
           "lanes": {
             "type": ["object", "null"],
-            "description": "The SINGLE-SLOT roles: author_remediator (the host, and the only writer), cross_check (informed — it sees the adjudicated set; its findings are applyable), verifier (report-only), and the one-seat 'reviewer' spelling. These never become a list however large the panel grows: informed-vs-blind and applyable-vs-report-only are different information topologies, not different counts. A lane's PRESENCE is what decides whether its phase runs; there is no 'optional' flag, and one is refused as an unknown field.",
+            "description": "The SINGLE-SLOT roles: author_remediator (the host, and the only writer), cross_check (informed — it sees the adjudicated set; its findings are applyable), verifier (report-only), remediation_worker (optional: on a patch or apply run it drafts each fix for the author_remediator to check, and must differ from it in adapter or model), and the one-seat 'reviewer' spelling. These never become a list however large the panel grows: informed-vs-blind and applyable-vs-report-only are different information topologies, not different counts. A lane's PRESENCE is what decides whether its phase runs; there is no 'optional' flag, and one is refused as an unknown field.",
             "additionalProperties": { "$ref": "#/$defs/lane" }
           }
         }
@@ -68,19 +68,10 @@
         "type": ["object", "null"],
         "additionalProperties": false,
         "properties": {
-          "path": { "type": ["string", "null"], "description": "Legacy: still parses, but is CLEARED at load. Adapter binary paths come only from the shared ~/.aimesh/adapters.yaml overlay (user then root-anchored project scope), which is the single source of truth. Setting it here has no effect." },
-          "modelIdentity": { "type": ["string", "null"], "description": "The adapter's intended identity-evidence ceiling. Free-form to the decoder; the tiers meshcore defines are envelope, trace, cli_status, self_report and ambient_unverifiable." },
+          "path": { "type": ["string", "null"], "description": "Parses, but is CLEARED at load. Adapter binary paths come only from the shared ~/.aimesh/adapters.yaml overlay (user then root-anchored project scope), which is the single source of truth. Setting it here has no effect." },
+          "modelIdentity": { "type": ["string", "null"], "description": "Accepted and ignored. An adapter's identity-evidence capability is derived from its code (its recipe's declared evidence, or invocation_tag for an ACP instance), never from configuration." },
           "enabled": { "type": ["boolean", "null"], "description": "Absent means enabled." }
         }
-      }
-    },
-    "defaults": {
-      "type": ["object", "null"],
-      "additionalProperties": false,
-      "description": "Zero-config resolution, consulted ONLY when defaultProfile is empty. Any other key, such as 'autoDetect', is refused like any unknown field.",
-      "properties": {
-        "adapterPreference": { "type": ["array", "null"], "items": { "type": ["string", "null"] }, "description": "Adapter walk order." },
-        "profileForAdapter": { "type": ["object", "null"], "additionalProperties": { "type": ["string", "null"] }, "description": "adapter name (or '*') → the profile that adapter family defaults to." }
       }
     },
     "surfaces": {
@@ -91,12 +82,7 @@
         "defaultModeBySurface": {
           "type": ["object", "null"],
           "additionalProperties": { "type": ["string", "null"] },
-          "description": "surface → its write-authority CEILING (report | patch | apply). A request may resolve narrower, never wider. Shipped: cli apply, ci report. A surface with NO entry resolves to apply, which is why a surface that must fail closed ships with an explicit 'report' entry. Entries for acp and mcp are ignored."
-        },
-        "capabilitiesBySurface": {
-          "type": ["object", "null"],
-          "additionalProperties": { "type": ["array", "null"], "items": { "type": ["string", "null"] } },
-          "description": "surface → granted policy capabilities (CLI surfaces only). The only capability is 'allowRemediate', which RAISES that surface's ceiling to apply; because the ceiling is computed from this config, a grant raises it instead of stepping around it. A higher layer REPLACES a surface's list rather than unioning it, so a capability can be revoked."
+          "description": "surface → its write-authority CEILING (report | patch | apply). A request may resolve narrower, never wider. Shipped: cli apply, ci report. A surface with NO entry resolves to apply, which is why a surface that must fail closed ships with an explicit 'report' entry. Entries for acp and mcp are ignored. This entry is the whole ceiling: nothing else raises it. Independently of it, the CLI refuses --ci combined with --patch, --apply or --mode patch|apply as a usage error."
         },
         "degradeWhenModeUnavailable": { "type": ["boolean", "null"], "description": "Default true: a request above the effective ceiling is degraded and said so (mode_degraded + requestedMode/modeReason). False refuses it outright, before anything is spent." }
       }
@@ -109,6 +95,15 @@
         "maxInnerIterations": { "type": ["integer", "null"], "description": "stabilization rounds per reviewer SEAT per outer cycle (default 4)" },
         "maxOuterCycles": { "type": ["integer", "null"], "description": "full review → adjudicate → remediate cycles (default 3)" },
         "maxPanelRounds": { "type": ["integer", "null"], "description": "RUN-LEVEL ceiling on the TOTAL blind-primary rounds one outer cycle may spend across ALL panel seats — what stops N seats from multiplying maxInnerIterations without bound. Unset = maxInnerIterations per seat, capped in code (so a panel of one gets exactly maxInnerIterations). A value below the seat count is a configuration error: every requested seat must be able to run at least one round." }
+      }
+    },
+    "workspace": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Per-repository adjustments to which workspace paths a review excludes. Entries are WORKSPACE-RELATIVE paths (an absolute path, one that escapes the workspace, or the root itself is refused: workspace_override_path_invalid), and a run refuses an entry that names nothing under its workspace (workspace_override_path_missing). Each list merges as a whole: a higher layer's list, including an empty one, replaces a lower layer's.",
+      "properties": {
+        "include": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 }, "description": "Re-include a path excluded ONLY because a component is a generic build or dependency directory name (tmp, node_modules, vendor, dist, build, coverage, .cache). Path-scoped: 'internal/build' re-includes that subtree while a top-level 'build/' stays excluded. An entry that names or lies inside .git, .aimesh, agent or IDE configuration, an excluded file name or a read-denied path is refused (workspace_include_protected), and a protected name nested inside a re-included subtree stays excluded." },
+        "exclude": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 }, "description": "Exclude these paths (directories or files) too. It can only narrow what a review is shown." }
       }
     }
   },

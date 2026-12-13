@@ -10,27 +10,27 @@
     "schemaVersion": { "type": "integer", "const": 1 },
     "callId": { "type": "string" },
     "runId": { "type": "string" },
-    "role": { "type": "string", "enum": ["author_remediator", "reviewer", "cross_check", "verifier"] },
-    "phase": { "type": "string", "enum": ["preflight", "semantic_author_review", "semantic_iterate", "semantic_cross_check", "semantic_verify", "semantic_adjudicate", "validate_adjudicate"] },
+    "role": { "type": "string", "enum": ["author_remediator", "reviewer", "cross_check", "verifier", "remediation_worker"] },
+    "phase": { "type": "string", "enum": ["preflight", "semantic_author_review", "semantic_iterate", "semantic_cross_check", "semantic_verify", "semantic_adjudicate", "semantic_remediate"] },
     "adapter": { "type": "string" },
     "requestedModel": { "type": "string" },
     "actualModel": { "type": ["string", "null"] },
     "nativeThinking": { "type": "string" },
     "exitCode": { "type": "integer" },
-    "verificationStatus": { "type": "string", "enum": ["verified", "self_reported", "unknown", "mismatch", "unverified"] },
+    "verificationStatus": { "type": "string", "enum": ["verified", "self_reported", "unknown", "observed", "ambiguous", "accepted", "reported", "mismatch", "unverified"] },
     "identityEvidence": { "type": "string", "enum": ["envelope", "trace", "cli_status", "invocation_tag", "self_report", "none"] },
     "resultArtifact": { "type": "string" },
     "stderrArtifact": { "type": "string" },
     "haltClass": { "type": ["string", "null"], "enum": ["A", "B", "C", "D", "E", "F", "G", "M1", "M2", "M3", "M4", "M5", "M6", null] },
     "reasonCode": {
       "type": "string",
-      "description": "STABLE MACHINE code for this call's outcome — lower_snake, never a sentence (e.g. adapter_exited_nonzero, model_identity_mismatch, model_identity_unknown, reviewer_result_unparseable, containment_mutation_detected, cancelled). Absent on a clean call.",
+      "description": "STABLE MACHINE code for this call's outcome — lower_snake, never a sentence (e.g. adapter_exited_nonzero, model_identity_mismatch, model_unavailable, model_identity_unknown, reviewer_result_unparseable, containment_mutation_detected, cancelled). Absent on a clean call.",
       "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
     },
     "signal": {
       "type": "string",
-      "description": "Classified actionability hint for a FAILED call (meshcore/clihint). Absent when the call succeeded or nothing classified.",
-      "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "timeout"]
+      "description": "Classified actionability hint for a FAILED call (modelcall's failure classifier). Absent when the call succeeded or nothing classified.",
+      "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "rate_limited", "overloaded", "context_too_long", "content_refused", "timeout"]
     },
     "attempts": { "type": "integer", "description": "adapter attempts made (>1 ⇒ a schema-failure retry occurred)" },
     "outputNormalized": { "type": "boolean", "description": "a fenced/surrounded JSON object was extracted before parsing" },

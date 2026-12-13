@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"

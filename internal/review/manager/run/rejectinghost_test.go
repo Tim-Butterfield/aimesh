@@ -7,10 +7,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // rejectingHostFake rejects every finding in the natural adjudication and in the dismissal-verification
@@ -19,14 +20,11 @@ type rejectingHostFake struct{}
 
 func (rejectingHostFake) Name() string              { return "rej-host" }
 func (rejectingHostFake) Available() (bool, string) { return true, "ok" }
-func (rejectingHostFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (rejectingHostFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	mk := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (rejectingHostFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	mk := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	if c.Phase == string(review.PhaseAdjudicate) {
+	if calllabel.Phase(ctx) == string(review.PhaseAdjudicate) {
 		return mk(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"invalid","decisionState":"reported_invalid","reasoning":"the caller declared this out of scope"}]}`)
 	}
 	return mk(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_author_review","verdict":"approve","findings":[]}`)
@@ -51,7 +49,7 @@ func rejectingManager(t *testing.T) *Manager {
 	}
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid), "rej-host": rejectingHostFake{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "rej-host": rejectingHostFake{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 }

@@ -16,11 +16,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // hostAdapter is the adapter the author_remediator seat names. It is a built-in recipe so the
@@ -46,8 +47,8 @@ func launchConfig() config.Config {
 // switchingReviewer answers as the deterministic fake until silence is called, then approves with
 // no findings.
 type switchingReviewer struct {
-	valid  model.Adapter
-	empty  model.Adapter
+	valid  modelcall.Adapter
+	empty  modelcall.Adapter
 	silent atomic.Bool
 }
 
@@ -55,12 +56,7 @@ func (s *switchingReviewer) Name() string              { return "fake" }
 func (s *switchingReviewer) Available() (bool, string) { return true, "ok" }
 func (s *switchingReviewer) silence()                  { s.silent.Store(true) }
 
-// Evidence implements the optional identity capability the manager checks on every adapter.
-func (s *switchingReviewer) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-
-func (s *switchingReviewer) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (s *switchingReviewer) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	if s.silent.Load() {
 		return s.empty.Invoke(ctx, c)
 	}
@@ -74,12 +70,11 @@ type applyHost struct{}
 func (applyHost) Name() string              { return hostAdapter }
 func (applyHost) Available() (bool, string) { return true, "ok" }
 
-func (applyHost) Invoke(_ context.Context, c model.Call) (model.Result, error) {
-	ok := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-			Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (applyHost) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	ok := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseAdjudicate):
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"apply the fix"}]}`)
 	case string(review.PhaseRemediate):
@@ -104,7 +99,7 @@ func fromRunHarness(t *testing.T) (*Server, *switchingReviewer, string, string) 
 	rv := &switchingReviewer{valid: fake.New(fake.Valid), empty: fake.New(fake.Empty)}
 	mgr := &run.Manager{
 		Cfg:         launchConfig(),
-		Adapters:    map[string]model.Adapter{"fake": rv, hostAdapter: applyHost{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": rv, hostAdapter: applyHost{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 	srv := &Server{

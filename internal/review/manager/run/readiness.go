@@ -7,23 +7,22 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // probeTarget is one adapter with the model argument and effort a real call would pass it.
 type probeTarget struct {
 	Adapter  string
-	ModelArg core.ModelArg
+	ModelArg string
 	Effort   string
 }
 
 // String formats the target as adapter/model with any effort.
 func (t probeTarget) String() string {
-	s := t.Adapter + "/" + string(t.ModelArg)
+	s := t.Adapter + "/" + t.ModelArg
 	if t.Effort != "" {
 		s += " effort=" + t.Effort
 	}
@@ -34,18 +33,19 @@ func (t probeTarget) String() string {
 // Readiness does not differ per seat, so duplicates are probed once.
 func probeTargets(plan review.RunPlan, seats []review.LaneResolution) []probeTarget {
 	seen := map[probeTarget]bool{}
-	add := func(adapter string, m core.ModelArg, effort, execution string) {
-		// A host-execution lane runs in-process and invokes nothing, so it has no readiness to probe.
-		if execution == "host" || adapter == "" || adapter == "fake" {
+	add := func(adapter, m, effort string) {
+		// The fake adapter invokes nothing, so it has no readiness to probe. A host lane on any other
+		// adapter calls it for adjudication and remediation, so it is probed like a seat.
+		if adapter == "" || adapter == "fake" {
 			return
 		}
 		seen[probeTarget{Adapter: adapter, ModelArg: m, Effort: effort}] = true
 	}
 	for _, l := range plan.Lanes {
-		add(l.Adapter, l.ModelArg, l.Effort, l.Execution)
+		add(l.Adapter, string(l.ModelArg), l.Effort)
 	}
 	for _, s := range seats {
-		add(s.Adapter, s.ModelArg, s.Effort, s.Execution)
+		add(s.Adapter, string(s.ModelArg), s.Effort)
 	}
 	out := make([]probeTarget, 0, len(seen))
 	for t := range seen {
@@ -58,7 +58,7 @@ func probeTargets(plan review.RunPlan, seats []review.LaneResolution) []probeTar
 // verifyReadiness probes every target concurrently with a one-token call and refuses the run, before
 // any seat is dispatched, if any cannot work. It catches login, folder trust, model validity and update
 // prompts, which fail only at invocation. Quota cannot be established ahead of time; it is caught when
-// a real call hits it (see meshcore/clihint).
+// a real call hits it (the adapter classifies it as a quota signal).
 func (m *Manager) verifyReadiness(ctx context.Context, run *audit.Run, targets []probeTarget) error {
 	if len(targets) == 0 {
 		return nil
@@ -69,7 +69,7 @@ func (m *Manager) verifyReadiness(ctx context.Context, run *audit.Run, targets [
 
 	type outcome struct {
 		target probeTarget
-		res    model.ProbeResult
+		res    modelcall.ProbeResult
 		probed bool
 	}
 	results := make([]outcome, len(targets))
@@ -79,16 +79,16 @@ func (m *Manager) verifyReadiness(ctx context.Context, run *audit.Run, targets [
 		if !ok {
 			continue // preflightAdapter already refused an unregistered adapter
 		}
-		dp, ok := a.(model.DeepProber)
+		dp, ok := a.(modelcall.DeepProber)
 		if !ok {
 			// An adapter without a deep probe is recorded as unprobeable, not as a failure.
 			results[i] = outcome{target: t}
 			continue
 		}
 		wg.Add(1)
-		go func(i int, t probeTarget, dp model.DeepProber) {
+		go func(i int, t probeTarget, dp modelcall.DeepProber) {
 			defer wg.Done()
-			res := dp.ProbeDeep(ctx, model.DeepProbeSpec{ModelArg: t.ModelArg, Effort: t.Effort})
+			res := dp.ProbeDeep(ctx, modelcall.DeepProbeSpec{Model: t.ModelArg, Effort: t.Effort})
 			results[i] = outcome{target: t, res: res, probed: true}
 		}(i, t, dp)
 	}
@@ -130,7 +130,7 @@ func (m *Manager) verifyReadiness(ctx context.Context, run *audit.Run, targets [
 	}
 	f := fault.New(fault.Adapter, msg.String()).WithHalt("A").WithReason("adapter_not_ready")
 	if first.res.Signal != "" {
-		f = f.WithReason(string(first.res.Signal))
+		f = f.WithSignal(string(first.res.Signal))
 	}
 	return f
 }

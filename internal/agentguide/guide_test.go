@@ -30,7 +30,7 @@ func TestEmbeddedGuide_CarriesTheExpensiveRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, must := range []string{
-		"Identity is recorded, never acted on",
+		"only a proven mismatch stops a run",
 		"containment copy",
 		"denylist",
 		"Nothing is silently substituted",
@@ -115,10 +115,13 @@ func TestToolPayload_MatchesTheDeclaredSchema(t *testing.T) {
 	var schema struct {
 		Required   []string                  `json:"required"`
 		Properties map[string]map[string]any `json:"properties"`
-		Additional bool                      `json:"additionalProperties"`
+		Additional *bool                     `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal([]byte(OutputSchema), &schema); err != nil {
 		t.Fatalf("OutputSchema is not valid JSON: %v", err)
+	}
+	if schema.Additional == nil || *schema.Additional {
+		t.Error("OutputSchema must set additionalProperties to false")
 	}
 	for _, r := range schema.Required {
 		if _, ok := got[r]; !ok {
@@ -142,12 +145,12 @@ func TestInputSchema_IsValidAndTakesNoArguments(t *testing.T) {
 	var in struct {
 		Type       string         `json:"type"`
 		Properties map[string]any `json:"properties"`
-		Additional bool           `json:"additionalProperties"`
+		Additional *bool          `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal([]byte(InputSchema), &in); err != nil {
 		t.Fatalf("InputSchema is not valid JSON: %v", err)
 	}
-	if in.Type != "object" || len(in.Properties) != 0 || in.Additional {
+	if in.Type != "object" || len(in.Properties) != 0 || in.Additional == nil || *in.Additional {
 		t.Errorf("the tool takes no arguments; schema = %s", InputSchema)
 	}
 }

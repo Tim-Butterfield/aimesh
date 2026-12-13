@@ -13,21 +13,24 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	mdoctor "github.com/Tim-Butterfield/aimesh/meshcore/doctor"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	mdoctor "github.com/Tim-Butterfield/aimesh/internal/doctor"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/capture"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -38,9 +41,10 @@ import (
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/acp"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/runview"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/version"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
 )
 
 // Run dispatches a subcommand and returns a process exit code. Asking for help exits 0; a missing or
@@ -65,20 +69,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runMCP(args[1:], stdout, stderr)
 	case "setup":
 		return runSetup(args[1:], stdout, stderr)
-	case "init":
-		return runInit(args[1:], localstate.InitAuto, stdout, stderr)
-	case "repo":
-		if len(args) >= 2 && args[1] == "init" {
-			return runInit(args[2:], localstate.InitRepo, stdout, stderr)
-		}
-		fmt.Fprintln(stderr, "aimesh explore: usage: aimesh explorerepo init")
-		return int(fault.Usage)
-	case "folder":
-		if len(args) >= 2 && args[1] == "init" {
-			return runInit(args[2:], localstate.InitFolder, stdout, stderr)
-		}
-		fmt.Fprintln(stderr, "aimesh explore: usage: aimesh explorefolder init")
-		return int(fault.Usage)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return int(fault.OK)
@@ -93,34 +83,33 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 // usage writes the help text to w, listing modes from the registry. Callers choose the exit code.
 func usage(w io.Writer) {
-	fmt.Fprintf(w, `aimesh explore — N-explorer research/exploration on meshcore
+	fmt.Fprintf(w, `aimesh explore — N-explorer research/exploration on modelcall
 
 usage:
-  aimesh exploreexplore --purpose <text> --criteria <a,b,...> [--mode <name>] [--profile <name> | --roster <path>]
-                         [--count <n>|all] [--artifact <path|->] [--prior-context <text>] [--json] [--dump-run] [--debug]
-                         [--max-parallel <n>]   (how many explorer CLIs run at once; default: the whole panel)
-                         [--canonicalizer adapter=<n>,model=<m>[,effort=<e>] --canonicalizer ...]   (exactly 2, or none)
-  aimesh exploreexplore --purpose <text> --criteria <a,b,...> --explorer adapter=<n>,model=<m>[,effort=<e>] --explorer ... --collator adapter=<n>,model=<m>[,effort=<e>]
-  aimesh exploreexplore --mode compare --options <a,b,c> --criterion name=<n>,direction=higher_is_better|lower_is_better[,role=dimension|filter][,weight=<w>] --criterion ...
-  aimesh exploreexplore --mode forecast --target <what> --unit <unit> --horizon <when> [--conditioning <event>]
-  aimesh exploreexport --sqlite <out.db> --run <run-dir> [--verify] [--force] [--json]
-  aimesh explorelist [--json]
-  aimesh exploredoctor [--profile <name> | --roster <path>] [--probe] [--probe-deep] [--json]
-  aimesh exploreacp [--adapter <name>[=<path>] ...] [--framing newline|content-length] [--turn-timeout <dur>]
-  aimesh exploremcp [--adapter <name>[=<path>] ...] [--wait-seconds <n>] [--turn-timeout <dur>] [--no-capture]
-  aimesh exploresetup --adapter <name> --path <p>          |  setup --remove-adapter <name>
-  aimesh exploresetup --acp detect --path <p> [--acp-arg <a> ...]
-  aimesh exploresetup --acp add --path <p> [--name <k>] [--title <t>] [--acp-arg <a> ...]
-  aimesh exploresetup --acp remove --name <k>
-  aimesh exploresetup --profile <name> --explorer adapter=<n>,model=<m>[,effort=<e>] --explorer ...
+  aimesh explore run --purpose <text> --criteria <a,b,...> [--mode <name>] [--profile <name> | --roster <path>]
+                     [--count <n>|all] [--artifact <path|->] [--prior-context <text>] [--json] [--dump-run] [--debug]
+                     [--max-parallel <n>]   (how many explorer CLIs run at once; default: the whole panel)
+                     [--call-timeout <dur>]   (limit for each single model call, 1s..2h; default: 10m)
+                     [--verify-readiness]   (one bounded, paid call per distinct adapter/model/effort before the run)
+                     [--canonicalizer adapter=<n>,model=<m>[,effort=<e>] --canonicalizer ...]   (exactly 2, or none)
+  aimesh explore run --purpose <text> --criteria <a,b,...> --explorer adapter=<n>,model=<m>[,effort=<e>] --explorer ... --collator adapter=<n>,model=<m>[,effort=<e>]
+  aimesh explore run --mode compare --options <a,b,c> --criterion name=<n>,direction=higher_is_better|lower_is_better[,role=dimension|filter][,weight=<w>] --criterion ...
+  aimesh explore run --mode forecast --target <what> --unit <unit> --horizon <when> [--conditioning <event>]
+  aimesh explore export --sqlite <out.db> --run <run-dir> [--verify] [--force] [--json]
+  aimesh explore list [--json]
+  aimesh explore doctor [--profile <name> | --roster <path>] [--probe] [--probe-deep] [--json]
+  aimesh explore acp [--adapter <name>[=<path>] ...] [--framing newline|content-length] [--turn-timeout <dur>]
+  aimesh explore mcp [--adapter <name>[=<path>] ...] [--wait-seconds <n>] [--turn-timeout <dur>] [--no-capture]
+  aimesh explore setup --adapter <name> --path <p>          |  setup --remove-adapter <name>
+  aimesh explore setup --acp detect --path <p> [--acp-arg <a> ...]
+  aimesh explore setup --acp add --path <p> [--name <k>] [--title <t>] [--acp-arg <a> ...]
+  aimesh explore setup --acp remove --name <k>
+  aimesh explore setup --profile <name> --explorer adapter=<n>,model=<m>[,effort=<e>] --explorer ...
                        --collator adapter=<n>,model=<m> [--canonicalizer ... --canonicalizer ...] [--default-mode <m>]
-  aimesh exploresetup --delete-profile <name> --yes
-  aimesh exploreinit            (repo if inside one, else plain folder)
-  aimesh explorerepo init       (require a Git/Mercurial repo; .aimesh is VCS-excluded)
-  aimesh explorefolder init     (require a non-repo directory)
+  aimesh explore setup --delete-profile <name> --yes
 
 commands:
-  explore   blind fan-out over the explorer roster, then collate the responses into a synthesis;
+  run       blind fan-out over the explorer roster, then collate the responses into a synthesis;
             --mode selects the app-owned exploration mode (default map, which is formulation-free).
             --artifact supplies the thing under review (a path, or - for stdin); --mode challenge
             requires it. Adjudicative modes (challenge, shortlist, ai-collab) run 2 rounds and report
@@ -176,10 +165,11 @@ commands:
             launch (--adapter or AIMESH_ADAPTERS) and may capture the run (dumpRun). It reads no saved
             configuration
   mcp       run as a local MCP (Model Context Protocol) server over stdio so an MCP agent can drive
-            explorations. Tools: explore / explore_challenge / explore_compare / explore_forecast (each
-            SPENDS: it launches the configured model CLIs), plus read-only list / doctor / run_status /
-            run_result. Calls are JOB-SHAPED — a run that outlives --wait-seconds is handed back as
-            {runId, state:"running"} and fetched with run_result. Concurrency within one run is set per call with maxParallel.
+            explorations. Tools: explore (every mode; it SPENDS: it launches the configured model
+            CLIs), plus read-only explore_list / explore_doctor / explore_run_status /
+            explore_run_result / agents_md. Calls are JOB-SHAPED — a run that outlives --wait-seconds
+            is handed back as {runId, state:"running"} and fetched with explore_run_result.
+            Concurrency within one run is set per call with maxParallel.
             Every run is captured to a run directory unless --no-capture. Each call COMPOSES its panel
             from the adapters named at launch (--adapter or AIMESH_ADAPTERS); it reads no saved
             configuration and can never change any
@@ -192,8 +182,9 @@ global flags:
   -h, --help  show this help on stdout and exit 0 (asking for help is not a usage error)
   --version   print the version ( --version --json for the machine-readable form )
 
-Adapters are discovered from meshcore: a roster naming a real adapter (claude-code, codex-cli, ollama,
-agy-cli, devin-cli, gemini-cli, cursor-cli) runs the real CLI, and a user-defined ACP instance from the
+Adapters are discovered from modelcall's built-in recipes: a roster naming a real adapter (claude-code, codex-cli,
+grok-cli, copilot-cli, ollama, agy-cli, devin-cli, gemini-cli, or a hosted API such as anthropic, openai or
+openrouter) runs it, and a user-defined ACP instance from the
 shared ~/.aimesh/adapters.yaml runs that agent. Any other name is a configuration error, refused before
 any spend — it is never silently substituted.
 
@@ -357,7 +348,7 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 	criteria := fs.String("criteria", "", "comma-separated criteria the response must satisfy (REQUIRED, and never invented for you: criteria are what the explorers are judged against, so a run that let the tool choose them would be grading its own homework)")
 	modeFlag := fs.String("mode", "", "exploration mode; unknown names are rejected. default: the profile's defaultMode, else map. known modes: "+strings.Join(mode.Names(), ", "))
 	priorContext := fs.String("prior-context", "", "optional prior context (e.g. a prior exploration's result)")
-	artifactPath := fs.String("artifact", "", "path to the ARTIFACT UNDER REVIEW (or - for stdin) — required by --mode challenge, ignored by modes that do not review one")
+	artifactPath := fs.String("artifact", "", "path to the ARTIFACT UNDER REVIEW (or - for stdin) — required by --mode challenge, refused by every other mode")
 	// Fixed-space declarations, required by the modes that use them.
 	optionSet := fs.String("options", "", "comma-separated DECLARED OPTION SET — required by --mode compare, which evaluates exactly these options")
 	var criterionSpecList criterionSpecs
@@ -379,11 +370,18 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 	dumpRun := fs.Bool("dump-run", false, "record the run (envelopes, raw outputs, prompts, a versioned manifest) under $EXPLOREMESH_ARTIFACT_DIR (default: the project-local .aimesh/explore/runs/ when a .aimesh state dir exists — run `init` once — else a subdirectory of the OS temp dir) for replay/fixtures")
 	debug := fs.Bool("debug", false, "print a per-adapter-call diagnostic (resolved argv, exit code, identity, captured stderr/stdout) to stderr — for troubleshooting an adapter/provider")
 	maxParallel := fs.Int("max-parallel", 0, "how many explorers may invoke their model CLI at once (default: the whole panel in parallel). Lower it when this machine cannot host that many provider CLIs at once — each is a real subprocess, and a local model also loads weights — or to stay under a provider rate limit. It bounds PARALLELISM only: every explorer still runs, so only the wall clock changes")
+	verifyReadiness := fs.Bool("verify-readiness", false, "before the run, ask every distinct adapter/model/effort the panel names whether it can do real work — one bounded one-token call each, which SPENDS. An agent blocked on login, folder trust or an identifier its license cannot use halts the run before the panel is paid for. With --dry-run the calls are priced and none is made")
+	callTimeout := fs.Duration("call-timeout", calltimeout.Default, fmt.Sprintf("the time limit for EACH single model call, as a Go duration such as 30m or 1h (whole seconds, from 1s to %s). An explorer whose call runs past it is dropped, and the drop reason names this limit. Raise it for a slow model at high effort", calltimeout.Max))
 	// Separate positionals first: the flag package stops parsing at the first non-flag argument, which
 	// would ignore flags placed after the question.
 	flagArgs, positionals := cliflags.SplitArgs(fs, args)
-	if err := fs.Parse(flagArgs); err != nil {
-		return 2
+	if exit, stop := cliflags.Parse(fs, flagArgs, stdout); stop {
+		return exit
+	}
+	// An out-of-range call limit is refused rather than clamped.
+	if err := calltimeout.Check(*callTimeout); err != nil {
+		fmt.Fprintf(stderr, "aimesh explore: --call-timeout %v (omit it for the default of %s)\n", err, calltimeout.Default)
+		return int(fault.Usage)
 	}
 	// Positional arguments form the purpose.
 	if len(positionals) > 0 {
@@ -464,6 +462,10 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 	artifact, aerr := readArtifact(*artifactPath, os.Stdin)
 	if aerr != nil {
 		fmt.Fprintf(stderr, "aimesh explore: %v\n", aerr)
+		// A scope refusal keeps its own code; any other unreadable artifact is a usage error.
+		if f, ok := errors.AsType[*fault.Fault](aerr); ok {
+			return int(f.Code)
+		}
 		return int(fault.Usage)
 	}
 	compareCriteria, cerr := parseCriteria(criterionSpecList)
@@ -506,7 +508,7 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
 		return codeOf(err)
 	}
-	reg, unknown := registry.Build(plan, paths, acpInsts, 0)
+	reg, unknown := registry.Build(plan, paths, acpInsts, *callTimeout)
 	if len(unknown) > 0 {
 		// For names typed on the command line, list the configured adapters to choose from.
 		if adHoc || len(canonicalizerSpecs) > 0 {
@@ -517,12 +519,15 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 		return int(fault.Config)
 	}
 
-	ctx := context.Background()
+	// An interrupt cancels the run: the model CLIs run in their own process groups, so the terminal's
+	// Ctrl-C reaches them only through this context.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	if *debug {
-		ctx = shell.WithDebug(ctx, stderr)
+		ctx = modelcall.WithDebug(ctx, stderr)
 	}
 	if *maxParallel < 0 {
-		fmt.Fprintln(stderr, "aimesh explore: --max-parallel must be at least 1 (omit it to run the whole panel in parallel)")
+		fmt.Fprintln(stderr, "aimesh explore: --max-parallel must not be negative (omit it, or pass 0, to run the whole panel in parallel)")
 		return int(fault.Usage)
 	}
 	// A dry run performs no exploration, so there is nothing to capture.
@@ -530,7 +535,7 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "aimesh explore: --dry-run cannot be combined with --dump-run — a dry run makes no model calls, so there are no envelopes, raw outputs or later-round prompts to capture; the shape goes to stdout (--json for the machine-readable form)")
 		return int(fault.Usage)
 	}
-	res, rerr := pipeline.Run(ctx, reg, plan, raw, pipeline.Options{MaxParallel: *maxParallel, DryRun: *dryRun}, nil)
+	res, rerr := pipeline.Run(ctx, reg, plan, raw, pipeline.Options{MaxParallel: *maxParallel, DryRun: *dryRun, VerifyReadiness: *verifyReadiness, CallTimeout: *callTimeout}, nil)
 
 	// Capture completed and halted runs. The `run:` line goes to stderr to keep --json output clean.
 	if *dumpRun {
@@ -542,7 +547,9 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 			if rerr != nil {
 				status, faultMsg = "halted", rerr.Error()
 			}
-			if derr := capture.Dump(capture.Input{Run: run, Plan: plan, Result: res, Status: status, Fault: faultMsg, Task: raw}); derr != nil {
+			derr := capture.Dump(capture.Input{Run: run, Plan: plan, Result: res, Status: status, Fault: faultMsg, Task: raw})
+			run.Finish()
+			if derr != nil {
 				fmt.Fprintf(stderr, "aimesh explore: dump-run failed: %v\n", derr)
 			} else {
 				fmt.Fprintf(stderr, "run: %s\n", run.Dir)
@@ -554,6 +561,13 @@ func runExplore(args []string, stdout, stderr io.Writer) int {
 		// Report the partial state and exit with the halt's own fault class.
 		fmt.Fprintf(stderr, "aimesh explore: exploration halted: %v\n", rerr)
 		printPartial(stderr, res)
+		// The partial result, with any degraded artifact, is still machine-readable; the exit code says
+		// the run halted.
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(res)
+		}
 		return codeOf(rerr)
 	}
 	if *asJSON {
@@ -580,6 +594,7 @@ func printShape(out io.Writer, s pipeline.Shape) {
 		parallel = fmt.Sprintf("%d at once", s.MaxParallel)
 	}
 	fmt.Fprintf(out, "  blind panel — %d explorer(s), %s\n", len(s.Explorers), parallel)
+	fmt.Fprintf(out, "  per-call limit: %s (--call-timeout)\n", time.Duration(s.CallTimeoutSeconds)*time.Second)
 	for _, e := range s.Explorers {
 		fmt.Fprintf(out, "    %s\n", slotDisplay(listSlot{Adapter: e.Adapter, Model: e.Model, Effort: e.Effort}))
 	}
@@ -612,6 +627,10 @@ func printShape(out io.Writer, s pipeline.Shape) {
 	fmt.Fprintln(out, "    other multiplier — panel size, dual canonicalization, the confirmation round — is")
 	fmt.Fprintln(out, "    settled before the run starts. Only a HALT makes it fewer. It does not count a")
 	fmt.Fprintln(out, "    retry after a schema-invalid response.")
+	if s.MaxSubstitutionCalls > 0 {
+		fmt.Fprintf(out, "    Up to %d more if the host-derived canonicalizer-b is unavailable: each fallback\n", s.MaxSubstitutionCalls)
+		fmt.Fprintln(out, "    explorer tried costs a pre-flight and a canonicalize call.")
+	}
 
 	fmt.Fprintf(out, "\n  round-1 payload: %s, identical for every explorer (sha256 %s)\n",
 		humanBytes(s.Payload.PromptBytes), short(s.Payload.PayloadHash))
@@ -749,8 +768,8 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	// A separate flag, because --probe must stay free.
 	probeDeep := fs.Bool("probe-deep", false, "additionally run the DEEP probe: one REAL, bounded model invocation per required adapter in a throwaway isolated directory, through the same path a run takes. SPENDS REAL TOKENS. It answers what `--version` cannot — whether the CLI does real work where a run actually happens. It NEVER answers an interactive trust/login prompt; it detects, classifies and reports the fix")
 	asJSON := fs.Bool("json", false, "emit the machine-readable projection (ok + checks[] + probes[]) instead of the human report; the exit code is unchanged")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 	if *rosterPath != "" && *profileName != "" {
 		fmt.Fprintln(stderr, "aimesh explore: --roster and --profile are mutually exclusive")
@@ -775,7 +794,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		return codeOf(err)
 	}
 	reg, unknown := registry.Build(plan, paths, acpInsts, 0)
-	adapters := map[string]model.Adapter{}
+	adapters := map[string]modelcall.Adapter{}
 	var names []string
 	required := map[string]bool{}
 	for name, a := range reg {
@@ -794,18 +813,18 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	rep.Checks = append(rep.Checks, mdoctor.AdapterAvailability(adapters, names, required)...)
 
 	// Probes start processes, so they run only when requested, under a shared timeout, through
-	// meshcore's doctor.ProbeAdapters.
+	// internal/doctor's ProbeAdapters.
 	var probes []doctorProbeJSON
 	if *probe || *probeDeep {
 		ctx, cancel := context.WithTimeout(context.Background(), doctorProbeTimeout)
-		recorded := map[string]model.ProbeResult{}
+		recorded := map[string]modelcall.ProbeResult{}
 		rep.Checks = append(rep.Checks, mdoctor.ProbeAdapters(ctx, recordProbes(adapters, recorded), names, required)...)
 		cancel()
 		probes = probeProjection(rep.Checks, recorded)
 		// The deep pass runs after the cheap probes and uses each seat's real model argument.
 		if *probeDeep {
 			dctx, dcancel := context.WithTimeout(context.Background(), doctorDeepProbeTimeout)
-			deepRecorded := map[string]model.ProbeResult{}
+			deepRecorded := map[string]modelcall.ProbeResult{}
 			deepChecks := mdoctor.ProbeAdaptersDeep(dctx, recordDeepProbes(adapters, deepRecorded), planDeepSeats(plan))
 			dcancel()
 			rep.Checks = append(rep.Checks, deepChecks...)
@@ -816,27 +835,27 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	return emitDoctor(stdout, rep, probes, *asJSON, *probe || *probeDeep)
 }
 
-// probeRecorder wraps a probeable adapter to record its model.ProbeResult while doctor.ProbeAdapters
+// probeRecorder wraps a probeable adapter to record its modelcall.ProbeResult while doctor.ProbeAdapters
 // drives the probes, so each adapter is probed once.
 type probeRecorder struct {
-	model.Adapter
-	prober model.Prober
+	modelcall.Adapter
+	prober modelcall.Prober
 	name   string
-	into   map[string]model.ProbeResult
+	into   map[string]modelcall.ProbeResult
 }
 
-func (p *probeRecorder) Probe(ctx context.Context) model.ProbeResult {
+func (p *probeRecorder) Probe(ctx context.Context) modelcall.ProbeResult {
 	r := p.prober.Probe(ctx)
 	p.into[p.name] = r
 	return r
 }
 
-// recordProbes returns adapters with each model.Prober wrapped to record its result into into. Other
+// recordProbes returns adapters with each modelcall.Prober wrapped to record its result into into. Other
 // adapters are returned unwrapped, so they are still reported as not probeable.
-func recordProbes(adapters map[string]model.Adapter, into map[string]model.ProbeResult) map[string]model.Adapter {
-	out := make(map[string]model.Adapter, len(adapters))
+func recordProbes(adapters map[string]modelcall.Adapter, into map[string]modelcall.ProbeResult) map[string]modelcall.Adapter {
+	out := make(map[string]modelcall.Adapter, len(adapters))
 	for name, a := range adapters {
-		if pr, ok := a.(model.Prober); ok {
+		if pr, ok := a.(modelcall.Prober); ok {
 			out[name] = &probeRecorder{Adapter: a, prober: pr, name: name, into: into}
 			continue
 		}
@@ -872,36 +891,41 @@ func canonicalizerCheck(plan roster.Plan, defaultMode string) mdoctor.Check {
 	return mdoctor.Check{Name: name, OK: !(ok && spec.Canonicalization.Dual), Detail: detail}
 }
 
-// planDeepSeats returns every explorer and the collator with its model argument, for the deep probe.
-// meshcore probes each adapter once.
+// planDeepSeats returns every explorer, the collator and every explicit canonicalizer with its model
+// argument, for the deep probe.
+// internal/doctor probes each adapter once.
 func planDeepSeats(plan roster.Plan) []mdoctor.DeepSeat {
 	seats := make([]mdoctor.DeepSeat, 0, len(plan.Explorers))
 	for _, e := range plan.Explorers {
 		seats = append(seats, mdoctor.DeepSeat{Adapter: e.Adapter, ModelArg: e.Model, Effort: e.Effort})
 	}
 	seats = append(seats, mdoctor.DeepSeat{Adapter: plan.Collator.Adapter, ModelArg: plan.Collator.Model, Effort: plan.Collator.Effort})
+	// An explicit canonicalizer can be the only seat on its adapter, which is still a required adapter.
+	for _, c := range plan.Canonicalizers {
+		seats = append(seats, mdoctor.DeepSeat{Adapter: c.Adapter, ModelArg: c.Model, Effort: c.Effort})
+	}
 	return seats
 }
 
-// deepProbeRecorder wraps a deep-probeable adapter to record its model.ProbeResult.
+// deepProbeRecorder wraps a deep-probeable adapter to record its modelcall.ProbeResult.
 type deepProbeRecorder struct {
-	model.Adapter
-	deep model.DeepProber
+	modelcall.Adapter
+	deep modelcall.DeepProber
 	name string
-	into map[string]model.ProbeResult
+	into map[string]modelcall.ProbeResult
 }
 
-func (d *deepProbeRecorder) ProbeDeep(ctx context.Context, spec model.DeepProbeSpec) model.ProbeResult {
+func (d *deepProbeRecorder) ProbeDeep(ctx context.Context, spec modelcall.DeepProbeSpec) modelcall.ProbeResult {
 	r := d.deep.ProbeDeep(ctx, spec)
 	d.into[d.name] = r
 	return r
 }
 
-// recordDeepProbes returns adapters with each model.DeepProber wrapped to record its result into into.
-func recordDeepProbes(adapters map[string]model.Adapter, into map[string]model.ProbeResult) map[string]model.Adapter {
-	out := make(map[string]model.Adapter, len(adapters))
+// recordDeepProbes returns adapters with each modelcall.DeepProber wrapped to record its result into into.
+func recordDeepProbes(adapters map[string]modelcall.Adapter, into map[string]modelcall.ProbeResult) map[string]modelcall.Adapter {
+	out := make(map[string]modelcall.Adapter, len(adapters))
 	for name, a := range adapters {
-		if dp, ok := a.(model.DeepProber); ok {
+		if dp, ok := a.(modelcall.DeepProber); ok {
 			out[name] = &deepProbeRecorder{Adapter: a, deep: dp, name: name, into: into}
 			continue
 		}
@@ -911,7 +935,7 @@ func recordDeepProbes(adapters map[string]model.Adapter, into map[string]model.P
 }
 
 // deepProjection builds deep probe rows from the `probe-deep: <adapter>` checks and the recorded results.
-func deepProjection(checks []mdoctor.Check, recorded map[string]model.ProbeResult) []doctorProbeJSON {
+func deepProjection(checks []mdoctor.Check, recorded map[string]modelcall.ProbeResult) []doctorProbeJSON {
 	var out []doctorProbeJSON
 	for _, c := range checks {
 		name, isDeep := strings.CutPrefix(c.Name, "probe-deep: ")
@@ -929,7 +953,7 @@ func deepProjection(checks []mdoctor.Check, recorded map[string]model.ProbeResul
 
 // probeProjection builds probe rows from the `probe: <adapter>` checks, in check order, adding the stage
 // and signal of each recorded result.
-func probeProjection(checks []mdoctor.Check, recorded map[string]model.ProbeResult) []doctorProbeJSON {
+func probeProjection(checks []mdoctor.Check, recorded map[string]modelcall.ProbeResult) []doctorProbeJSON {
 	var out []doctorProbeJSON
 	for _, c := range checks {
 		name, isProbe := strings.CutPrefix(c.Name, "probe: ")
@@ -954,10 +978,10 @@ func runACP(args []string, out, errw io.Writer) int {
 	fs.SetOutput(errw)
 	cliflags.Style(fs, "aimesh explore acp")
 	framing := fs.String("framing", acp.FramingNewline, "wire framing: newline | content-length")
-	turnTimeout := fs.Duration("turn-timeout", 10*time.Minute, "total wall-clock budget for one exploration turn")
+	turnTimeout := fs.Duration("turn-timeout", 10*time.Minute, "total wall-clock budget for one exploration turn. A prompt's per-call limit (callTimeoutSeconds) may not exceed it")
 	adapters := launchflags.RegisterAdapters(fs)
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, out); stop {
+		return exit
 	}
 	set, err := adapters.Resolve(pathexpand.OS())
 	if err != nil {
@@ -967,13 +991,13 @@ func runACP(args []string, out, errw io.Writer) int {
 	if set.Empty() {
 		fmt.Fprintln(errw, noAdapterNotice("acp"))
 	}
-	reg, err := launchRegistry(set)
+	build, err := launchRegistry(set)
 	if err != nil {
 		fmt.Fprintf(errw, "aimesh explore acp: %v\n", err)
 		return codeOf(err)
 	}
 	srv := &acp.Server{
-		Explorer:    acp.NewPipelineExplorer(reg),
+		Explorer:    acp.NewPipelineExplorer(build),
 		Adapters:    set,
 		Framing:     *framing,
 		TurnTimeout: *turnTimeout,
@@ -985,33 +1009,6 @@ func runACP(args []string, out, errw io.Writer) int {
 		fmt.Fprintf(errw, "aimesh explore acp: %v\n", err)
 		return int(fault.Internal)
 	}
-	return int(fault.OK)
-}
-
-// runInit creates the local `.aimesh/` state directory, excluded from version control. It writes no
-// configuration.
-func runInit(args []string, mode localstate.InitMode, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cliflags.Style(fs, "aimesh explore init")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
-		return int(fault.Internal)
-	}
-	res, err := localstate.Init(cwd, mode)
-	if err != nil {
-		// The usual cause is running the command in the wrong directory, a usage error.
-		fmt.Fprintf(stderr, "aimesh explore init: %v\n", err)
-		return int(fault.Usage)
-	}
-	for _, a := range res.Actions {
-		fmt.Fprintf(stdout, "  %s\n", a)
-	}
-	fmt.Fprintf(stdout, "aimesh explore: initialized %s\n", res.Home)
 	return int(fault.OK)
 }
 
@@ -1030,9 +1027,12 @@ func readArtifact(path string, stdin io.Reader) (string, error) {
 	if path == "-" {
 		b, err = io.ReadAll(io.LimitReader(stdin, maxArtifactBytes+1))
 	} else {
-		b, err = os.ReadFile(path)
+		b, err = readArtifactFile(path)
 	}
 	if err != nil {
+		if _, ok := errors.AsType[*fault.Fault](err); ok {
+			return "", err
+		}
 		return "", fmt.Errorf("--artifact %s: %w", path, err)
 	}
 	if len(b) > maxArtifactBytes {
@@ -1044,6 +1044,46 @@ func readArtifact(path string, stdin io.Reader) (string, error) {
 	return string(b), nil
 }
 
+// readArtifactFile reads a typed --artifact path, which is sent to every explorer's provider. The path is
+// judged by the scope resolver with itself as the root, so the non-overridable read denylist applies (a
+// refusal is a containment fault, M6). Only a regular file is read, and at most maxArtifactBytes+1 bytes,
+// so a device or FIFO cannot exhaust memory or hang the run: the type is checked before the open, since
+// opening a FIFO blocks until a writer appears, and again on the open file, which may have been replaced.
+func readArtifactFile(path string) ([]byte, error) {
+	res, err := scope.New(path)
+	if err != nil {
+		return nil, fault.Wrap(fault.Containment, "--artifact "+path+": the path cannot be resolved, so it cannot be confined", err).
+			WithHalt("M6").WithReason(string(scope.ReasonUnresolvable))
+	}
+	canon, err := res.ResolveRead(path)
+	if err != nil {
+		return nil, fault.Wrap(fault.Containment, "--artifact "+path+": refused by the non-overridable read denylist", err).
+			WithHalt("M6").WithReason(string(scope.ReasonOf(err)))
+	}
+	notRegular := func(fi os.FileInfo) error {
+		return fmt.Errorf("not a regular file (mode %s) — give --artifact a file, or - for stdin", fi.Mode())
+	}
+	fi, err := os.Stat(canon)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, notRegular(fi)
+	}
+	f, err := os.Open(canon)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err = f.Stat(); err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, notRegular(fi)
+	}
+	return io.ReadAll(io.LimitReader(f, maxArtifactBytes+1))
+}
+
 // printSummary writes the human-readable result: caveats, dropped explorers and the mode's output.
 func printSummary(w io.Writer, res pipeline.Result) {
 	fmt.Fprintf(w, "Exploration complete.\n")
@@ -1053,9 +1093,34 @@ func printSummary(w io.Writer, res pipeline.Result) {
 	if res.CanonicalizerCaveat != "" {
 		fmt.Fprintf(w, "  canonicalizer caveat: %s\n", res.CanonicalizerCaveat)
 	}
+	if res.NarrativeUnavailable != "" {
+		fmt.Fprintf(w, "  narrative unavailable: %s (the host-computed result below is complete; only the collator's explanation is missing)\n", res.NarrativeUnavailable)
+	}
+	for _, s := range res.CanonicalizerSubstitutions {
+		fmt.Fprintf(w, "  %s substituted at %s: %s was unavailable (%s); %s proposed in its place\n",
+			s.Role, s.Phase, identity(s.Original), s.Reason, identity(s.Substitute))
+		for _, p := range s.PassedOver {
+			fmt.Fprintf(w, "    passed over %s — unavailable at %s (%s)\n", identity(p.Identity), p.Phase, p.Reason)
+		}
+	}
 	fmt.Fprintf(w, "  explorers: %d in panel, %d dropped\n", len(res.Envelopes), len(res.Dropped))
 	for _, d := range res.Dropped {
 		fmt.Fprintf(w, "    dropped %s — %s\n", identity(d.Explorer), d.Reason)
+	}
+	// The collator and canonicalizer caveats are printed above; an explorer call's is printed per call.
+	for _, c := range runview.IdentityCaveats(res) {
+		if c.Role != "explorer" {
+			continue
+		}
+		at := fmt.Sprintf("round %d", c.Round)
+		if c.Phase != "" {
+			at = c.Phase
+		}
+		line := fmt.Sprintf("    identity not verified: %s (%s, %s)", identity(schema.ExplorerIdentity{Adapter: c.Adapter, Model: c.Model, Effort: c.Effort}), at, c.Status)
+		if c.Caveat != "" {
+			line += " — " + c.Caveat
+		}
+		fmt.Fprintln(w, line+"; it contributed normally")
 	}
 	if res.Output == nil {
 		return
@@ -1131,7 +1196,15 @@ func printShortlistOutput(w io.Writer, res pipeline.Result, out mode.ShortlistOu
 	for _, c := range out.Criteria {
 		fmt.Fprintf(w, "  - %s [%s / %s]\n", c.Name, c.Origin, c.AggregationMethod)
 	}
-	fmt.Fprintln(w, "\nRanked (host tally over the confirmed candidate universe):")
+	if c := out.Conditional; c != nil {
+		fmt.Fprintln(w, "\nCONDITIONAL RANKING (host tally over the held partition; NO entry is definitively ranked):")
+		fmt.Fprintf(w, "  %s\n", c.Note)
+		for _, m := range c.ContestedMappings {
+			fmt.Fprintf(w, "  - contested: %s (%s) — %s\n", strings.Join(m.HeldCanonicalIDs, ", "), m.Direction, m.Reason)
+		}
+	} else {
+		fmt.Fprintln(w, "\nRanked (host tally over the confirmed candidate universe):")
+	}
 	for _, e := range out.Ranked {
 		fmt.Fprintf(w, "  %d. %s — %s (score %d, %d approval(s))\n", e.Rank, e.Name, labelDisplay(e.Claim.Label), e.Score, e.Approvals)
 		fmt.Fprintf(w, "      placed by %s / %s\n", e.Claim.KOfPanel, e.Claim.KOfRespondents)
@@ -1286,6 +1359,9 @@ func printCatalogOutput(w io.Writer, res pipeline.Result, out schema.CatalogOutp
 
 func printPartial(w io.Writer, res pipeline.Result) {
 	fmt.Fprintf(w, "  (partial) %d envelopes, %d dropped\n", len(res.Envelopes), len(res.Dropped))
+	if res.Degraded != nil {
+		fmt.Fprintf(w, "  %s\n  (the degraded artifact is in --json output and in degraded.json of a --dump-run capture; it is not a result)\n", res.Degraded.Summary())
+	}
 }
 
 func identity(id schema.ExplorerIdentity) string {

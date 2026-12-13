@@ -10,12 +10,12 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // TestRun_WithheldHardlinkIsSurfacedEverywhere checks that a withheld file is never a silent omission.
 //
-// meshcore withholds a hardlinked regular file from the containment copy instead of halting, because
+// internal/workspace withholds a hardlinked regular file from the containment copy instead of halting, because
 // its in-tree name may be a second name for protected material. That is safe only if the omission is
 // stated; otherwise a reviewer's silence about a file it was never shown reads as approval. A hardlinked
 // file must yield a completed run whose outcome, run record and projection all name the path and rule.
@@ -45,7 +45,7 @@ func TestRun_WithheldHardlinkIsSurfacedEverywhere(t *testing.T) {
 		t.Errorf("status = %q, want stable", outcome.Status)
 	}
 
-	// 1. The outcome names it, with meshcore's own machine reason code.
+	// 1. The outcome names it, with internal/workspace's own machine reason code.
 	found := map[string]review.WithheldFile{}
 	for _, w := range outcome.Withheld {
 		found[w.Path] = w

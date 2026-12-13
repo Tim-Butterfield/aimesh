@@ -6,9 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // TestMain pins AIMESH_HOME to an isolated empty dir so no test reads the developer's real
@@ -109,7 +110,10 @@ func TestLoadLayered_Precedence(t *testing.T) {
 
 	// project overrides user
 	writeCfg(t, cwd, "schemaVersion: 1\ndefaultProfile: projprof\n")
-	cfg, ly, _ = LoadLayered(cwd, "")
+	cfg, ly, err = LoadLayered(cwd, "")
+	if err != nil {
+		t.Fatalf("load with a project layer: %v", err)
+	}
 	if cfg.DefaultProfile != "projprof" || !ly.ProjectLoaded {
 		t.Fatalf("project should beat user: profile=%q layers=%+v", cfg.DefaultProfile, ly)
 	}
@@ -119,9 +123,96 @@ func TestLoadLayered_Precedence(t *testing.T) {
 	if err := os.WriteFile(exp, []byte("schemaVersion: 1\ndefaultProfile: expprof\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, ly, _ = LoadLayered(cwd, exp)
+	cfg, ly, err = LoadLayered(cwd, exp)
+	if err != nil {
+		t.Fatalf("load with an explicit layer: %v", err)
+	}
 	if cfg.DefaultProfile != "expprof" || !ly.ExplicitLoaded {
 		t.Fatalf("explicit should beat project: profile=%q layers=%+v", cfg.DefaultProfile, ly)
+	}
+}
+
+// TestLoadLayered_ProjectConfigIsAtTheRepositoryRoot: run from a subdirectory of a repository, the
+// project layer is the root's .aimesh/review config (where setup --scope project writes it and where
+// the project adapters.yaml lives), not one under the subdirectory.
+func TestLoadLayered_ProjectConfigIsAtTheRepositoryRoot(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCfg(t, root, "schemaVersion: 1\ndefaultProfile: rootprof\n")
+	writeCfg(t, sub, "schemaVersion: 1\ndefaultProfile: strayprof\n")
+	if got, want := ProjectBase(sub), root; got != want {
+		t.Errorf("ProjectBase(sub) = %q, want the repository root %q", got, want)
+	}
+	cfg, ly, err := LoadLayered(sub, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DefaultProfile != "rootprof" || ly.ProjectPath != ProjectConfigPath(root) {
+		t.Errorf("project layer = %q (defaultProfile %q), want the root's %q", ly.ProjectPath, cfg.DefaultProfile, ProjectConfigPath(root))
+	}
+	// Outside any repository the folder itself is the project base.
+	plain := t.TempDir()
+	if got := ProjectBase(plain); got != plain {
+		t.Errorf("ProjectBase(plain) = %q, want %q", got, plain)
+	}
+}
+
+// TestLoadLayered_ACPInstanceKeepsConfiguredSettings: a config layer's `adapters.<acp-name>.enabled:
+// false` stays disabled, and its own `<acp-name>-default` catalog entry is kept (and reported) rather
+// than replaced by the synthesized one.
+func TestLoadLayered_ACPInstanceKeepsConfiguredSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AIMESH_HOME", home)
+	writeAimesh(t, home, "schemaVersion: 1\nacpAdapters:\n  acp-x:\n    path: /opt/bin/x\n    model: validated-model\n")
+	writeCfg(t, home, "schemaVersion: 1\nadapters:\n  acp-x: {enabled: false}\nmodelCatalog:\n  acp-x-default:\n    provider: mine\n    canonicalModel: my-model\n    adapters:\n      acp-x: {modelArg: my-model}\n")
+
+	cfg, ly, err := LoadLayered(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	ad := cfg.Adapters["acp-x"]
+	if ad.IsEnabled() {
+		t.Error("the configured enabled: false was overridden by the ACP instance")
+	}
+	if ad.Path != "/opt/bin/x" {
+		t.Errorf("Path = %q, want the instance's path", ad.Path)
+	}
+	if got := cfg.ModelCatalog["acp-x-default"].Adapters["acp-x"].ModelArg; got != "my-model" {
+		t.Errorf("acp-x-default modelArg = %q, want the configured my-model", got)
+	}
+	if got := strings.Join(ly.ACPCatalogKept, ","); got != "acp-x-default" {
+		t.Errorf("ACPCatalogKept = %q, want acp-x-default", got)
+	}
+}
+
+// TestParse_RefusesUnknownSurfaceModeAndCapabilities: a mistyped mode would become the run's mode, and
+// there are no surface capabilities to grant, so both are refused at load.
+func TestParse_RefusesUnknownSurfaceModeAndCapabilities(t *testing.T) {
+	for _, body := range []string{
+		"schemaVersion: 1\nsurfaces:\n  defaultModeBySurface: {cli: aply}\n",
+		"schemaVersion: 1\nsurfaces:\n  capabilitiesBySurface: {ci: [allowRemediate]}\n",
+	} {
+		p := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Errorf("config was accepted:\n%s", body)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte("schemaVersion: 1\nsurfaces:\n  defaultModeBySurface: {cli: patch}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err != nil {
+		t.Errorf("a valid surfaces section was refused: %v", err)
 	}
 }
 
@@ -192,7 +283,7 @@ func TestLoadLayered_AdapterPathPrecedence(t *testing.T) {
 }
 
 // TestLoadLayered_SynthesizesACPInstances proves a user-defined ACP instance in the shared
-// adapters.yaml is synthesized into a typed adapter (cli_status identity + path) + a default
+// adapters.yaml is synthesized into a typed adapter (with its path) + a default
 // model-catalog entry, and captured on Layers — so profiles/doctor/views treat it like any adapter.
 func TestLoadLayered_SynthesizesACPInstances(t *testing.T) {
 	home := t.TempDir()
@@ -207,9 +298,6 @@ func TestLoadLayered_SynthesizesACPInstances(t *testing.T) {
 	if !ok {
 		t.Fatal("ACP instance was not synthesized into cfg.Adapters")
 	}
-	if ad.ModelIdentity != "cli_status" {
-		t.Errorf("ModelIdentity = %q, want cli_status", ad.ModelIdentity)
-	}
 	if ad.Path != "/opt/bin/claude" {
 		t.Errorf("Path = %q, want /opt/bin/claude", ad.Path)
 	}
@@ -223,6 +311,44 @@ func TestLoadLayered_SynthesizesACPInstances(t *testing.T) {
 	}
 	if got := ly.ACPInstances["acp-claude"]; got.Title != "ACP: Claude Code" || len(got.Args) != 1 || got.Args[0] != "--acp" {
 		t.Errorf("Layers.ACPInstances not captured: %+v", got)
+	}
+}
+
+// TestLoadLayered_ACPInstanceCannotTakeAShippedName: an instance named after a shipped adapter or
+// `fake` would replace that adapter for every profile, so the load is refused with an error naming
+// the file, each clashing entry and the adapter it clashes with.
+func TestLoadLayered_ACPInstanceCannotTakeAShippedName(t *testing.T) {
+	shipped := adapterinfo.Shipped()[0]
+	home := t.TempDir()
+	t.Setenv("AIMESH_HOME", home)
+	writeAimesh(t, home, "schemaVersion: 1\nacpAdapters:\n  "+shipped+":\n    path: /opt/bin/other\n    model: m\n  fake:\n    path: /opt/bin/other\n    model: m\n  my-agent:\n    path: /opt/bin/agent\n")
+
+	_, _, err := LoadLayered(t.TempDir(), "")
+	if err == nil {
+		t.Fatal("an ACP instance under a shipped adapter's name was loaded")
+	}
+	for _, want := range []string{"adapters.yaml", "acpAdapters." + shipped, "shipped adapter \"" + shipped + "\"", "acpAdapters.fake"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "my-agent") {
+		t.Errorf("error %q names an entry that does not clash", err)
+	}
+}
+
+// TestLoadLayered_ProjectACPInstanceCannotTakeAShippedName: the project layer is checked as well.
+func TestLoadLayered_ProjectACPInstanceCannotTakeAShippedName(t *testing.T) {
+	shipped := adapterinfo.Shipped()[0]
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	proj := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proj, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeAimesh(t, proj, "schemaVersion: 1\nacpAdapters:\n  "+shipped+":\n    path: /opt/bin/other\n")
+	_, _, err := LoadLayered(proj, "")
+	if err == nil || !strings.Contains(err.Error(), "acpAdapters."+shipped) {
+		t.Fatalf("LoadLayered = %v; want a refusal naming acpAdapters.%s", err, shipped)
 	}
 }
 
@@ -439,26 +565,22 @@ func TestResolve_UnknownProfile_ConfigFault(t *testing.T) {
 }
 
 func TestSelectProfile_Default(t *testing.T) {
-	if got := Default().selectProfile("", nil); got != "default" {
+	if got := Default().selectProfile(""); got != "default" {
 		t.Errorf("selectProfile = %q, want default", got)
 	}
-	if got := Default().selectProfile("override", nil); got != "override" {
+	if got := Default().selectProfile("override"); got != "override" {
 		t.Errorf("invocation profile = %q, want override", got)
 	}
 }
 
-// When defaultProfile is empty, selection falls back to the adapter-derived profile
-// (defaults.profileForAdapter). That fallback must resolve to a profile that actually exists in
-// the seed — a regression guard for the fake→default profile rename.
-func TestSelectProfile_AdapterDerivedResolvesExistingProfile(t *testing.T) {
-	cfg := Default()
-	cfg.DefaultProfile = "" // force the adapter-derived fallback
-	got := cfg.selectProfile("", nil)
-	if got != "default" {
-		t.Errorf("adapter-derived selectProfile = %q, want default", got)
+// A layer naming an empty defaultProfile does not clear the seed's, so selection always has a profile.
+func TestSelectProfile_EmptyLayerKeepsSeedDefault(t *testing.T) {
+	cfg := merge(Default(), Config{DefaultProfile: ""})
+	if got := cfg.selectProfile(""); got != "default" {
+		t.Errorf("selectProfile after an empty defaultProfile layer = %q, want default", got)
 	}
-	if _, ok := cfg.Profiles[got]; !ok {
-		t.Errorf("adapter-derived profile %q does not exist in the shipped seed", got)
+	if _, ok := cfg.Profiles[cfg.selectProfile("")]; !ok {
+		t.Error("the selected default profile does not exist in the shipped seed")
 	}
 }
 
@@ -499,9 +621,18 @@ func TestResolve_AvailabilityFallback(t *testing.T) {
 	}
 }
 
+// With the profile present but no tag, resolution fails on the empty model argument, not on a missing
+// profile.
 func TestResolve_OllamaProfile_EmptyTagFails(t *testing.T) {
-	if _, err := Default().Resolve(ResolveRequest{Profile: "fully-local-ollama", Surface: "cli"}); err == nil {
-		t.Error("fully-local-ollama with no model tag must fail resolution with guidance")
+	_, err := WithExampleProfiles(Default()).Resolve(ResolveRequest{Profile: "fully-local-ollama", Surface: "cli"})
+	if err == nil {
+		t.Fatal("fully-local-ollama with no model tag must fail resolution with guidance")
+	}
+	if got := fault.ReasonOf(err); got != "lane_model_arg_empty" {
+		t.Errorf("reason = %q, want lane_model_arg_empty (err: %v)", got, err)
+	}
+	if !strings.Contains(err.Error(), "REVIEWMESH_OLLAMA_MODEL") {
+		t.Errorf("the refusal must name the model-tag setting: %v", err)
 	}
 }
 
@@ -525,7 +656,9 @@ func TestMerge_FieldGranular(t *testing.T) {
 		Profiles: map[string]Profile{FakeProfile: {Lanes: map[string]Lane{"reviewer": {Model: "other-model"}}}},
 		Adapters: map[string]Adapter{"fake": {Path: "/opt/fake"}},
 	}
-	merged := merge(Default(), over)
+	base := Default()
+	base.Adapters["fake"] = Adapter{ModelIdentity: "self_report"} // a sibling field the override omits
+	merged := merge(base, over)
 
 	lane := merged.Profiles[FakeProfile].Lanes["reviewer"]
 	if lane.Model != "other-model" {
@@ -566,7 +699,28 @@ func TestMerge_BoolExplicitFalseOverrides(t *testing.T) {
 	}
 }
 
-// TestParse_InertKeysAreRejectedNotIgnored: keys outside the schema, such as `defaults.autoDetect`
+// The grok-cli default requests the base model id with no effort in the name: grok takes effort as a
+// separate flag, and modelcall refuses an effort-suffixed id.
+func TestDefault_GrokRequestsBaseModelID(t *testing.T) {
+	e, ok := Default().ModelCatalog["grok-cli-default"]
+	if !ok {
+		t.Fatal("grok-cli-default missing from the shipped catalog")
+	}
+	am, ok := e.Adapters["grok-cli"]
+	if !ok || len(e.Adapters) != 1 {
+		t.Fatalf("grok-cli-default must map exactly the grok-cli adapter: %+v", e.Adapters)
+	}
+	if am.ModelArg != "grok-4.7" || am.Effort != "" || e.Effort != "" {
+		t.Errorf("grok default = modelArg %q effort %q/%q, want grok-4.7 with no effort", am.ModelArg, am.Effort, e.Effort)
+	}
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+		if strings.HasSuffix(am.ModelArg, suffix) {
+			t.Errorf("grok model id %q carries an effort suffix", am.ModelArg)
+		}
+	}
+}
+
+// TestParse_InertKeysAreRejectedNotIgnored: keys outside the schema, such as a `defaults` section
 // and `lanes.<role>.optional`, fail to load rather than being ignored.
 func TestParse_InertKeysAreRejectedNotIgnored(t *testing.T) {
 	cases := []struct {
@@ -575,9 +729,9 @@ func TestParse_InertKeysAreRejectedNotIgnored(t *testing.T) {
 		want string
 	}{
 		{
-			name: "defaults.autoDetect",
-			yaml: "schemaVersion: 1\ndefaults:\n  autoDetect: true\n",
-			want: "autoDetect",
+			name: "defaults",
+			yaml: "schemaVersion: 1\ndefaults:\n  profileForAdapter:\n    \"*\": default\n",
+			want: "defaults",
 		},
 		{
 			name: "lanes.<role>.optional",

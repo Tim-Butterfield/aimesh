@@ -16,13 +16,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // gateHost is the author_remediator seat. It accepts the reviewer's finding and returns an anchored
@@ -31,22 +33,51 @@ import (
 type gateHost struct {
 	reached chan struct{}
 	release chan struct{}
+	once    *sync.Once
+}
+
+// open releases the gate; it is safe to call more than once.
+func (g gateHost) open() { g.once.Do(func() { close(g.release) }) }
+
+// awaitGate waits, bounded, until the run blocks at the gate. An apply turn answered first was refused
+// before reaching the remediation call, and the test fails naming that response.
+func (g gateHost) awaitGate(s *acpSession) {
+	s.t.Helper()
+	deadline := time.After(60 * time.Second)
+	for {
+		select {
+		case <-g.reached:
+			return
+		case m, ok := <-s.frames:
+			if !ok {
+				s.t.Fatal("the frame stream ended before the run reached the remediation call")
+			}
+			if id, isNum := m["id"].(float64); isNum && id == 3 {
+				s.t.Fatalf("the apply turn was answered before reaching the remediation call: %v", m)
+			}
+		case <-deadline:
+			s.t.Fatal("timed out waiting for the run to reach the remediation call")
+		}
+	}
 }
 
 func (gateHost) Name() string              { return hostAdapter }
 func (gateHost) Available() (bool, string) { return true, "ok" }
 
-func (g gateHost) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	ok := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-			Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (g gateHost) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	ok := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseAdjudicate):
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"apply the fix"}]}`)
 	case string(review.PhaseRemediate):
 		close(g.reached)
-		<-g.release
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return modelcall.Result{}, ctx.Err()
+		}
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_remediate","edits":[{"file":"main.go","anchor":"func main() {}","replacement":"func main() { _ = 0 }","occurrence":0}]}`)
 	default:
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_author_review","verdict":"approve","findings":[]}`)
@@ -66,10 +97,12 @@ func acpApplyHarness(t *testing.T) (*Server, *gateHost, string, string) {
 		t.Fatal(err)
 	}
 
-	g := &gateHost{reached: make(chan struct{}), release: make(chan struct{})}
+	g := &gateHost{reached: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	// A test that fails before opening the gate must not leave the run blocked behind it.
+	t.Cleanup(g.open)
 	mgr := &run.Manager{
 		Cfg: launchConfig(),
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake": fake.New(fake.Valid), hostAdapter: g,
 		},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
@@ -202,14 +235,14 @@ func TestACPApply_CancelDuringTheRunNeverCommits(t *testing.T) {
 
 	s.newSession(ws)
 	s.promptApply(ws, s.promptReport(ws))
-	<-g.reached // the run is in flight, before any write window
+	g.awaitGate(s) // the run is in flight, before any write window
 
 	s.send(`{"jsonrpc":"2.0","id":4,"method":"session/cancel","params":{"sessionId":"s-0001"}}`)
 	ack, _ := s.awaitID(4)["result"].(map[string]any)
 	if ack["cancelled"] != true {
 		t.Fatalf("session/cancel must find the in-flight run, got %v", ack)
 	}
-	close(g.release) // only now may the run proceed toward the window
+	g.open() // only now may the run proceed toward the window
 
 	resp := s.awaitID(3)
 	res, ok := resp["result"].(map[string]any)
@@ -245,7 +278,7 @@ func TestACPApply_ConcurrentInPlaceEditIsRefused(t *testing.T) {
 
 	s.newSession(ws)
 	s.promptApply(ws, s.promptReport(ws))
-	<-g.reached
+	g.awaitGate(s)
 
 	// An editor's save: the same path, rewritten in place.
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -256,7 +289,7 @@ func TestACPApply_ConcurrentInPlaceEditIsRefused(t *testing.T) {
 		t.Fatalf("in-place edit: %v", err)
 	}
 	f.Close()
-	close(g.release)
+	g.open()
 
 	resp := s.awaitID(3)
 	e, ok := resp["error"].(map[string]any)
@@ -290,8 +323,8 @@ func TestACPApply_UncancelledRunStillWrites(t *testing.T) {
 
 	s.newSession(ws)
 	s.promptApply(ws, s.promptReport(ws))
-	<-g.reached
-	close(g.release)
+	g.awaitGate(s)
+	g.open()
 
 	resp := s.awaitID(3)
 	res, ok := resp["result"].(map[string]any)

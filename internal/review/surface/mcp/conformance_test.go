@@ -11,11 +11,11 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // These conformance tests drive the reviewmesh MCP server with the official MCP Go SDK client, as
@@ -37,6 +37,8 @@ import (
 type eventingReviewer struct {
 	fakeReviewer
 	block chan struct{}
+	// entered, when set, receives once each time a run starts, so a test can act on an admitted run.
+	entered chan struct{}
 }
 
 func (e *eventingReviewer) RunContext(ctx context.Context, r run.Request) (review.RunOutcome, error) {
@@ -44,6 +46,12 @@ func (e *eventingReviewer) RunContext(ctx context.Context, r run.Request) (revie
 	e.runs++
 	e.lastRun = r
 	e.mu.Unlock()
+	if e.entered != nil {
+		select {
+		case e.entered <- struct{}{}:
+		default:
+		}
+	}
 	if r.OnEvent != nil {
 		// Four phase boundaries from phaseFraction, in ascending order.
 		for _, ev := range []string{"run_started", "panel_started", "panel_completed", "host_adjudication_completed"} {
@@ -82,6 +90,7 @@ func connect(t *testing.T, s *mcp.Server, opts ...*sdk.ClientOptions) *sdk.Clien
 	t.Cleanup(func() {
 		_ = session.Close()
 		_ = cw.Close()
+		_ = cr.Close() // a disconnected client reads nothing more
 		<-served
 		_ = sw.Close()
 		cancel()
@@ -337,7 +346,7 @@ func TestConformance_CancellationStopsTheRunAndCommitsNothing(t *testing.T) {
 	ws := workspaceFixture(t)
 	block := make(chan struct{})
 	defer close(block)
-	rv := &eventingReviewer{block: block}
+	rv := &eventingReviewer{block: block, entered: make(chan struct{}, 1)}
 	session := connect(t, newServer(t, rv, func(s *mcp.Server) { s.Ceiling = []string{ws} }))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -347,8 +356,12 @@ func TestConformance_CancellationStopsTheRunAndCommitsNothing(t *testing.T) {
 			Arguments: map[string]any{"workspace": ws, "panel": defaultPanel(), "idempotencyKey": "cancel-me", "waitSeconds": 60}})
 		done <- err
 	}()
-	// Give the call time to start the run, then cancel; the SDK sends notifications/cancelled.
-	time.Sleep(200 * time.Millisecond)
+	// Cancel once the run is admitted and running; the SDK sends notifications/cancelled.
+	select {
+	case <-rv.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run never started")
+	}
 	cancel()
 	select {
 	case err := <-done:

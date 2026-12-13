@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -37,19 +38,24 @@ type ShortlistOutput struct {
 	DecisionInputsHash    string `json:"decisionInputsHash"`
 	PartitionRevisionHash string `json:"partitionRevisionHash"`
 	Method                string `json:"method"`
-	// Ranked is the shortlist in tally order, including entries whose label was withheld.
+	// Ranked is the shortlist in tally order, including entries whose label was withheld. It holds no
+	// candidate that no ballot placed, so it can be shorter than the frozen cut; Decision then says so.
 	Ranked []ShortlistEntry `json:"ranked"`
-	// Rejects are the candidates below the cut, with the host's reasons.
+	// Rejects are the candidates not shortlisted (below the cut, or placed on no ballot), with the host's
+	// reasons.
 	Rejects []ShortlistReject `json:"rejects,omitempty"`
 	// Criteria are the frozen criteria.
 	Criteria []govern.Criterion `json:"criteria"`
-	// BallotsCast, PanelSize and Respondents describe participation in the tally.
+	// BallotsCast, PanelSize and Respondents describe participation in the ballot round.
 	BallotsCast int  `json:"ballotsCast"`
 	PanelSize   int  `json:"panelSize"`
 	Respondents int  `json:"respondents"`
 	QuorumMet   bool `json:"quorumMet"`
 	// TieOutcome describes a tie at the cut, or is empty.
 	TieOutcome string `json:"tieOutcome,omitempty"`
+	// Conditional is set when a contested mapping makes the whole ranking conditional; every entry's
+	// `ranked` label is then withheld.
+	Conditional *govern.ConditionalRanking `json:"conditional,omitempty"`
 	// CollatorNarrative holds model prose: voters' rationales and canonicalizer notes.
 	CollatorNarrative []govern.Narrative `json:"collatorNarrative,omitempty"`
 }
@@ -81,7 +87,7 @@ type ShortlistNomination struct {
 	RawNomination string                  `json:"rawNomination"`
 }
 
-// ShortlistReject is a candidate below the cut, with the host's reason.
+// ShortlistReject is a candidate not shortlisted, with the host's reason.
 type ShortlistReject struct {
 	Rank        int                   `json:"rank"`
 	CanonicalID string                `json:"canonicalId"`
@@ -101,18 +107,38 @@ func (o ShortlistOutput) Summary() string {
 			withheld++
 		}
 	}
-	return fmt.Sprintf("shortlist: %d of %d candidate(s) ranked by a host tally of %d ballot(s) (%d panel / %d respondents) — %d definitive, %d WITHHELD; informed preference under shared framing, not consensus [inputs %s]",
-		len(o.Ranked), len(o.Ranked)+len(o.Rejects), o.BallotsCast, o.PanelSize, o.Respondents,
+	kind := "ranked"
+	if o.Conditional != nil {
+		kind = fmt.Sprintf("CONDITIONALLY ranked (%d contested mapping(s))", len(o.Conditional.ContestedMappings))
+	}
+	return fmt.Sprintf("shortlist: %d of %d candidate(s) %s by a host tally of %d ballot(s) (%d panel / %d respondents) — %d definitive, %d WITHHELD; informed preference under shared framing, not consensus [inputs %s]",
+		len(o.Ranked), len(o.Ranked)+len(o.Rejects), kind, o.BallotsCast, o.PanelSize, o.Respondents,
 		len(o.Ranked)-withheld, withheld, shortHash(o.DecisionInputsHash))
 }
 
-// Validate requires at least one ranked candidate and a decision description.
+// Validate requires a decision description and at least one candidate, ranked or rejected. An empty
+// shortlist is valid only when no ballot placed any candidate. A definitive label on any entry of a
+// conditional ranking is refused.
 func (o ShortlistOutput) Validate() error {
 	if len(o.Ranked) == 0 {
-		return fmt.Errorf("shortlist output ranked no candidates")
+		if len(o.Rejects) == 0 {
+			return fmt.Errorf("shortlist output carries no candidates")
+		}
+		for _, r := range o.Rejects {
+			if r.Support > 0 {
+				return fmt.Errorf("shortlist output ranked no candidates although %q was placed on a ballot", r.CanonicalID)
+			}
+		}
 	}
 	if o.Decision == "" {
 		return fmt.Errorf("shortlist output carries no decision rendering — a ballot result must state what it is")
+	}
+	if o.Conditional != nil {
+		for _, e := range o.Ranked {
+			if e.Claim.Label.Definitive() {
+				return fmt.Errorf("shortlist: candidate %q carries the definitive label %q in a conditional ranking", e.CanonicalID, e.Claim.Label)
+			}
+		}
 	}
 	return nil
 }
@@ -135,7 +161,7 @@ func (shortlistBallot) ExplorerSchema() schema.Schema { return schema.BallotSche
 func (shortlistBallot) Criteria(raw schema.RawTask) []govern.Criterion {
 	out := make([]govern.Criterion, 0, len(raw.Criteria))
 	for _, c := range raw.Criteria {
-		if c == "" {
+		if strings.TrimSpace(c) == "" {
 			continue
 		}
 		out = append(out, govern.Criterion{
@@ -200,7 +226,7 @@ type shortlistNominationWire struct {
 func (shortlistCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, error) {
 	wire := make([]shortlistNominationWire, len(noms))
 	for i, n := range noms {
-		wire[i] = shortlistNominationWire{Index: i, Raw: n.Raw, SourceExplorer: n.SourceExplorer}
+		wire[i] = shortlistNominationWire{Index: i, Raw: round.ClipForPrompt(n.Raw), SourceExplorer: n.SourceExplorer}
 	}
 	arr, err := json.Marshal(wire)
 	if err != nil {
@@ -227,7 +253,7 @@ func (shortlistCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, e
 		"- \"proposedDimensions\": array of strings — the distinguishing axes (PROPOSED for the human, NOT " +
 		"decision criteria; the criteria are frozen separately by the host).\n" +
 		"- \"coverageNotes\": string — notes on coverage/gaps across the nominations.\n\n" +
-		"nominations:\n" + string(arr) + "\n", nil
+		round.RenderUntrustedJSON("nominations", arr), nil
 }
 
 // ParseProposal decodes the canonicalizer's output with parseClusterProposal.
@@ -272,9 +298,10 @@ func (shortlistCollator) CollateGoverned(in CollateInput) (ModeOutput, error) {
 		Criteria:              append([]govern.Criterion(nil), in.Decision.Frozen.Inputs.Criteria...),
 		BallotsCast:           in.Decision.Cast,
 		PanelSize:             in.Panel.Selected,
-		Respondents:           in.Panel.Respondents(),
+		Respondents:           in.Panel.WithOutcome(in.Decision.Participation).Respondents(),
 		QuorumMet:             in.Decision.QuorumMet,
 		TieOutcome:            in.Decision.TieOutcome,
+		Conditional:           in.Decision.Conditional,
 	}
 	if in.Governance != nil {
 		out.CollatorNarrative = append([]govern.Narrative(nil), in.Governance.CollatorNarrative...)

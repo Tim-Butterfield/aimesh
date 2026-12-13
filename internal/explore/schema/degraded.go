@@ -11,6 +11,7 @@ package schema
 //     the exact value of the declared key field, which involves no judgment.
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 )
@@ -39,6 +40,11 @@ type DegradedReason string
 const (
 	DegradedCollatorUnavailable DegradedReason = "collator_unavailable_after_fanout"
 	DegradedIdentityHalt        DegradedReason = "identity_halt"
+	// DegradedModelUnavailable: a seat's executor refused the call because it does not offer the
+	// requested model. No other model was run in its place.
+	DegradedModelUnavailable DegradedReason = "model_unavailable"
+	// DegradedTurnTimeout: the run's turn budget ran out after the fan-out.
+	DegradedTurnTimeout DegradedReason = "turn_timeout"
 )
 
 // TypedClaim is one entry of the emergent-space claim index: a single field value exactly as one explorer
@@ -52,11 +58,25 @@ type TypedClaim struct {
 }
 
 // RegisterEntry is one row of a fixed-space degraded register: an exact value of the mode's declared key
-// field and every explorer that reported it, with that explorer's full response.
+// field and every explorer that reported it, with that explorer's full response. KeyType is empty for a
+// string value and otherwise names the value's JSON type (Key is then its JSON encoding) or the shape of an
+// envelope without a value, so values of different types never share a row.
 type RegisterEntry struct {
 	Key       string             `json:"key"`
+	KeyType   string             `json:"keyType,omitempty"`
 	Positions []RegisterPosition `json:"positions"`
 }
+
+// Register key types for a value that is not a string (see RegisterEntry.KeyType).
+const (
+	KeyTypeNumber     = "number"
+	KeyTypeBoolean    = "boolean"
+	KeyTypeObject     = "object"
+	KeyTypeArray      = "array"       // an array nested inside the key field's array
+	KeyTypeNull       = "null"        // the field is present with a JSON null
+	KeyTypeMissing    = "missing"     // the envelope has no such field
+	KeyTypeEmptyArray = "empty_array" // the field is an array with no elements
+)
 
 // RegisterPosition is one explorer's attributed row within a fixed-space register entry.
 type RegisterPosition struct {
@@ -140,36 +160,76 @@ func claimIndex(envelopes []Envelope) []TypedClaim {
 	return out
 }
 
-// hostRegister groups the envelopes by the exact value of keyField, one row per value of a repeated field,
-// with keys in sorted order. An envelope without the field is recorded under the empty key, so none is
-// dropped.
+// hostRegister groups the envelopes by the exact value of keyField and its JSON type, one row per value of
+// a repeated field, sorted by key then type. An envelope whose field is missing, null or an empty array
+// gets a row of that kind under the empty key, so none is dropped.
 func hostRegister(envelopes []Envelope, keyField string) []RegisterEntry {
-	byKey := map[string][]RegisterPosition{}
-	add := func(key string, env Envelope) {
-		byKey[key] = append(byKey[key], RegisterPosition{
+	type rowKey struct{ key, keyType string }
+	byKey := map[rowKey][]RegisterPosition{}
+	add := func(k rowKey, env Envelope) {
+		byKey[k] = append(byKey[k], RegisterPosition{
 			Explorer: env.Identity, EnvelopeRef: EnvelopeRef(1, env.Order), Response: env.Response,
 		})
 	}
 	for _, env := range envelopes {
-		switch v := env.Response[keyField].(type) {
-		case []any:
-			for _, el := range v {
-				add(fmt.Sprintf("%v", el), env)
-			}
-		case nil:
-			add("", env)
+		v, present := env.Response[keyField]
+		switch {
+		case !present:
+			add(rowKey{keyType: KeyTypeMissing}, env)
+		case v == nil:
+			add(rowKey{keyType: KeyTypeNull}, env)
 		default:
-			add(fmt.Sprintf("%v", v), env)
+			if arr, ok := v.([]any); ok {
+				if len(arr) == 0 {
+					add(rowKey{keyType: KeyTypeEmptyArray}, env)
+				}
+				for _, el := range arr {
+					key, keyType := registerKey(el)
+					add(rowKey{key, keyType}, env)
+				}
+				continue
+			}
+			key, keyType := registerKey(v)
+			add(rowKey{key, keyType}, env)
 		}
 	}
-	keys := make([]string, 0, len(byKey))
+	keys := make([]rowKey, 0, len(byKey))
 	for k := range byKey {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].key != keys[j].key {
+			return keys[i].key < keys[j].key
+		}
+		return keys[i].keyType < keys[j].keyType
+	})
 	out := make([]RegisterEntry, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, RegisterEntry{Key: k, Positions: byKey[k]})
+		out = append(out, RegisterEntry{Key: k.key, KeyType: k.keyType, Positions: byKey[k]})
 	}
 	return out
+}
+
+// registerKey returns a register row's key and key type for one value: a string as itself with an empty
+// type, anything else as its JSON encoding with its JSON type.
+func registerKey(v any) (key, keyType string) {
+	switch t := v.(type) {
+	case string:
+		return t, ""
+	case nil:
+		return "", KeyTypeNull
+	case bool:
+		keyType = KeyTypeBoolean
+	case float64, json.Number, int, int64:
+		keyType = KeyTypeNumber
+	case []any:
+		keyType = KeyTypeArray
+	default:
+		keyType = KeyTypeObject
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v), keyType
+	}
+	return string(b), keyType
 }

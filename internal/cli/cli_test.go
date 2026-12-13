@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/Tim-Butterfield/aimesh/internal/agentguide"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // run executes the root CLI and returns (exit, stdout, stderr).
@@ -60,6 +60,69 @@ func TestDomainHelp_ForwardsToTheDomainNotTheRoot(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Every command, shared or in a domain, answers --help and -h with its help on stdout, nothing on
+// stderr and exit 0: asking for help is not a usage error. The domain verbs come from the dispatch
+// tables, so a verb added later is covered without editing this test.
+func TestEveryCommandHelp_GoesToStdoutAndSucceeds(t *testing.T) {
+	var cmds [][]string
+	for _, shared := range []string{"init", "doctor", "clean", "mcp", "agents-md"} {
+		cmds = append(cmds, []string{shared})
+	}
+	for _, d := range []domain{reviewDomain, exploreDomain} {
+		for verb := range d.verbs {
+			cmds = append(cmds, []string{d.noun, verb})
+		}
+	}
+	for _, cmd := range cmds {
+		for _, h := range []string{"--help", "-h"} {
+			args := append(append([]string{}, cmd...), h)
+			code, out, errb := run(t, args...)
+			name := strings.Join(args, " ")
+			if code != int(fault.OK) {
+				t.Errorf("%s: exit = %d, want 0", name, code)
+			}
+			if !strings.Contains(out, "usage") || errb != "" {
+				t.Errorf("%s: help must be on stdout only; stdout=%.80q stderr=%.200q", name, out, errb)
+			}
+		}
+	}
+}
+
+// A domain's own help may advertise only verbs the root dispatches: a usage line naming
+// `aimesh <noun> <verb>` for a verb missing from the dispatch table documents a command that is refused.
+func TestDomainHelp_AdvertisesOnlyDispatchableVerbs(t *testing.T) {
+	for _, d := range []domain{reviewDomain, exploreDomain} {
+		_, out, _ := run(t, d.noun, "--help")
+		prefix := "aimesh " + d.noun + " "
+		for line := range strings.SplitSeq(out, "\n") {
+			rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix)
+			if !ok {
+				continue
+			}
+			verb, _, _ := strings.Cut(rest, " ")
+			if !isVerbWord(verb) { // the title line ("aimesh review —") or a placeholder ("<command>")
+				continue
+			}
+			if _, known := d.verbs[verb]; !known {
+				t.Errorf("%s help advertises %q, which the root does not dispatch: %q", d.noun, prefix+verb, line)
+			}
+		}
+	}
+}
+
+// isVerbWord reports whether s looks like a command verb: lower-case letters and hyphens.
+func isVerbWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && r != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func TestUnknownCommand_NamesWhatWasTyped(t *testing.T) {
@@ -268,6 +331,31 @@ func TestDoctor_JSONRecord(t *testing.T) {
 	}
 }
 
+// A directory `aimesh init` initialized in folder mode is a state root: --require-root passes there,
+// and fails in the same kind of directory before init.
+func TestDoctor_RequireRootAcceptsAFolderModeInit(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if code, _, _ := run(t, "doctor", "--require-root"); code != int(fault.Config) {
+		t.Fatalf("doctor --require-root before init: exit = %d, want %d", code, fault.Config)
+	}
+	if code, _, errb := run(t, "init", "--require-folder"); code != int(fault.OK) {
+		// doctor just found no root, so the directory is not inside a repository.
+		t.Fatalf("init --require-folder outside any repository: exit = %d, stderr %q", code, errb)
+	}
+	code, out, errb := run(t, "doctor", "--require-root", "--json")
+	if code != int(fault.OK) {
+		t.Fatalf("doctor --require-root after a folder-mode init: exit = %d, stderr %q", code, errb)
+	}
+	var rec doctorRecord
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.RootSource != "folder" || !rec.Ready {
+		t.Errorf("record = %+v, want a ready folder root", rec)
+	}
+}
+
 // --- agents-md --------------------------------------------------------------------------------
 
 func TestAgentsMD_ServesTheEmbeddedGuideCleanly(t *testing.T) {
@@ -283,7 +371,7 @@ func TestAgentsMD_ServesTheEmbeddedGuideCleanly(t *testing.T) {
 		t.Errorf("no override is active, so nothing belongs on stderr: %q", errb)
 	}
 	// The guide must carry the rules agents most often get wrong.
-	for _, must := range []string{"Identity is recorded, never acted on", "containment copy", "denylist"} {
+	for _, must := range []string{"only a proven mismatch stops a run", "containment copy", "denylist"} {
 		if !strings.Contains(out, must) {
 			t.Errorf("the embedded guide omits %q", must)
 		}

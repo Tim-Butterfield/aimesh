@@ -95,9 +95,9 @@ func (p ExplorerTaskPayload) Validate() error {
 type FormulationSource string
 
 const (
-	// FormulationFreeMap marks a payload built deterministically from the mode's prompt and schema, with
+	// FormulationFreeSource marks a payload built deterministically from the mode's prompt and schema, with
 	// no collator call.
-	FormulationFreeMap FormulationSource = "formulation-free (map)"
+	FormulationFreeSource FormulationSource = "formulation-free"
 )
 
 // Formulation is the persisted record of how the round-1 payload was formed. CollatorAttempted is always
@@ -141,7 +141,7 @@ func DefaultPrompt(raw RawTask) string {
 	b.WriteString("\nThe JSON object MUST contain EXACTLY these fields — put your FULL answer into them:\n")
 	b.WriteString(RenderSchema(MinimumSchema()))
 	b.WriteString("Where: \"claims\" is your list of key assertions/findings (the substance of your answer, as many as needed); " +
-		"\"evidence\" is the supporting reasoning; \"confidence\" is a number 0..1; " +
+		"\"evidence\" is ALL of your supporting reasoning as ONE string (never a list; separate points with newlines); \"confidence\" is a number 0..1; " +
 		"\"sources\" lists the fields/frameworks/literature you drew on; " +
 		"\"assumptions\" are assumptions you made; \"uncertainties\" are open questions or weak points.\n")
 	return b.String()

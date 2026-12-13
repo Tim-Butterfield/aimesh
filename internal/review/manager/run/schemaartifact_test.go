@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // docs/schema/effective-config.schema.json must describe the artifact that is actually written. A

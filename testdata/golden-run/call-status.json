@@ -9,7 +9,7 @@
   "actualModel": "fake-1",
   "exitCode": 0,
   "verificationStatus": "verified",
-  "identityEvidence": "invocation_tag",
+  "identityEvidence": "envelope",
   "haltClass": null,
   "attempts": 1,
   "completedAt": "<TS>",

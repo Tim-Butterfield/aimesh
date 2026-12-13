@@ -6,8 +6,8 @@ import (
 	"io"
 
 	"github.com/Tim-Butterfield/aimesh/internal/agentguide"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // runAgentsMD prints the agent guide.
@@ -15,8 +15,8 @@ func runAgentsMD(args []string, out, errw io.Writer) int {
 	fs := flag.NewFlagSet("agents-md", flag.ContinueOnError)
 	fs.SetOutput(errw)
 	cliflags.Style(fs, "aimesh agents-md")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.ParseNoOperands(fs, args, out, "aimesh agents-md"); stop {
+		return exit
 	}
 	guide, source, path, err := agentguide.Load()
 	if err != nil {

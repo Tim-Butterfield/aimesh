@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
 )
 
 // TestRunState_CarriesTheCallersTraceContext checks that the caller's W3C trace context reaches the

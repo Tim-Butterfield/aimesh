@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/explore/round"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
 
@@ -170,9 +171,9 @@ func ConfirmationPrompt(res Result, pres Presentation) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("confirmation prompt: presented canonical ID %q is not in the partition", id)
 		}
-		e := entityWire{Position: i, CanonicalID: c.CanonicalID, Name: c.Name, SingleSource: c.SingleSource}
+		e := entityWire{Position: i, CanonicalID: c.CanonicalID, Name: round.ClipForPrompt(c.Name), SingleSource: c.SingleSource}
 		for _, m := range c.Members {
-			e.Members = append(e.Members, memberWire{m.RawNomination, m.SourceExplorer, m.EnvelopeRef})
+			e.Members = append(e.Members, memberWire{round.ClipForPrompt(m.RawNomination), m.SourceExplorer, m.EnvelopeRef})
 		}
 		wire = append(wire, e)
 	}
@@ -199,12 +200,13 @@ func ConfirmationPrompt(res Result, pres Presentation) (string, error) {
 		"wrong_split — the second entity), \"rawNomination\": string (the specific raw text at issue, if any), " +
 		"\"reason\": string (why — required)} ]}\n" +
 		"Use an empty array if you have no challenge: {\"challenges\": []}\n\n" +
-		"provisional entities:\n" + string(b) + "\n", nil
+		round.RenderUntrustedJSON("provisional entities", b), nil
 }
 
-// challengeWire is the confirmation response shape parsed from an explorer's raw output.
+// challengeWire is the confirmation response shape parsed from an explorer's raw output. Challenges is a
+// pointer so a missing or null array is told apart from an explicit empty one.
 type challengeWire struct {
-	Challenges []struct {
+	Challenges *[]struct {
 		Type             string `json:"type"`
 		CanonicalID      string `json:"canonicalId"`
 		OtherCanonicalID string `json:"otherCanonicalId"`
@@ -213,30 +215,45 @@ type challengeWire struct {
 	} `json:"challenges"`
 }
 
+// RejectedChallenge is one challenge from a usable confirmation reply that failed validation, with the
+// reason. It is recorded and never applied.
+type RejectedChallenge struct {
+	Challenge Challenge `json:"challenge"`
+	Reason    string    `json:"reason"`
+}
+
 // ParseChallenges decodes an explorer's confirmation response into challenges attributed to by, which comes
-// from the host rather than the model. It returns an error for the first invalid challenge.
-func ParseChallenges(raw []byte, by schema.ExplorerIdentity, known map[string]bool) ([]Challenge, error) {
+// from the host rather than the model. Each challenge is validated on its own: the valid ones are returned
+// for the host rule and the invalid ones as rejected, so one malformed entry does not discard the others.
+// It returns an error only when the reply is not a JSON object carrying a challenges array; an explicit
+// empty array is a valid reply with no objection.
+func ParseChallenges(raw []byte, by schema.ExplorerIdentity, known map[string]bool) ([]Challenge, []RejectedChallenge, error) {
 	obj, _, xerr := schema.ExtractJSONObject(raw)
 	if xerr != nil {
-		return nil, xerr
+		return nil, nil, xerr
 	}
 	var w challengeWire
 	if err := json.Unmarshal(obj, &w); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]Challenge, 0, len(w.Challenges))
-	for _, c := range w.Challenges {
+	if w.Challenges == nil {
+		return nil, nil, fmt.Errorf("confirmation reply has no \"challenges\" array (an empty array states no objection; a missing or null one states nothing)")
+	}
+	out := make([]Challenge, 0, len(*w.Challenges))
+	var rejected []RejectedChallenge
+	for _, c := range *w.Challenges {
 		ch := Challenge{
 			Type: ChallengeType(strings.TrimSpace(c.Type)), CanonicalID: strings.TrimSpace(c.CanonicalID),
 			OtherCanonicalID: strings.TrimSpace(c.OtherCanonicalID), RawNomination: c.RawNomination,
 			Reason: c.Reason, By: by,
 		}
 		if err := ch.Validate(known); err != nil {
-			return nil, err
+			rejected = append(rejected, RejectedChallenge{Challenge: ch, Reason: err.Error()})
+			continue
 		}
 		out = append(out, ch)
 	}
-	return out, nil
+	return out, rejected, nil
 }
 
 // Resolution actions applied by HostConfirmationRuleVersion.
@@ -244,7 +261,7 @@ const (
 	// ActionSplit means the entity was split into one entity per distinct raw nomination.
 	ActionSplit = "split"
 	// ActionRecordedNoSplitPossible means a wrong_merge targeted identical raw strings; the mapping is
-	// contested.
+	// contested when those strings come from more than one source, and stands when they come from one.
 	ActionRecordedNoSplitPossible = "recorded_no_split_possible"
 	// ActionRecordedNoMerge means a wrong_split was recorded without merging; the mapping is contested.
 	ActionRecordedNoMerge = "recorded_no_merge"
@@ -327,6 +344,29 @@ type Confirmation struct {
 	PriorRevisionHash string             `json:"priorRevisionHash"`
 	Contested         []ContestedMapping `json:"contested"`
 	RuleVersion       string             `json:"ruleVersion"`
+	// Absent lists the panel members that gave no usable confirmation reply, with the reason. Their
+	// silence is counted as no objection, so the record keeps it apart from assent.
+	Absent []Absence `json:"absent,omitempty"`
+	// Rejected lists the challenges in usable replies that failed validation, with the reason. They were
+	// not applied; the valid challenges in the same reply were.
+	Rejected []RejectedChallenge `json:"rejected,omitempty"`
+	// IdentityCaveats lists the panel members whose usable confirmation reply carried identity evidence
+	// weaker than verified. Their challenges were applied; the caveat travels with them.
+	IdentityCaveats []ReplyIdentity `json:"identityCaveats,omitempty"`
+}
+
+// ReplyIdentity is the identity verdict behind one panel member's confirmation reply.
+type ReplyIdentity struct {
+	Explorer         schema.ExplorerIdentity `json:"explorer"`
+	IdentityStatus   schema.IdentityStatus   `json:"identityStatus"`
+	IdentityEvidence schema.IdentityEvidence `json:"identityEvidence,omitempty"`
+	Caveat           string                  `json:"caveat,omitempty"`
+}
+
+// Absence is one panel member that gave no usable confirmation reply.
+type Absence struct {
+	Explorer schema.ExplorerIdentity `json:"explorer"`
+	Reason   string                  `json:"reason"`
 }
 
 // Settled reports whether no mapping remains contested.
@@ -337,10 +377,13 @@ func (c Confirmation) Settled() bool { return len(c.Contested) == 0 }
 //
 // Rule v1:
 //  1. each wrong_merge target is split into one entity per distinct raw nomination; an entity of identical
-//     strings cannot be split and becomes contested;
-//  2. wrong_split is recorded and the mapping becomes contested;
+//     strings cannot be split and becomes contested, unless every string comes from one source;
+//  2. wrong_split is recorded and the mapping becomes contested, once per entity pair;
 //  3. label_bias, missing_item and injected_item are recorded without changing any mapping;
 //  4. merges the dual agreement refused are carried forward as contested mappings.
+//
+// A contested mapping names the revision's entities: a held entity that rule 1 split is replaced by the
+// entities it split into.
 func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmation, error) {
 	if len(prov.Nominations) == 0 {
 		return Confirmation{}, fmt.Errorf("confirm: the provisional result carries no nominations — a confirmation revision must re-partition the exact nominations the provisional partition was computed over")
@@ -358,13 +401,21 @@ func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmati
 		Presentation: pres, Challenges: append([]Challenge(nil), challenges...),
 		PriorRevisionHash: prov.PartitionRevisionHash, RuleVersion: HostConfirmationRuleVersion,
 	}
+	// splitOrder keeps the wrong_merge targets in first-challenge order, so the record is deterministic.
 	splitTargets := map[string]bool{}
+	var splitOrder []string
+	// joinAt indexes the wrong_split mapping for each unordered entity pair, so a repeated or mirrored
+	// challenge joins the existing dispute instead of recording a second one.
+	joinAt := map[[2]string]int{}
 	for _, ch := range challenges {
 		if err := ch.Validate(known); err != nil {
 			return Confirmation{}, err
 		}
 		switch ch.Type {
 		case ChallengeWrongMerge:
+			if !splitTargets[ch.CanonicalID] {
+				splitOrder = append(splitOrder, ch.CanonicalID)
+			}
 			splitTargets[ch.CanonicalID] = true
 		case ChallengeWrongSplit:
 			out.Resolutions = append(out.Resolutions, Resolution{
@@ -372,6 +423,19 @@ func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmati
 				Detail: fmt.Sprintf("rule %s never MERGES on a challenge (a merge asserted by one explorer would manufacture corroboration); %q and %q stay separate and the mapping is CONTESTED — dependent counts are conditional",
 					HostConfirmationRuleVersion, ch.CanonicalID, ch.OtherCanonicalID),
 			})
+			pair := [2]string{ch.CanonicalID, ch.OtherCanonicalID}
+			if pair[1] < pair[0] {
+				pair[0], pair[1] = pair[1], pair[0]
+			}
+			if at, dup := joinAt[pair]; dup {
+				cm := &out.Contested[at]
+				cm.Reason += " | " + ch.Reason
+				if !slices.Contains(cm.RaisedBy, ch.By) {
+					cm.RaisedBy = append(cm.RaisedBy, ch.By)
+				}
+				continue
+			}
+			joinAt[pair] = len(out.Contested)
 			out.Contested = append(out.Contested, joinContested(prov, assign, []string{ch.CanonicalID, ch.OtherCanonicalID},
 				SourceWrongSplitChallenge, ch.Reason, []schema.ExplorerIdentity{ch.By}))
 		case ChallengeLabelBias:
@@ -389,15 +453,25 @@ func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmati
 
 	// Rule 1.
 	next, splitDetail, unsplittable := applySplits(prov, assign, splitTargets)
-	for id := range splitTargets {
+	for _, id := range splitOrder {
 		if unsplittable[id] {
+			cm := separateContested(prov, assign, id, challengeReasons(challenges, ChallengeWrongMerge, id), challengers(challenges, ChallengeWrongMerge, id))
+			// Identical strings from one source have no separating alternative: the only alternative
+			// partition is the held one, so nothing is contested.
+			separates := len(cm.AlternativeEntities) >= 2
+			detail := fmt.Sprintf("entity %q groups only IDENTICAL raw nominations, so there is no mechanical split; the mapping is CONTESTED — dependent counts are conditional", id)
+			if !separates {
+				detail = fmt.Sprintf("entity %q groups only IDENTICAL raw nominations from ONE source, so neither a split nor a separating alternative exists; the objection is recorded and the mapping stands", id)
+			}
 			for _, ch := range challengesFor(challenges, ChallengeWrongMerge, id) {
 				out.Resolutions = append(out.Resolutions, Resolution{
 					Challenge: ch, Action: ActionRecordedNoSplitPossible, RuleVersion: HostConfirmationRuleVersion,
-					Detail: fmt.Sprintf("entity %q groups only IDENTICAL raw nominations, so there is no mechanical split; the mapping is CONTESTED — dependent counts are conditional", id),
+					Detail: detail,
 				})
 			}
-			out.Contested = append(out.Contested, separateContested(prov, assign, id, challengeReasons(challenges, ChallengeWrongMerge, id), challengers(challenges, ChallengeWrongMerge, id)))
+			if separates {
+				out.Contested = append(out.Contested, cm)
+			}
 			continue
 		}
 		for _, ch := range challengesFor(challenges, ChallengeWrongMerge, id) {
@@ -409,19 +483,36 @@ func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmati
 	}
 
 	// Rule 4: the held partition may undercount where the dual agreement refused a merge.
-	if prov.Ledger != nil {
-		for _, cm := range prov.Ledger.Contested() {
-			out.Contested = append(out.Contested, joinContested(prov, assign, cm.SplitInto, SourceDualDisagreement,
-				fmt.Sprintf("canonicalizer %s proposed merging %v as %q; the other did not, so the host rule split them (%s)",
-					cm.ProposedBy.Identity.Model, cm.RawNominations, cm.ProposedName, cm.RuleVersion), nil))
-		}
+	dual, derr := dualContested(prov, assign)
+	if derr != nil {
+		return Confirmation{}, derr
+	}
+	out.Contested = append(out.Contested, dual...)
+
+	// A held entity that rule 1 split no longer exists in the revision, so each contested mapping names the
+	// entities it split into; the claims are computed over the revision.
+	children := splitChildren(assign, next)
+	for i := range out.Contested {
+		out.Contested[i].HeldCanonicalIDs = remapHeld(out.Contested[i].HeldCanonicalIDs, children)
 	}
 
 	// The new revision chains to the provisional ledger's head hash; the provisional ledger is unchanged.
-	revision := prov.Ledger.Revision() + 1
+	// A provisional result without a ledger is revision 1.
+	revision := 2
+	if prov.Ledger != nil {
+		revision = prov.Ledger.Revision() + 1
+	}
+	isChild := map[string]bool{}
+	for _, ids := range children {
+		for _, id := range ids {
+			isChild[id] = true
+		}
+	}
 	led, err := buildLedger(prov.Nominations, next, revision, prov.PartitionRevisionHash, func(r *LedgerRow) {
 		r.DecidedByCall = "host:" + HostConfirmationRuleVersion
-		if len(prov.Canonicalizers) > 0 {
+		// The canonicalizers agreed on an entity the rule kept whole; an entity the rule split out is the
+		// host's grouping, which no canonicalizer proposed.
+		if len(prov.Canonicalizers) > 0 && !isChild[r.CanonicalID] {
 			r.AgreedBy = append([]Attribution(nil), prov.Canonicalizers...)
 		}
 	})
@@ -432,13 +523,71 @@ func Confirm(prov Result, pres Presentation, challenges []Challenge) (Confirmati
 		Clusters:              partitionView(prov.Nominations, next),
 		ProposedDimensions:    prov.ProposedDimensions,
 		CoverageNotes:         prov.CoverageNotes,
+		CoverageNotesBy:       append([]AttributedNotes(nil), prov.CoverageNotesBy...),
 		PartitionRevisionHash: led.RevisionHash(),
 		Ledger:                led,
 		Canonicalizers:        prov.Canonicalizers,
-		AgreementRuleVersion:  HostConfirmationRuleVersion,
-		Nominations:           append([]Nomination(nil), prov.Nominations...),
+		// The agreement rule that combined the proposals stays named; the confirmation rule is RuleVersion.
+		AgreementRuleVersion: prov.AgreementRuleVersion,
+		Nominations:          append([]Nomination(nil), prov.Nominations...),
 	}
 	return out, nil
+}
+
+// DualContested returns the contested mappings for the merges a dual agreement refused in res: the held
+// partition may undercount where one canonicalizer proposed a merge the other did not. It returns nil for a
+// result with no refused merges. Confirm carries the same mappings forward; a run with no confirmation
+// round reads them from here.
+func DualContested(res Result) ([]ContestedMapping, error) {
+	if res.Ledger == nil || len(res.Ledger.Contested()) == 0 {
+		return nil, nil
+	}
+	assign, err := assignmentOf(res)
+	if err != nil {
+		return nil, err
+	}
+	return dualContested(res, assign)
+}
+
+// dualContested builds one join mapping per refused dual merge in prov's ledger.
+func dualContested(prov Result, assign []string) ([]ContestedMapping, error) {
+	if prov.Ledger == nil {
+		return nil, nil
+	}
+	var out []ContestedMapping
+	for _, cm := range prov.Ledger.Contested() {
+		out = append(out, joinContested(prov, assign, cm.SplitInto, SourceDualDisagreement,
+			fmt.Sprintf("canonicalizer %s proposed merging %v as %q; the other did not, so the host rule split them (%s)",
+				cm.ProposedBy.Identity.Model, cm.RawNominations, cm.ProposedName, cm.RuleVersion), nil))
+	}
+	return out, nil
+}
+
+// splitChildren maps each provisional entity that next split to the entities it became, in order.
+func splitChildren(assign []string, next []ProposedCluster) map[string][]string {
+	out := map[string][]string{}
+	for _, c := range next {
+		if len(c.Members) == 0 {
+			continue
+		}
+		if old := assign[c.Members[0]]; old != c.CanonicalID {
+			out[old] = append(out[old], c.CanonicalID)
+		}
+	}
+	return out
+}
+
+// remapHeld replaces each held ID that was split with the IDs it split into.
+func remapHeld(held []string, children map[string][]string) []string {
+	out := make([]string, 0, len(held))
+	for _, id := range held {
+		if ch, ok := children[id]; ok {
+			out = append(out, ch...)
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 // assignmentOf returns the held canonical ID of each nomination in res, matching on raw text and envelope
@@ -472,11 +621,23 @@ func applySplits(prov Result, assign []string, splitTargets map[string]bool) (ne
 	detail, unsplittable = map[string]string{}, map[string]bool{}
 	var order []string
 	members := map[string][]int{}
+	// taken holds every held ID and every child allocated so far, so a child ID never collides with an
+	// entity the canonicalizer named, however that entity's ID is spelled.
+	taken := map[string]bool{}
 	for i, id := range assign {
 		if _, seen := members[id]; !seen {
 			order = append(order, id)
 		}
 		members[id] = append(members[id], i)
+		taken[id] = true
+	}
+	childID := func(parent string, k int) string {
+		id := fmt.Sprintf("%s#s%d", parent, k)
+		for n := 1; taken[id]; n++ {
+			id = fmt.Sprintf("%s#s%d.%d", parent, k, n)
+		}
+		taken[id] = true
+		return id
 	}
 	for _, id := range order {
 		idxs := members[id]
@@ -500,7 +661,7 @@ func applySplits(prov Result, assign []string, splitTargets map[string]bool) (ne
 		}
 		for k, raw := range rawOrder {
 			next = append(next, ProposedCluster{
-				CanonicalID: fmt.Sprintf("%s#s%d", id, k+1),
+				CanonicalID: childID(id, k+1),
 				Name:        raw,
 				Members:     byRaw[raw],
 			})

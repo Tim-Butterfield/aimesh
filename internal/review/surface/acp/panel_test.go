@@ -7,6 +7,7 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
+	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 )
 
@@ -66,6 +67,21 @@ func TestPromptMeta_PanelReachesTheManager(t *testing.T) {
 	}
 }
 
+// _meta.reviewmesh.panel.remediation_worker reaches the Manager as a composed role, and the refusal
+// for one identical to its lead carries the resolver's own reason code.
+func TestPromptMeta_RemediationWorkerReachesTheManager(t *testing.T) {
+	rec := &selectionReviewer{}
+	serve(t, rec,
+		`{"jsonrpc":"2.0","id":1,"method":"review","params":{"workspace":"/ws","mode":"report","_meta":{"reviewmesh":{"panel":`+
+			`{"reviewers":[{"adapter":"fake","model":"m1"}],"author_remediator":{"adapter":"fake","model":"m1"},"remediation_worker":{"adapter":"claude-code","model":"w"}}}}}}`)
+	if got := rec.roles[review.RoleRemediationWorker]; got.Adapter != "claude-code" || got.Model != "w" {
+		t.Errorf("remediation_worker = %+v, want claude-code/w", got)
+	}
+	if ReasonPanelWorkerSameAsLead != config.ReasonRemediationWorkerSameAsLead {
+		t.Error("ACP must refuse an identical worker with the resolver's reason code")
+	}
+}
+
 // Every panel error is invalid params with a machine reason code, before any spend.
 func TestPromptMeta_SelectionFailsClosed(t *testing.T) {
 	seat := `{"adapter":"fake","model":"m1"}`
@@ -80,6 +96,9 @@ func TestPromptMeta_SelectionFailsClosed(t *testing.T) {
 		{"no adjudicator", `{"panel":{"reviewers":[` + seat + `]}}`, ReasonPanelAdjudicatorNeeded},
 		{"role seat effort", `{"panel":{"reviewers":[` + seat + `],"author_remediator":{"adapter":"fake","model":"m1","effort":"high"}}}`, ReasonPanelRoleEffort},
 		{"adapter not launched", `{"panel":{"reviewers":[{"adapter":"codex-cli","model":"x"}],"author_remediator":` + seat + `}}`, ReasonPanelAdapterNotNamed},
+		{"worker identical to the lead", `{"panel":{"reviewers":[` + seat + `],"author_remediator":` + seat + `,"remediation_worker":{"adapter":"fake","model":" m1 "}}}`, ReasonPanelWorkerSameAsLead},
+		{"worker adapter not launched", `{"panel":{"reviewers":[` + seat + `],"author_remediator":` + seat + `,"remediation_worker":{"adapter":"codex-cli","model":"x"}}}`, ReasonPanelAdapterNotNamed},
+		{"worker effort", `{"panel":{"reviewers":[` + seat + `],"author_remediator":` + seat + `,"remediation_worker":{"adapter":"fake","model":"m2","effort":"high"}}}`, ReasonPanelRoleEffort},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

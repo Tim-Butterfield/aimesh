@@ -1,7 +1,7 @@
 // Package pipeline runs an exploration: a blind, parallel explorer fan-out followed by the mode's
 // terminal step (collate, canonicalize, or a host-computed fixed-space result). Model calls go through
-// meshcore/model and identity is classified by meshcore/verify. Model output is untrusted and is only
-// parsed as JSON data.
+// modelcall.Invoke, judged under aimesh's seat policy (package identity); a proven identity mismatch
+// halts the run. Model output is untrusted and is only parsed as JSON data.
 package pipeline
 
 import (
@@ -11,15 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/verify"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/aimesh/internal/termtext"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -29,12 +30,16 @@ import (
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
 
-// Registry maps an adapter name to its meshcore adapter.
-type Registry map[string]model.Adapter
+// Registry maps an adapter name to its modelcall.Adapter.
+type Registry map[string]modelcall.Adapter
 
 // maxDroppedRaw bounds the raw body a Dropped record keeps for --dump-run. FullLen and FullSHA256 still
 // describe the whole stream when it is clipped.
 const maxDroppedRaw = 64 << 10
+
+// minResponding is the fewest explorers that must answer with a position in any round: a one-response
+// panel is not a panel.
+const minResponding = 2
 
 // Dropped records an explorer removed from the panel (failed, timed out or schema-invalid) with its
 // reason and a bounded copy of the body the pipeline tried to parse.
@@ -54,16 +59,32 @@ type Dropped struct {
 	// usually explains why on stderr and writes nothing to stdout, so these carry the real cause.
 	ExitCode      int
 	StderrExcerpt string
+	// IdentityStatus, ServedModel and IdentityEvidence are the judged identity of an explorer whose
+	// call halted the run on a proven identity mismatch; they are empty for every other record.
+	IdentityStatus   schema.IdentityStatus   `json:"identityStatus,omitempty"`
+	ServedModel      string                  `json:"servedModel,omitempty"`
+	IdentityEvidence schema.IdentityEvidence `json:"identityEvidence,omitempty"`
+}
+
+// mismatchRecord is the record of an explorer call that proved a different model served it: the
+// judged identity, the exit code and stderr excerpt, and the body it returned. The run halts on it;
+// the record keeps the evidence on the result.
+func mismatchRecord(c modelcall.Call, r modelcall.Result, ex roster.Explorer, reason string) *Dropped {
+	status, evidence := classify(c, r, ex.Adapter)
+	d := newDrop(ex.Identity(), reason, responseBody(r), nil).withResult(r)
+	d.IdentityStatus, d.ServedModel, d.IdentityEvidence = status, r.Identity.Served(), schema.IdentityEvidence(evidence)
+	return d
 }
 
 // maxStderrExcerpt bounds the adapter stderr excerpt carried in a drop.
 const maxStderrExcerpt = 2 << 10 // 2 KiB
 
 // stderrExcerpt returns the last three non-blank lines of adapter stderr joined into one line and clipped
-// to maxStderrExcerpt. A CLI prints its error last.
+// to maxStderrExcerpt. A CLI prints its error last. Terminal escape codes and redrawn spinner frames
+// are removed first, so they cannot crowd the error out.
 func stderrExcerpt(b []byte) string {
 	var lines []string
-	for ln := range strings.SplitSeq(string(b), "\n") {
+	for ln := range strings.SplitSeq(termtext.Plain(b), "\n") {
 		if s := strings.TrimSpace(ln); s != "" {
 			lines = append(lines, s)
 		}
@@ -83,7 +104,7 @@ func stderrExcerpt(b []byte) string {
 
 // failureContext formats an adapter Result's non-zero exit code and stderr excerpt for a drop reason. It
 // returns "" when the process exited cleanly with empty stderr.
-func failureContext(r model.Result) string {
+func failureContext(r modelcall.Result) string {
 	var parts []string
 	if r.ExitCode != 0 {
 		parts = append(parts, fmt.Sprintf("exit code %d", r.ExitCode))
@@ -98,7 +119,7 @@ func failureContext(r model.Result) string {
 }
 
 // withResult records r's exit code and stderr excerpt on d, appends them to d.Reason, and returns d.
-func (d *Dropped) withResult(r model.Result) *Dropped {
+func (d *Dropped) withResult(r modelcall.Result) *Dropped {
 	d.ExitCode = r.ExitCode
 	d.StderrExcerpt = stderrExcerpt(r.Stderr)
 	d.Reason += failureContext(r)
@@ -135,12 +156,15 @@ func newDrop(id schema.ExplorerIdentity, reason string, raw []byte, repairs []st
 type Result struct {
 	// Mode is the mode this run executed, stamped by the pipeline so the run directory records it even
 	// when the task left the mode to its default.
-	Mode           string `json:"mode,omitempty"`
-	Formulation    schema.Formulation
-	CollatorStatus schema.IdentityStatus
-	CollatorCaveat string
-	Envelopes      []schema.Envelope // explorer envelopes (verified + weak), in stable order
-	Dropped        []Dropped
+	Mode string `json:"mode,omitempty"`
+	// CallTimeoutSeconds is the per-call limit every model call of the run ran under, stamped by the
+	// pipeline from Options.
+	CallTimeoutSeconds int `json:"callTimeoutSeconds,omitempty"`
+	Formulation        schema.Formulation
+	CollatorStatus     schema.IdentityStatus
+	CollatorCaveat     string
+	Envelopes          []schema.Envelope // explorer envelopes (verified + weak), in stable order
+	Dropped            []Dropped
 	// Output is the mode's terminal output (for example schema.CollatorOutput for Map), or nil if the run
 	// halted before it. It marshals as its concrete type.
 	Output mode.ModeOutput
@@ -154,11 +178,18 @@ type Result struct {
 	Confirmation *canon.Confirmation `json:"confirmation,omitempty"`
 	// Preflight holds the identity pre-flight verdicts for the collator and each canonicalizer.
 	Preflight []PreflightRecord `json:"preflight,omitempty"`
+	// IdentityCaveats records each role whose calls named different models when the evidence did not
+	// prove a change of model. A proven change halts the run instead.
+	IdentityCaveats []string `json:"identityCaveats,omitempty"`
 	// Panel is the frozen panel, its counting-policy hash and the participation outcome.
 	Panel govern.Panel `json:"panel"`
 	// Rounds are the executed explorer rounds in order. Rounds[0] is the blind first round, the baseline
 	// for every independence count.
 	Rounds []round.Round `json:"rounds,omitempty"`
+	// HaltedRound is a later round that halted the run after its fan-out (a seat halt or a missed
+	// participation floor), kept with the replies it did collect for inspection. It is never part of
+	// Rounds, so nothing counts, tallies or collates it.
+	HaltedRound *round.Round `json:"haltedRound,omitempty"`
 	// Mediations record, for each later round, the pooled artifact and the digest shown to each explorer.
 	Mediations []round.Mediation `json:"mediations,omitempty"`
 	// Governance is the frozen panel, the emitted claims and the quarantined collator narrative. It is nil
@@ -173,6 +204,9 @@ type Result struct {
 	// Degraded is the fallback artifact built from the blind first-round envelopes when the collator became
 	// unavailable or an identity halt fired.
 	Degraded *schema.DegradedOutput `json:"degraded,omitempty"`
+	// NarrativeUnavailable is the reason a fixed-space run completed without the collator's narrative, or
+	// empty when the narrative was produced. The host-computed result does not depend on it.
+	NarrativeUnavailable string `json:"narrativeUnavailable,omitempty"`
 	// CanonicalizerStatus and CanonicalizerCaveat are the first canonicalizer call's identity verdict.
 	CanonicalizerStatus schema.IdentityStatus `json:"canonicalizerStatus,omitempty"`
 	CanonicalizerCaveat string                `json:"canonicalizerCaveat,omitempty"`
@@ -183,6 +217,9 @@ type Result struct {
 	// CanonicalizerIndependence is IndependenceDistinct or IndependenceSharedModel on the dual path, and
 	// empty otherwise. Every corroboration count depends on it.
 	CanonicalizerIndependence string `json:"canonicalizerIndependence,omitempty"`
+	// CanonicalizerSubstitutions records each time a host-derived canonicalizer-b was replaced because its
+	// provider was unavailable, in order. Empty when no substitution happened.
+	CanonicalizerSubstitutions []CanonicalizerSubstitution `json:"canonicalizerSubstitutions,omitempty"`
 	// SynthesizePrompt, CanonicalizerPrompt, RawSynthesis and RawCanonicalization are captured for
 	// --dump-run only. The raw bodies are kept even when parsing fails.
 	SynthesizePrompt    string `json:"-"`
@@ -195,16 +232,6 @@ type Result struct {
 	LaterRoundPrompts  []string `json:"-"`
 	// Shape is the priced plan of a dry run; nil on a real run.
 	Shape *Shape `json:"shape,omitempty"`
-}
-
-// isolatedWorkDir creates an empty temporary directory for one model call and returns it with a cleanup
-// function. Model CLIs run there rather than in the user's project, so they cannot read the user's tree.
-func isolatedWorkDir() (string, func(), error) {
-	d, err := os.MkdirTemp("", "exploremesh-call-")
-	if err != nil {
-		return "", func() {}, err
-	}
-	return d, func() { _ = os.RemoveAll(d) }, nil
 }
 
 // Run resolves raw's mode from the registry and runs it with RunSpec. It returns a fault error on halt;
@@ -240,6 +267,10 @@ type Options struct {
 	// VerifyReadiness makes a bounded one-token call to each distinct adapter, model and effort before the
 	// identity pre-flight and halts if any fails. A dry run prices these calls without making them.
 	VerifyReadiness bool
+	// CallTimeout is the per-call limit the registry's adapters were built with; 0 means
+	// calltimeout.Default. The adapters enforce it; the pipeline records it on the Result and the Shape and
+	// names it in the drop reason of an explorer whose call ran it out.
+	CallTimeout time.Duration
 }
 
 // RunSpec runs an exploration under an explicit mode contract instead of one resolved from the registry,
@@ -247,6 +278,7 @@ type Options struct {
 func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.RawTask, spec mode.ModeSpec, opts Options, onEvent func(audit.EventLine)) (Result, error) {
 	var res Result
 	res.Mode = spec.Name
+	res.CallTimeoutSeconds = int(opts.EffectiveCallTimeout() / time.Second)
 	if err := raw.Validate(); err != nil {
 		return res, err
 	}
@@ -290,6 +322,17 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
 		return res, herr
 	}
+	// A ballot is cast in the final later round over a ranking-grade confirmed partition, and its tally
+	// reaches the governance record with the corroboration claims; any other combination would tally
+	// votes nothing records.
+	if spec.Ballot != nil {
+		ranked := spec.Canonicalization.Dual || spec.Canonicalization.Confirm
+		if spec.Canonicalizing == nil || !ranked || rounds < 2 {
+			herr := fault.New(fault.Config, fmt.Sprintf("mode %q declares a Ballot contract, which needs a canonicalizing mode with a ranking-grade policy (Dual or Confirm) and at least 2 rounds (the final round is the ballot)", spec.Name))
+			emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+			return res, herr
+		}
+	}
 	// Each mode supplies its own explorer prompt and schema, so the collator never authors the payload it
 	// later collates. A collator-formulated first round is not implemented.
 	if !spec.FormulationFree {
@@ -307,18 +350,33 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 		onEvent: onEvent, ids: newIdentityLedger(), collAdapter: collAdapter, res: &res,
 	}
 
-	// Dry run: every free check has passed and the next step calls a model. shapeOf resolves the
-	// canonicalizer identities, so an underivable dual pair fails here at no cost.
+	// Every free check has passed and the next step calls a model. shapeOf resolves the canonicalizer
+	// identities, so an underivable dual pair or an unregistered canonicalizer fails here at no cost, on a
+	// dry run and before a live run's readiness probes alike.
+	// Readiness probes every identity the run calls, including canonicalizers named only in Options.
+	readyPlan := plan
+	if len(opts.Canonicalizers) > 0 {
+		readyPlan.Canonicalizers = opts.Canonicalizers
+	}
+	probes := 0
+	if opts.VerifyReadiness {
+		probes = len(readinessTargets(reg, readyPlan))
+	}
+	shape, serr := shapeOf(plan, raw, spec, opts, rounds, probes)
+	if serr == nil {
+		// The canonicalizers the run would call must be registered, as its pre-flight checks.
+		for _, c := range shape.Canonicalizers {
+			if _, ok := reg[c.Identity.Adapter]; !ok {
+				serr = fault.New(fault.Config, fmt.Sprintf("canonicalizer adapter %q not registered", c.Identity.Adapter))
+				break
+			}
+		}
+	}
+	if serr != nil {
+		emit(onEvent, "error", "halt", serr.Error(), map[string]any{"haltClass": haltClassOf(serr)})
+		return res, serr
+	}
 	if opts.DryRun {
-		probes := 0
-		if opts.VerifyReadiness {
-			probes = len(readinessTargets(reg, plan))
-		}
-		shape, serr := shapeOf(plan, raw, spec, opts, rounds, probes)
-		if serr != nil {
-			emit(onEvent, "error", "halt", serr.Error(), map[string]any{"haltClass": haltClassOf(serr)})
-			return res, serr
-		}
 		res.Shape = &shape
 		emit(onEvent, "info", "dry_run", fmt.Sprintf("dry run: %d model call(s) priced, none made — stopped before the identity pre-flight, which is this run's first spend", shape.ModelCalls), map[string]any{
 			"mode": shape.Mode, "modelCalls": shape.ModelCalls, "explorers": len(shape.Explorers),
@@ -328,7 +386,7 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 	}
 
 	if opts.VerifyReadiness {
-		if herr := verifyReadiness(ctx, reg, plan, onEvent); herr != nil {
+		if herr := verifyReadiness(ctx, reg, readyPlan, opts.MaxParallel, onEvent); herr != nil {
 			emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
 			return res, herr
 		}
@@ -352,7 +410,7 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 	emit(onEvent, "info", "formulate_start", "formulation-free ("+spec.Name+"): building the app-owned explorer payload (no collator formulate call)", map[string]any{
 		"mode": spec.Name, "formulationFree": true, "explorers": len(plan.Explorers),
 	})
-	res.Formulation = schema.FormulationFree(schema.FormulationFreeMap, spec.Prompt(raw), spec.ExplorerSchema())
+	res.Formulation = schema.FormulationFree(schema.FormulationFreeSource, spec.Prompt(raw), spec.ExplorerSchema())
 	emit(onEvent, "info", "formulate_done", "formulation source: "+string(res.Formulation.Source), map[string]any{
 		"source": string(res.Formulation.Source), "collatorStatus": string(res.CollatorStatus),
 	})
@@ -361,12 +419,11 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 
 	// Blind first round: every explorer gets the same payload. These envelopes are the baseline for every
 	// independence count.
-	envs, drops, halt := run.fanout(1, schema.PhaseExplore, payload, payloadHash)
+	envs, drops, _, halt := run.fanout(1, schema.PhaseExplore, payload, payloadHash)
 	res.Dropped = append(res.Dropped, drops...)
 	res.Envelopes = append(res.Envelopes, envs...)
 	if halt != nil {
-		emit(onEvent, "error", "halt", "explorer identity halt: "+halt.Error(), map[string]any{"haltClass": haltClassOf(halt)})
-		res.Degraded = run.degrade(schema.DegradedIdentityHalt, halt.Error())
+		halt = run.haltAfterFanout("explorer halt", halt, "")
 		return res, halt
 	}
 	res.Rounds = append(res.Rounds, round.NewRound(1, true, payloadHash, res.Envelopes, nil))
@@ -381,20 +438,21 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 		}
 		primary = append(primary, e)
 	}
-	if len(primary) < 2 {
-		herr := fault.New(fault.Config, fmt.Sprintf(
-			"primary synthesis requires >=2 responding explorers, have %d (abstained: %d, dropped: %d) — a one-response panel is not a panel",
-			len(primary), len(abstained), len(res.Dropped)))
-		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		return res, herr
-	}
-	// Technical absences and deliberate abstentions are counted separately.
+	// Technical absences and deliberate abstentions are counted separately, and recorded even when the
+	// round halts below the minimum.
 	res.Panel = pan.WithOutcome(govern.Outcome{
 		Dispatched:           len(plan.Explorers),
 		Eligible:             len(primary),
 		TechnicalAbsence:     len(res.Dropped),
 		DeliberateAbstention: len(abstained),
 	})
+	if len(primary) < minResponding {
+		herr := fault.New(fault.Config, fmt.Sprintf(
+			"primary synthesis requires >=%d responding explorers, have %d (abstained: %d, dropped: %d) — a one-response panel is not a panel",
+			minResponding, len(primary), len(abstained), len(res.Dropped)))
+		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+		return res, herr
+	}
 
 	if spec.Canonicalizing != nil {
 		return run.canonicalizingPath(primary, payloadHash, rounds)
@@ -412,28 +470,34 @@ func RunSpec(ctx context.Context, reg Registry, plan roster.Plan, raw schema.Raw
 		return res, fault.Wrap(fault.Internal, "collator synthesize prompt", err)
 	}
 	res.SynthesizePrompt = sprompt
-	swork, scleanup, swerr := isolatedWorkDir()
-	if swerr != nil {
-		return res, fault.Wrap(fault.Internal, "isolated work dir (synthesize)", swerr)
-	}
-	sres, serr := collAdapter.Invoke(ctx, model.Call{
-		Role: "collator", Phase: schema.PhaseSynthesize,
-		Model: plan.Collator.Model, ModelArg: core.ModelArg(plan.Collator.Model), Effort: plan.Collator.Effort,
-		WorkDir: swork, Prompt: sprompt,
-	})
-	scleanup()
+	scall, sres, serr := invoke(ctx, collAdapter, "collator", schema.PhaseSynthesize, plan.Collator.Model, plan.Collator.Effort, sprompt)
 	res.RawSynthesis = append([]byte(nil), responseBody(sres)...) // captured even when the call or parse fails
-	if serr != nil {
-		herr := fault.Wrap(fault.Internal, "collator synthesize failed (raw explorer responses preserved for re-run)", serr)
+	if errors.Is(serr, modelcall.ErrMismatch) {
+		res.CollatorStatus, _ = classify(scall, sres, plan.Collator.Adapter)
+		herr := mismatchFault("collator", serr)
 		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
-		res.Degraded = run.degrade(schema.DegradedCollatorUnavailable, serr.Error())
+		res.Degraded = run.degrade(schema.DegradedIdentityHalt, herr.Error())
 		return res, herr
 	}
-	// The collator's identity is recorded at this call and never gates the synthesis.
-	cstatus, _ := classify(collAdapter, sres, plan.Collator.Model, plan.Collator.Adapter)
+	if serr != nil {
+		herr := error(fault.Wrap(fault.Internal, "collator synthesize failed (raw explorer responses preserved for re-run)", serr))
+		if errors.Is(serr, modelcall.ErrModelUnavailable) {
+			herr = unavailableFault("collator", serr)
+		}
+		herr = run.haltAfterFanout("", run.cancelledOr(herr), serr.Error())
+		return res, herr
+	}
+	if sres.ExitCode != 0 {
+		herr := exitFault("collator", sres)
+		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
+		res.Degraded = run.degrade(schema.DegradedCollatorUnavailable, herr.Error())
+		return res, herr
+	}
+	// A proven mismatch halted above; any weaker identity is recorded and never gates the synthesis.
+	cstatus, ctier := classify(scall, sres, plan.Collator.Adapter)
 	res.CollatorStatus = cstatus
 	res.CollatorCaveat = collatorIdentityCaveat(cstatus)
-	if herr := run.ids.observe("collator", sres.ActualModel); herr != nil {
+	if herr := observeIdentity(run.ids, &res, "collator", sres.Identity.Served(), ctier); herr != nil {
 		emit(onEvent, "error", "halt", herr.Error(), map[string]any{"haltClass": haltClassOf(herr)})
 		res.Degraded = run.degrade(schema.DegradedIdentityHalt, herr.Error())
 		return res, herr
@@ -508,6 +572,9 @@ type CanonicalizerRecord struct {
 	Identity schema.ExplorerIdentity `json:"identity"`
 	Status   schema.IdentityStatus   `json:"status"`
 	Caveat   string                  `json:"caveat,omitempty"`
+	// Replaced marks a call that failed because its provider was unavailable and whose seat a substitute
+	// then took (see Result.CanonicalizerSubstitutions). It produced no proposal.
+	Replaced bool `json:"replaced,omitempty"`
 	// Raw is the canonicalizer's raw output, kept for capture only.
 	Raw []byte `json:"-"`
 }
@@ -516,11 +583,13 @@ type CanonicalizerRecord struct {
 // CanonicalizingContract. The single path uses one; the dual path uses two.
 type canonicalizerCall struct {
 	contract mode.CanonicalizingContract
-	adapter  model.Adapter
+	adapter  modelcall.Adapter
 	role     string
 	identity roster.Explorer
-	ids      *identityLedger
-	res      *Result
+	// ledgerRole keys the same-identity check for this call (see canonicalizerIdentity.ledgerKey).
+	ledgerRole string
+	ids        *identityLedger
+	res        *Result
 	// primary marks the first canonicalizer, which also sets the Result's single-canonicalizer fields
 	// (CanonicalizerStatus, CanonicalizerCaveat, RawCanonicalization).
 	primary bool
@@ -534,25 +603,28 @@ func (c *canonicalizerCall) Propose(ctx context.Context, noms []canon.Nomination
 		return canon.Proposal{}, fault.Wrap(fault.Internal, "canonicalizer prompt", perr)
 	}
 	c.res.CanonicalizerPrompt = prompt // identical bytes for both canonicalizers (same nominations, same contract)
-	work, cleanup, werr := isolatedWorkDir()
-	if werr != nil {
-		return canon.Proposal{}, fault.Wrap(fault.Internal, "isolated work dir (canonicalize)", werr)
-	}
-	r, ierr := c.adapter.Invoke(ctx, model.Call{
-		Role: c.role, Phase: schema.PhaseCanonicalize,
-		Model: c.identity.Model, ModelArg: core.ModelArg(c.identity.Model), Effort: c.identity.Effort,
-		WorkDir: work, Prompt: prompt,
-	})
-	cleanup()
+	call, r, ierr := invoke(ctx, c.adapter, c.role, schema.PhaseCanonicalize, c.identity.Model, c.identity.Effort, prompt)
 	rec := CanonicalizerRecord{Role: c.role, Identity: c.identity.Identity(), Raw: append([]byte(nil), responseBody(r)...)}
 	if c.primary {
 		c.res.RawCanonicalization = append([]byte(nil), responseBody(r)...) // captured even when the call or parse fails
 	}
+	if errors.Is(ierr, modelcall.ErrMismatch) {
+		rec.Status, _ = classify(call, r, c.identity.Adapter)
+		c.res.CanonicalizerCalls = append(c.res.CanonicalizerCalls, rec)
+		return canon.Proposal{}, mismatchFault(c.role, ierr)
+	}
 	if ierr != nil {
 		c.res.CanonicalizerCalls = append(c.res.CanonicalizerCalls, rec)
+		if errors.Is(ierr, modelcall.ErrModelUnavailable) {
+			return canon.Proposal{}, unavailableFault(c.role, ierr)
+		}
 		return canon.Proposal{}, fault.Wrap(fault.Internal, "canonicalizer call failed (raw explorer nominations preserved)", ierr)
 	}
-	status, _ := classify(c.adapter, r, c.identity.Model, c.identity.Adapter)
+	if r.ExitCode != 0 {
+		c.res.CanonicalizerCalls = append(c.res.CanonicalizerCalls, rec)
+		return canon.Proposal{}, exitFault(c.role, r)
+	}
+	status, tier := classify(call, r, c.identity.Adapter)
 	rec.Status = status
 	if c.primary {
 		c.res.CanonicalizerStatus = status
@@ -562,7 +634,11 @@ func (c *canonicalizerCall) Propose(ctx context.Context, noms []canon.Nomination
 	if c.primary {
 		c.res.CanonicalizerCaveat = caveat
 	}
-	if ierr := c.ids.observe(c.role, r.ActualModel); ierr != nil {
+	ledgerRole := c.ledgerRole
+	if ledgerRole == "" {
+		ledgerRole = c.role
+	}
+	if ierr := observeIdentity(c.ids, c.res, ledgerRole, r.Identity.Served(), tier); ierr != nil {
 		c.res.CanonicalizerCalls = append(c.res.CanonicalizerCalls, rec)
 		return canon.Proposal{}, ierr
 	}
@@ -571,41 +647,62 @@ func (c *canonicalizerCall) Propose(ctx context.Context, noms []canon.Nomination
 	return c.contract.ParseProposal(responseBody(r), noms, c.role+":"+schema.PhaseCanonicalize, c.identity.Identity())
 }
 
-// explorerOutcome is one explorer call's result. Exactly one of env, drop and halt is meaningful;
-// resolvedModel feeds the same-identity check.
+// explorerOutcome is one explorer call's result: an envelope, a drop, or a halt. A halt on a proven
+// identity mismatch also carries a drop recording the judged identity. resolvedModel and tier feed the
+// same-identity check and are set only for a call that completed; sent reports that the call established
+// the prompt reached the executor.
 type explorerOutcome struct {
 	env           schema.Envelope
 	drop          *Dropped
 	halt          error
 	resolvedModel string
+	tier          identity.Tier
+	sent          bool
 }
 
 // runExplorer invokes one explorer with the shared payload, validates the response against the expanded
-// schema, classifies its identity, and returns the outcome. phase is the round's phase label.
-func runExplorer(ctx context.Context, reg Registry, ex roster.Explorer, phase string, payload schema.ExplorerTaskPayload, payloadHash string, order int) (o explorerOutcome) {
+// schema, classifies its identity, and returns the outcome. phase is the round's phase label and callLimit
+// the per-call limit the adapters were built with.
+func runExplorer(ctx context.Context, reg Registry, ex roster.Explorer, phase string, payload schema.ExplorerTaskPayload, payloadHash string, order int, callLimit time.Duration) (o explorerOutcome) {
 	a, ok := reg[ex.Adapter]
 	if !ok {
 		o.drop = newDrop(ex.Identity(), "adapter not registered", nil, nil)
 		return
 	}
-	work, cleanup, werr := isolatedWorkDir()
-	if werr != nil {
-		o.drop = newDrop(ex.Identity(), "isolated work dir: "+werr.Error(), nil, nil)
+	start := time.Now()
+	call, r, err := invoke(ctx, a, "explorer", phase, ex.Model, ex.Effort, payload.FinalPrompt)
+	elapsed := time.Since(start)
+	if errors.Is(err, modelcall.ErrMismatch) {
+		// A proven mismatch halts the run; the explorer is never silently dropped. Its judged identity is
+		// recorded alongside the halt.
+		o.sent = true
+		o.halt = mismatchFault("explorer "+identityString(ex.Identity()), err)
+		o.drop = mismatchRecord(call, r, ex, "identity mismatch: the evidence proves a different model served the call")
 		return
 	}
-	defer cleanup()
-	r, err := a.Invoke(ctx, model.Call{
-		Role: "explorer", Phase: phase,
-		Model: ex.Model, ModelArg: core.ModelArg(ex.Model), Effort: ex.Effort,
-		WorkDir: work, Prompt: payload.FinalPrompt,
-	})
-	o.resolvedModel = r.ActualModel
+	if errors.Is(err, modelcall.ErrModelUnavailable) {
+		// The executor does not offer the requested model; the run halts rather than shrinking the panel.
+		o.halt = unavailableFault("explorer "+identityString(ex.Identity()), err)
+		return
+	}
 	if err != nil {
-		o.drop = newDrop(ex.Identity(), "invoke failed: "+err.Error(), nil, nil).withResult(r)
+		reason := "invoke failed: " + err.Error()
+		if calltimeout.Hit(ctx, err, r, elapsed, callLimit) {
+			reason += callLimitAdvice(callLimit, ex.Effort)
+		}
+		o.drop = newDrop(ex.Identity(), reason, nil, nil).withResult(r)
 		return
 	}
-	// Extract the JSON object (a response may be fenced), then unmarshal and validate it.
+	o.sent = true
+	// A non-zero exit is a refused or failed call (see exitFault), so its output is not an answer.
 	body := responseBody(r)
+	if r.ExitCode != 0 {
+		o.drop = newDrop(ex.Identity(), "adapter exited non-zero", body, nil).withResult(r)
+		return
+	}
+	o.resolvedModel = r.Identity.Served()
+	_, o.tier = classify(call, r, ex.Adapter)
+	// Extract the JSON object (a response may be fenced), then unmarshal and validate it.
 	extracted, repairs, xerr := schema.ExtractJSONObject(body)
 	if xerr != nil {
 		o.drop = newDrop(ex.Identity(), "response is not a JSON object: "+xerr.Error(), body, repairs).withResult(r)
@@ -616,12 +713,17 @@ func runExplorer(ctx context.Context, reg Registry, ex roster.Explorer, phase st
 		o.drop = newDrop(ex.Identity(), "response is not JSON: "+jerr.Error(), body, repairs).withResult(r)
 		return
 	}
-	if verr := schema.ValidateResponse(payload.ExpandedSchema, resp); verr != nil {
-		o.drop = newDrop(ex.Identity(), "schema-invalid response: "+verr.Error(), body, repairs).withResult(r)
-		return
+	// A deliberate abstention ("abstain": true) is accepted without the mode's required fields: the
+	// prompt offers it instead of an answer, and it is excluded from the primary panel downstream.
+	if !schema.IsAbstention(resp) {
+		if verr := schema.ValidateResponse(payload.ExpandedSchema, resp); verr != nil {
+			o.drop = newDrop(ex.Identity(), "schema-invalid response: "+verr.Error(), body, repairs).withResult(r)
+			return
+		}
 	}
-	// Identity is recorded on the envelope and never decides whether the response is used.
-	status, evidence := classify(a, r, ex.Model, ex.Adapter)
+	// A proven mismatch halted above; any weaker identity is recorded on the envelope and never decides
+	// whether the response is used.
+	status, evidence := classify(call, r, ex.Adapter)
 	env := schema.Envelope{
 		ID:               envelopeID(payloadHash, ex.Identity(), order),
 		Identity:         ex.Identity(),
@@ -633,7 +735,7 @@ func runExplorer(ctx context.Context, reg Registry, ex roster.Explorer, phase st
 		RawResponse:      append([]byte(nil), body...),
 		Repairs:          repairs,
 	}
-	env.IdentityCaveat = identityCaveat(status, ex.Model, r.ActualModel)
+	env.IdentityCaveat = identityCaveat(status, ex.Model, r.Identity.Served())
 	o.env = env
 	return
 }
@@ -645,25 +747,52 @@ func identityCaveat(status schema.IdentityStatus, requested, actual string) stri
 	case schema.IdentityVerified:
 		return ""
 	case schema.IdentityMismatch:
-		return fmt.Sprintf("identity mismatch — requested %q, the adapter reported %q; this response is used and attributed as reported", requested, actual)
+		return fmt.Sprintf("identity mismatch — requested %q, the evidence proves %q served the call", requested, actual)
 	case schema.IdentitySelfReported:
 		return fmt.Sprintf("identity self-reported only — the model claimed %q and nothing corroborates it", actual)
+	case schema.IdentityObserved:
+		return fmt.Sprintf("identity observed only — %q was requested as a selector with nothing to check against, and %q served it", requested, actual)
+	case schema.IdentityAmbiguous:
+		return fmt.Sprintf("identity ambiguous — several models produced output for this call (largest: %q), so %q could not be confirmed or ruled out", actual, requested)
+	case schema.IdentityAccepted:
+		return fmt.Sprintf("identity accepted only — the adapter accepted %q but reported nothing about which model served it", requested)
+	case schema.IdentityReported:
+		return fmt.Sprintf("identity reported only — the executor reported %q through a channel not shown to prove which model served it", actual)
 	default:
 		return "identity unknown — the adapter reported no usable model evidence"
 	}
 }
 
-// classify caps r's identity evidence at the adapter's declared ceiling (EvidenceNone if it declares
-// none) and classifies it with meshcore/verify. The cap keeps model output from claiming stronger
-// evidence than the adapter can provide. adapter is the adapter name, used for alias matching.
-func classify(a model.Adapter, r model.Result, requestedModel, adapter string) (schema.IdentityStatus, core.IdentityEvidence) {
-	ceiling := core.EvidenceNone
-	if ev, ok := a.(interface{ Evidence() core.IdentityEvidence }); ok {
-		ceiling = ev.Evidence()
-	}
-	capped := verify.CapEvidence(ceiling, r.Evidence)
-	status, _ := verify.ClassifyIdentity(capped, requestedModel, r.ActualModel, adapter)
-	return schema.IdentityStatus(status), capped
+// classify maps the judged identity of call c onto the recorded status and evidence tier (see package
+// identity). adapter selects the name normalization a self-report is compared under.
+func classify(c modelcall.Call, r modelcall.Result, adapter string) (schema.IdentityStatus, identity.Tier) {
+	return schema.IdentityStatus(identity.StatusOf(r.Identity, c, adapter)), identity.TierOf(r.Identity.Evidence())
+}
+
+// invoke runs one governed call: the model is sent as the roster names it, judged under aimesh's seat
+// policy (identity.Constraint), labelled with the role and phase, in a fresh private directory the
+// adapter creates.
+func invoke(ctx context.Context, a modelcall.Adapter, role, phase, model, effort, prompt string) (modelcall.Call, modelcall.Result, error) {
+	c := identity.Call(a.Name(), model, effort, "", prompt)
+	res, err := modelcall.Invoke(calllabel.With(ctx, role, phase), a, c)
+	return c, res, err
+}
+
+// mismatchFault is the halt for a proven identity mismatch on a governed role: a model fault, which
+// every surface maps to the model exit code.
+func mismatchFault(role string, err error) error {
+	return fault.Wrap(fault.Model, fmt.Sprintf(
+		"model identity mismatch on the %s: the evidence proves a different model served the call", role), err).
+		WithReason("model_identity_mismatch")
+}
+
+// unavailableFault is the halt for a governed role whose executor refused the call before the prompt
+// because it does not offer the requested model: a model fault, which every surface maps to the model
+// exit code. A seat is never run on a different model instead.
+func unavailableFault(role string, err error) *fault.Fault {
+	return fault.Wrap(fault.Model, fmt.Sprintf(
+		"requested model unavailable for the %s: the executor refused the call before the prompt was sent", role), err).
+		WithReason("model_unavailable")
 }
 
 // envelopeIDVersion tags the ID algorithm so a change to it is detectable in recordings.
@@ -689,7 +818,7 @@ func envelopeID(payloadHash string, id schema.ExplorerIdentity, order int) strin
 }
 
 // responseBody returns the content to parse: the adapter's extracted Payload when present, else Stdout.
-func responseBody(r model.Result) []byte {
+func responseBody(r modelcall.Result) []byte {
 	if len(r.Payload) > 0 {
 		return r.Payload
 	}
@@ -706,6 +835,14 @@ func collatorIdentityCaveat(status schema.IdentityStatus) string {
 		return "COLLATOR REPORTED A MISMATCHED MODEL — the synthesis below was produced by a model other than the one configured"
 	case schema.IdentitySelfReported:
 		return "COLLATOR IDENTITY IS SELF-REPORTED ONLY — nothing corroborates which model produced this synthesis"
+	case schema.IdentityObserved:
+		return "COLLATOR IDENTITY IS OBSERVED ONLY — the configured model is a selector with nothing to check the served model against"
+	case schema.IdentityAmbiguous:
+		return "COLLATOR IDENTITY IS AMBIGUOUS — several models produced output for this synthesis, so the configured one could not be confirmed"
+	case schema.IdentityAccepted:
+		return "COLLATOR IDENTITY IS ACCEPTED ONLY — the adapter accepted the configured model but reported nothing about which model produced this synthesis"
+	case schema.IdentityReported:
+		return "COLLATOR IDENTITY IS REPORTED ONLY — the executor's report does not prove which model produced this synthesis"
 	default: // unknown
 		return "COLLATOR IDENTITY IS UNKNOWN — the adapter reported no usable model evidence for this synthesis"
 	}

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // compareArgs is a full `--mode compare` invocation over a declared space (weights omitted unless given).
@@ -181,11 +181,11 @@ func TestExplore_FixedSpaceModes_JSON(t *testing.T) {
 	var res struct {
 		Mode   string `json:"mode"`
 		Output struct {
-			PartitionRevisionHash string           `json:"partitionRevisionHash"`
-			Cells                 []map[string]any `json:"cells"`
-			Pareto                []map[string]any `json:"pareto"`
-			RankingWithheld       string           `json:"rankingWithheld"`
-			Rules                 map[string]any   `json:"rules"`
+			PartitionRevisionHash string            `json:"partitionRevisionHash"`
+			Cells                 []map[string]any  `json:"cells"`
+			Pareto                []map[string]any  `json:"pareto"`
+			RankingWithheld       string            `json:"rankingWithheld"`
+			Rules                 map[string]string `json:"rules"`
 		} `json:"Output"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
@@ -200,7 +200,7 @@ func TestExplore_FixedSpaceModes_JSON(t *testing.T) {
 	if !strings.Contains(res.Output.PartitionRevisionHash, "no entity resolution") {
 		t.Errorf("the machine surface must carry the no-partition STATEMENT, got %q", res.Output.PartitionRevisionHash)
 	}
-	if res.Output.RankingWithheld == "" || res.Output.Rules["paretoRule"] == "" {
+	if res.Output.RankingWithheld == "" || res.Output.Rules["paretoRule"] == "" || res.Output.Rules["rulesVersion"] == "" {
 		t.Errorf("the withheld ranking and the rule versions must be on the machine surface: %+v", res.Output)
 	}
 }

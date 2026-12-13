@@ -18,17 +18,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
 	// Fingerprint is imported so this surface computes finding identity with the same function as the
 	// write path; two implementations could name different findings for one selector.
 	"github.com/Tim-Butterfield/aimesh/internal/review/schema"
 	"github.com/Tim-Butterfield/aimesh/internal/review/version"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // agentProtocolVersion is the ACP protocol version this agent implements (integer, per ACP v1).
@@ -94,11 +95,6 @@ type Server struct {
 	// never a partial result.
 	TurnTimeout time.Duration
 
-	// ValidateHostAdjudication makes every review exercise the author_remediator seat, using a
-	// synthetic adjudication probe when the reviewers yield no findings. It is set only by validation
-	// harnesses; a normal client leaves it false, so no extra model call occurs.
-	ValidateHostAdjudication bool
-
 	// Ceiling is the operator's optional --root set: every path a turn declares must lie inside it.
 	// Empty means no ceiling. Each turn's scope is built from the paths that turn declares.
 	Ceiling []string
@@ -115,10 +111,11 @@ type Server struct {
 	VerifyCommands []string
 	VerifyTimeout  time.Duration
 	VerifyBaseline bool
-	// AllowProtectedPaths admits a workspace under a protected configuration path (.git, .claude,
-	// .vscode, …) and permits writes there. Secrets stay refused. It is a launch setting because
-	// those paths execute code on a later command.
-	AllowProtectedPaths bool
+	// ProtectedWaivers are the operator's per-path protected-write waivers (canonical, from
+	// run.ValidateWaivers): a workspace at or under one may sit inside agent or IDE configuration
+	// (.claude, .vscode, …) and writes there are permitted. Secrets, .git and the state directory stay
+	// refused. It is a launch setting because those paths execute code on a later command.
+	ProtectedWaivers []string
 
 	capMu sync.Mutex // guards Caps (narrowed by host-advertised capabilities at initialize)
 
@@ -225,6 +222,11 @@ type reviewmeshMeta struct {
 	// panel in parallel. It is per turn because the right value depends on the caller's machine and
 	// provider rate limits. Every seat still reviews.
 	MaxParallel int `json:"maxParallel,omitempty"`
+	// CallTimeoutSeconds is the limit for each single model call of the turn; absent, the default. It may
+	// not exceed the agent's --turn-timeout.
+	CallTimeoutSeconds *int `json:"callTimeoutSeconds,omitempty"`
+	// callTimeout is CallTimeoutSeconds once runAndRespond has validated it; 0 means the default.
+	callTimeout time.Duration
 	// DryRun resolves the plan, panel, authority documents and preflight, then stops before the first
 	// model call and returns the run's shape. The turn reports the mode it priced and writes nothing.
 	DryRun bool `json:"dryRun,omitempty"`
@@ -232,6 +234,32 @@ type reviewmeshMeta struct {
 	// dispatches, so a seat blocked on login or folder trust halts the turn before the panel spends.
 	// A dry run prices these calls without making them.
 	VerifyReadiness bool `json:"verifyReadiness,omitempty"`
+	// IncludeHostReview adds the report-only host self-review pass, the CLI's --include-host-review.
+	// A turn that requests patch or apply is refused with run.ReasonHostSelfReviewModeInvalid.
+	IncludeHostReview bool `json:"includeHostReview,omitempty"`
+	// Paths, ChangedSince and ChangedVs narrow which files the turn reviews, as the CLI's --path,
+	// --changed-since and --changed-vs do. Paths are relative to the turn's workspace. See FileScope.
+	Paths        []string `json:"paths,omitempty"`
+	ChangedSince string   `json:"changedSince,omitempty"`
+	ChangedVs    string   `json:"changedVs,omitempty"`
+	// WorkspaceOverrides are the turn's workspace include/exclude overrides, the CLI's `workspace`
+	// configuration section: include re-includes generic build and dependency directories, exclude
+	// narrows. A fromRun turn applies the source run's recorded overrides and refuses different ones.
+	WorkspaceOverrides *workspace.Overrides `json:"workspaceOverrides,omitempty"`
+}
+
+// hasFileScope reports whether the turn names any file-scope selector.
+func (rm reviewmeshMeta) hasFileScope() bool {
+	return rm.Paths != nil || strings.TrimSpace(rm.ChangedSince) != "" || strings.TrimSpace(rm.ChangedVs) != ""
+}
+
+// exclusions normalizes the turn's workspace overrides without consulting the filesystem; the zero
+// value when the turn sets none.
+func (rm reviewmeshMeta) exclusions() (workspace.Overrides, error) {
+	if rm.WorkspaceOverrides == nil {
+		return workspace.Overrides{}, nil
+	}
+	return run.CheckWorkspaceOverrides(*rm.WorkspaceOverrides)
 }
 
 // parseReviewmeshMeta extracts the reviewmesh namespace from an ACP _meta. An unknown field inside
@@ -257,9 +285,23 @@ func parseReviewmeshMeta(raw json.RawMessage) (reviewmeshMeta, error) {
 	return rm, nil
 }
 
-// validateSelection checks the panel's shape before any spend when a turn names one. Whether a
-// panel is required, and whether its adapters were launched, is decided in resolvePanel.
+// overridesRefusal answers a refused workspace override as invalid params carrying its reason code,
+// the same code the CLI and MCP refuse it with.
+func overridesRefusal(id json.RawMessage, err error) *rpcResponse {
+	return errResp(id, codeInvalidParams, "invalid params: _meta.reviewmesh.workspaceOverrides: "+err.Error(),
+		map[string]any{"reasonCode": fault.ReasonOf(err)})
+}
+
+// ReasonMaxParallelInvalid refuses a negative maxParallel, which bounds nothing.
+const ReasonMaxParallelInvalid = "max_parallel_invalid"
+
+// validateSelection checks the panel's shape and parallelism bound before any spend when a turn
+// names them. Whether a panel is required, and whether its adapters were launched, is decided in
+// resolvePanel.
 func (rm reviewmeshMeta) validateSelection() (string, error) {
+	if rm.MaxParallel < 0 {
+		return ReasonMaxParallelInvalid, fmt.Errorf("_meta.reviewmesh.maxParallel must not be negative (got %d) — omit it, or pass 0, to run the whole panel in parallel", rm.MaxParallel)
+	}
 	if rm.Panel == nil {
 		return "", nil
 	}
@@ -315,24 +357,23 @@ func (s *Server) ServeFramed(f Framer) error {
 				s.write(f, s.initialize(req.ID, req.Params))
 			}
 		case "review":
+			// A run-forming request sent as a notification is never run, in any mode: nothing could
+			// receive its runDir, receipt or halt.
+			if notif {
+				continue
+			}
 			// Register the cancel before reading the next message, so a following cancel for this id
 			// finds the run.
 			ctx, cancel := context.WithCancel(baseCtx)
 			key := string(req.ID)
-			if !notif {
-				s.putActive(key, cancel)
-			}
+			s.putActive(key, cancel)
 			wg.Add(1)
-			go func(req rpcRequest, notif bool, ctx context.Context, cancel context.CancelFunc, key string) {
+			go func(req rpcRequest, ctx context.Context, cancel context.CancelFunc, key string) {
 				defer wg.Done()
 				defer cancel()
-				if !notif {
-					defer s.delActive(key)
-				}
-				if resp := s.handleReview(ctx, req, notif, f); resp != nil {
-					s.write(f, resp)
-				}
-			}(req, notif, ctx, cancel, key)
+				defer s.delActive(key)
+				s.write(f, s.handleReview(ctx, req, f))
+			}(req, ctx, cancel, key)
 		case "session/new":
 			if !notif {
 				// Store the host's cwd so a later session/prompt that omits workspace can use it.
@@ -360,38 +401,36 @@ func (s *Server) ServeFramed(f Framer) error {
 		// session/load is not implemented and falls to method-not-found: its contract is to replay a
 		// conversation, which a one-shot reviewer does not have. Reconnect uses session/resume.
 		case "session/prompt":
+			// A run-forming request sent as a notification is never run, in any mode: nothing could
+			// receive its runDir, receipt or halt.
+			if notif {
+				continue
+			}
 			// The session id must come from session/new. The cancel is registered under it so a later
 			// session/cancel reaches the run.
 			var sp sessionPromptParams
 			_ = json.Unmarshal(req.Params, &sp)
 			if sp.SessionID == "" || !s.knownSession(sp.SessionID) {
-				if !notif {
-					s.write(f, errResp(req.ID, codeInvalidParams, "invalid params: unknown or missing sessionId (call session/new first)"))
-				}
+				s.write(f, errResp(req.ID, codeInvalidParams, "invalid params: unknown or missing sessionId (call session/new first)"))
 				continue
 			}
 			ctx, cancel := context.WithCancel(baseCtx)
-			// Register the cancel under the session id even for a notification prompt, so it stays
-			// cancellable. A second prompt for a session with a run in flight is rejected.
+			// A second prompt for a session with a run in flight is rejected.
 			if !s.putSession(sp.SessionID, cancel) {
 				cancel()
-				if !notif {
-					s.write(f, errResp(req.ID, codeInvalidRequest, "session busy: a prompt is already in flight for this session"))
-				}
+				s.write(f, errResp(req.ID, codeInvalidRequest, "session busy: a prompt is already in flight for this session"))
 				continue
 			}
 			wg.Add(1)
-			go func(req rpcRequest, notif bool, ctx context.Context, cancel context.CancelFunc, sid string) {
+			go func(req rpcRequest, ctx context.Context, cancel context.CancelFunc, sid string) {
 				defer wg.Done()
 				defer cancel()
-				resp := s.handleSessionPrompt(ctx, req, notif, f, sid)
+				resp := s.handleSessionPrompt(ctx, req, f, sid)
 				// Release the session slot before writing the response. The response tells the host the turn
 				// is over, and a host that sends its next turn immediately must not see "session busy".
 				s.delSession(sid)
-				if resp != nil {
-					s.write(f, resp)
-				}
-			}(req, notif, ctx, cancel, sp.SessionID)
+				s.write(f, resp)
+			}(req, ctx, cancel, sp.SessionID)
 		case "session/cancel":
 			s.handleSessionCancel(f, req, notif)
 		case "cancel", "$/cancelRequest":
@@ -549,8 +588,8 @@ type sessionPromptParams struct {
 	FromRun string `json:"fromRun,omitempty"`
 	// Select names, by host-computed fingerprint, which accepted findings a write turn applies.
 	//
-	// It must stay declared: json.Unmarshal drops unknown fields, so an undeclared select would
-	// silently widen the write to every accepted finding.
+	// The params decode refuses unknown fields (see decodeParams), so a mistyped select is refused
+	// rather than widening the write to every accepted finding.
 	//
 	// With fromRun it narrows the decision set that run recorded, so a fingerprint from the report
 	// turn names the same finding. Without fromRun (a patch turn deciding for itself) it narrows that
@@ -627,97 +666,79 @@ type promptPermissions struct {
 	AllowPatch *bool `json:"allowPatch"`
 }
 
-// materializeInline writes host-provided content to a new temp workspace and returns its path.
-// Each path must be workspace-relative and not excluded; on any violation the temp directory is
-// removed and an error returned. The caller removes the directory when done.
-func materializeInline(files map[string]string) (string, error) {
-	if len(files) == 0 {
-		return "", fmt.Errorf("inlineWorkspace is empty")
-	}
-	dir, err := os.MkdirTemp("", "reviewmesh-acp-inline-*")
-	if err != nil {
-		return "", err
-	}
-	for rel, content := range files {
-		clean := filepath.Clean(rel)
-		// SafeRel is the shared path-safety check used by workspace access too.
-		if !workspace.SafeRel(rel) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("unsafe path %q", rel)
-		}
-		if workspace.IsExcluded(clean) {
-			os.RemoveAll(dir)
-			return "", fmt.Errorf("excluded path %q", rel)
-		}
-		dst := filepath.Join(dir, clean)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			os.RemoveAll(dir)
-			return "", err
-		}
-		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
-			os.RemoveAll(dir)
-			return "", err
-		}
-	}
-	return dir, nil
+// materializeInline writes host-provided content to a new temp workspace, within the inline bounds
+// MCP enforces, and returns its path. The caller removes the directory when done.
+func materializeInline(files map[string]string, exclusions workspace.Overrides) (string, error) {
+	return MaterializeInline(files, "reviewmesh-acp-inline-*", exclusions)
 }
 
-func (s *Server) handleReview(ctx context.Context, req rpcRequest, notif bool, f Framer) *rpcResponse {
+// decodeParams strictly decodes a run-forming request's params, so a mistyped field is refused rather
+// than dropped: a dropped `select` would widen a write to every accepted finding, a dropped
+// `permissions` would discard a host denial, and a dropped `inlineWorkspace` would review the session
+// cwd instead. The params types declare every field the ACP v1 request defines (sessionId, prompt,
+// _meta) beside reviewmesh's own; _meta stays the open extension point.
+func decodeParams(raw json.RawMessage, into any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("params carry trailing data after the object")
+	}
+	return nil
+}
+
+func (s *Server) handleReview(ctx context.Context, req rpcRequest, f Framer) *rpcResponse {
 	var p reviewParams
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			if notif {
-				return nil
-			}
+		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, codeInvalidParams, "invalid params: "+err.Error())
 		}
 	}
 	rm, aerr := parseReviewmeshMeta(p.Meta)
 	if aerr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+aerr.Error(),
 			map[string]any{"reasonCode": authority.ReasonDocInvalid})
 	}
 	// The compatibility review method accepts the same selection meta as session/prompt.
 	if reason, serr := rm.validateSelection(); serr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+serr.Error(), map[string]any{"reasonCode": reason})
 	}
 	// The compatibility review method has no session: no session updates and no per-request
 	// permission cap.
-	return s.runAndRespond(ctx, req, notif, p.Workspace, false, p.Mode, "", "", rm,
+	return s.runAndRespond(ctx, req, p.Workspace, false, p.Mode, "", "", rm,
 		writeTurn{FromRun: p.FromRun, Select: p.Select}, f)
 }
 
-func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif bool, f Framer, sessionID string) *rpcResponse {
+func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, f Framer, sessionID string) *rpcResponse {
 	var p sessionPromptParams
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			if notif {
-				return nil
-			}
+		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, codeInvalidParams, "invalid params: "+err.Error())
 		}
 	}
+	// The meta is parsed before any inline content is materialized, because the turn's workspace
+	// overrides decide which inline entries are excluded.
+	rm, aerr := parseReviewmeshMeta(p.Meta)
+	if aerr != nil {
+		return errResp(req.ID, codeInvalidParams, "invalid params: "+aerr.Error(),
+			map[string]any{"reasonCode": authority.ReasonDocInvalid})
+	}
 	// Inline content is materialized to a temp workspace and reviewed by path. ownedWorkspace marks
-	// that this process created the directory, so it consumes no declared scope.
+	// that this process created the directory, so it consumes no declared scope. Presence, not size,
+	// selects this branch: an explicit empty map is refused rather than falling back to the session cwd.
 	ownedWorkspace := false
-	if len(p.InlineWorkspace) > 0 {
+	if p.InlineWorkspace != nil {
 		if p.Workspace != "" {
-			if notif {
-				return nil
-			}
 			return errResp(req.ID, codeInvalidParams, "provide either workspace or inlineWorkspace, not both")
 		}
-		dir, err := materializeInline(p.InlineWorkspace)
+		exclusions, xerr := rm.exclusions()
+		if xerr != nil {
+			return overridesRefusal(req.ID, xerr)
+		}
+		dir, err := materializeInline(p.InlineWorkspace, exclusions)
 		if err != nil {
-			if notif {
-				return nil
-			}
 			return errResp(req.ID, codeInvalidParams, "invalid inlineWorkspace: "+err.Error())
 		}
 		defer os.RemoveAll(dir)
@@ -744,22 +765,11 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 			permCeiling = review.ModeReport
 		}
 	}
-	rm, aerr := parseReviewmeshMeta(p.Meta)
-	if aerr != nil {
-		if notif {
-			return nil
-		}
-		return errResp(req.ID, codeInvalidParams, "invalid params: "+aerr.Error(),
-			map[string]any{"reasonCode": authority.ReasonDocInvalid})
-	}
 	// Validate the selection before the run, so a bad panel costs no spend.
 	if reason, serr := rm.validateSelection(); serr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+serr.Error(), map[string]any{"reasonCode": reason})
 	}
-	return s.runAndRespond(ctx, req, notif, p.Workspace, ownedWorkspace, p.Mode, sessionID, permCeiling, rm,
+	return s.runAndRespond(ctx, req, p.Workspace, ownedWorkspace, p.Mode, sessionID, permCeiling, rm,
 		writeTurn{FromRun: p.FromRun, Select: p.Select}, f)
 }
 
@@ -769,21 +779,15 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 //
 // ownedWorkspace marks a workspace this process created (a materialized inlineWorkspace); it
 // consumes no declared scope.
-func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, workspace string, ownedWorkspace bool, mode, sessionID string, ceilingCap review.Mode, sel reviewmeshMeta, wt writeTurn, f Framer) *rpcResponse {
+func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, workspace string, ownedWorkspace bool, mode, sessionID string, ceilingCap review.Mode, sel reviewmeshMeta, wt writeTurn, f Framer) *rpcResponse {
 	authDocs := sel.Authority
 	if workspace == "" {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: workspace is required")
 	}
 	// Build the turn's scope before any spend: its workspace and extra roots are the only
 	// directories it may read. The read denylist still applies inside them.
 	turn, scopeReason, serr := s.turnScope(workspace, ownedWorkspace, sel.Roots)
 	if serr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+serr.Error()+scopeHint(scopeReason),
 			map[string]any{"reasonCode": scopeReason})
 	}
@@ -801,29 +805,27 @@ func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, 
 		requested = review.ModeReport
 	} else if _, ok := acpModeRank[requested]; !ok {
 		// The resolver does not validate modes, so an unknown mode is rejected here.
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid mode: "+string(requested), map[string]any{"mode": string(requested)})
 	}
 	// An apply turn without --allow-writes is refused rather than degraded, so the host learns that
 	// aimesh will not write and that a patch turn supplies the diff.
 	if requested == review.ModeApply && !s.AllowWrites {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams,
 			"invalid params: this agent was launched without --allow-writes, so aimesh does not change project content and `mode: \"apply\"` is refused. Send `mode: \"patch\"` to receive the complete diff and apply it yourself.",
 			map[string]any{"reasonCode": ReasonWritesNotGranted, "requestedMode": string(requested)})
+	}
+	// The host self-review is report-only. Like the CLI, the refusal is keyed on the requested mode, so a
+	// patch or apply turn is refused even when the ceiling degrades it; a fromRun turn is refused here too.
+	if sel.IncludeHostReview && requested != review.ModeReport {
+		return errResp(req.ID, codeInvalidParams,
+			fmt.Sprintf("invalid params: `_meta.reviewmesh.includeHostReview` is only valid in report mode, and this turn requests mode %q. Send it on a `report` turn, or drop it.", requested),
+			map[string]any{"reasonCode": run.ReasonHostSelfReviewModeInvalid, "requestedMode": string(requested)})
 	}
 	effective := minMode(requested, ceiling)
 	degradeReason := ""
 	if effective != requested {
 		degradeReason = fmt.Sprintf("requested mode %q exceeds the effective ceiling %q (host capability, per-request permission)", requested, ceiling)
 		if !s.DegradeWhenModeUnavailable {
-			if notif {
-				return nil
-			}
 			// hostCeiling keeps its wire name but carries the effective ceiling.
 			return errResp(req.ID, codeInvalidParams, "mode unavailable: "+degradeReason, map[string]any{
 				"requestedMode": string(requested), "hostCeiling": string(ceiling),
@@ -838,50 +840,77 @@ func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, 
 	// Check the two-phase write rule on the effective mode, before any work. A turn already degraded
 	// below apply writes nothing and needs no handle.
 	if msg, data, ok := requireRunHandle(effective, wt.FromRun, wt.Select); !ok {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+msg, data)
 	}
 	// Validate and resolve authority documents before any spend, so a malformed document, a
 	// scope-denied path, a broken hash pin or an oversized document is an invalid-params error with a
 	// reason code rather than a halt after models ran. The manager resolves them again for the run.
 	if verr := authority.Validate(authDocs, effective); verr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid authority: "+verr.Error(),
 			map[string]any{"reasonCode": fault.ReasonOf(verr)})
+	}
+	// An out-of-range call limit, or one the turn budget would cut off, is refused rather than clamped, as
+	// the CLI and MCP refuse it. It governs a fromRun turn's remediator calls too.
+	ct, cerr := calltimeout.CheckSeconds(sel.CallTimeoutSeconds, s.turnBudget(), "callTimeoutSeconds")
+	if cerr != nil {
+		return errResp(req.ID, codeInvalidParams, "invalid params: _meta.reviewmesh."+cerr.Error())
+	}
+	sel.callTimeout = ct
+	// The workspace overrides' form is checked before any work; a review turn also checks that each
+	// entry exists below, and a fromRun turn reconciles them with the source run's.
+	exclusions, xerr := sel.exclusions()
+	if xerr != nil {
+		return overridesRefusal(req.ID, xerr)
 	}
 	// A write turn carrying fromRun applies the decision set that run recorded and reviews nothing.
 	// It is keyed on the effective mode: a turn degraded to report runs the read-only cycle, its
 	// fromRun is inert, and the response reports the degraded mode.
 	if strings.TrimSpace(wt.FromRun) != "" && (effective == review.ModePatch || effective == review.ModeApply) {
-		return s.fromRunWrite(ctx, req, notif, workspace, ownedWorkspace, effective, requested,
+		return s.fromRunWrite(ctx, req, workspace, ownedWorkspace, effective, requested,
 			degradeReason, sessionID, sel, wt, turn, f)
+	}
+	// A relative authority path is refused before anything is read: this agent shares no working
+	// directory with its host. A fromRun turn above refuses authority by name instead.
+	if perr := CheckAuthorityPaths(authDocs); perr != nil {
+		return errResp(req.ID, codeInvalidParams, "invalid authority: "+perr.Error(),
+			map[string]any{"reasonCode": fault.ReasonOf(perr)})
 	}
 	// A review turn composes its own panel, resolved before any authority document is read.
 	reviewers, roles, panelReason, perr := s.resolvePanel(sel.Panel)
 	if perr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid params: "+perr.Error(), map[string]any{"reasonCode": panelReason})
 	}
 	// Authority paths are request paths, so they must lie inside this turn's scope.
 	if _, rerr := authority.Resolve(authority.Input{Docs: authDocs, Mode: effective, Workspace: workspace, Trust: turn}); rerr != nil {
-		if notif {
-			return nil
-		}
 		return errResp(req.ID, codeInvalidParams, "invalid authority: "+rerr.Error(),
 			map[string]any{"reasonCode": fault.ReasonOf(rerr)})
+	}
+	// File-scope selectors are judged against this turn's scope before any spend; the run layer then
+	// resolves them exactly as it does for the CLI.
+	fileScope, fserr := FileScope(sel.Paths, sel.ChangedSince, sel.ChangedVs, workspace, turn, ownedWorkspace)
+	if fserr != nil {
+		return errResp(req.ID, codeInvalidParams, "invalid scope: "+fserr.Error(),
+			map[string]any{"reasonCode": fault.ReasonOf(fserr)})
+	}
+	// Each override entry must exist under the workspace; the manager checks again at run start.
+	overrides := sel.WorkspaceOverrides
+	if overrides != nil {
+		if _, verr := run.ValidateWorkspaceOverrides(workspace, exclusions); verr != nil {
+			return overridesRefusal(req.ID, verr)
+		}
+		overrides = &exclusions
 	}
 	// The request carries the scope this surface checked, so the manager resolves authority against
 	// the same roots. Composed seats pass their model identifiers to adapters verbatim.
 	rq := run.Request{Workspace: workspace, Mode: effective, Surface: "acp", Authority: authDocs,
+		Scope:         fileScope,
 		ReviewerPanel: reviewers, ComposedRoles: roles, MaxParallel: sel.MaxParallel,
-		DryRun:          sel.DryRun,
-		VerifyReadiness: sel.VerifyReadiness,
+		CallTimeout:       sel.callTimeout,
+		DryRun:            sel.DryRun,
+		VerifyReadiness:   sel.VerifyReadiness,
+		IncludeHostReview: sel.IncludeHostReview,
+		// From the turn: the workspace overrides, normalized; nil when the turn sets none.
+		WorkspaceOverrides: overrides,
 		// The selection passes unexamined to the governed write path, so select is one rule on every
 		// surface.
 		Select: wt.Select,
@@ -890,11 +919,11 @@ func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, 
 		WorkspaceEphemeral: ownedWorkspace,
 		// Bounded execution and containment waivers come from the operator's launch flags, never from
 		// the prompt.
-		VerifyCommands:      s.VerifyCommands,
-		VerifyTimeout:       s.VerifyTimeout,
-		VerifyBaseline:      s.VerifyBaseline,
-		AllowProtectedPaths: s.AllowProtectedPaths,
-		TrustedRoots:        turn.Roots(), ValidateHostAdjudication: s.ValidateHostAdjudication}
+		VerifyCommands:   s.VerifyCommands,
+		VerifyTimeout:    s.VerifyTimeout,
+		VerifyBaseline:   s.VerifyBaseline,
+		ProtectedWaivers: s.ProtectedWaivers,
+		TrustedRoots:     turn.Roots()}
 	if sessionID != "" {
 		// Forward manager events as session/update notifications while the run context is live, so
 		// nothing is emitted after cancellation or the final response.
@@ -913,9 +942,6 @@ func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, 
 	runCtx, runCancel := context.WithTimeout(ctx, s.turnBudget())
 	defer runCancel()
 	out, err := s.Manager.RunContext(runCtx, rq)
-	if notif {
-		return nil // notification: ran for side effects, no response
-	}
 	// session/prompt returns an ACP v1 PromptResponse; the compatibility review method keeps the flat
 	// reviewmesh shape.
 	isSession := sessionID != ""
@@ -1000,7 +1026,10 @@ func (s *Server) runAndRespond(ctx context.Context, req rpcRequest, notif bool, 
 		rm["shape"] = out.Shape
 	}
 	if out.Mode == review.ModePatch || out.Mode == review.ModeApply {
-		rm["patchArtifact"] = out.RunDir + "/patches/changes.patch"
+		// Each write window that changed something recorded its own patch, named by its receipt.
+		if paths := patchPaths(out.RunDir, out.PatchArtifacts...); len(paths) > 0 {
+			rm["patchArtifacts"] = paths
+		}
 		// Every write turn reports its outcome and counts. applied sits beside refused because a partial
 		// refusal sets stopReason to refusal, which alone could read as nothing written.
 		rm["outcome"] = review.ApplyOutcome(out.Applied, len(out.Refusals))

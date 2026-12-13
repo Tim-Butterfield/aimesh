@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // These tests cover collecting a patch remediation's diff over MCP. The receipt names and hashes the
@@ -240,7 +240,7 @@ func TestResourcesCapabilityIsDeclared(t *testing.T) {
 	cr, sw := io.Pipe()
 	done := make(chan struct{})
 	go func() { _ = s.Serve(sr, sw); close(done) }()
-	t.Cleanup(func() { _ = cw.Close(); <-done; _ = sw.Close() })
+	t.Cleanup(func() { _ = cw.Close(); _ = cr.Close(); <-done; _ = sw.Close() })
 	c := &client{f: proto.NewFramer(proto.FramingNewline, cr, cw)}
 	resp, _ := c.call(t, "initialize", map[string]any{
 		"protocolVersion": proto.LatestProtocolVersion,

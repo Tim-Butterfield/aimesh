@@ -4,10 +4,10 @@ import (
 	"io"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // userSharedPath is the current user-scope shared adapters.yaml path (AIMESH_HOME-anchored). Adapter
@@ -39,7 +39,7 @@ func mutMgr(t *testing.T) *Manager {
 	t.Helper()
 	t.Setenv("AIMESH_HOME", t.TempDir())
 	return &Manager{
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid),
 			"codex-cli": fake.New(fake.Valid), "agy-cli": fake.New(fake.Valid),
 			"devin-cli": fake.New(fake.Valid), "ollama": fake.New(fake.Valid),
@@ -69,5 +69,25 @@ func TestIsFakeOnlyProfile(t *testing.T) {
 	}
 	if m.IsFakeOnlyProfile("does-not-exist") {
 		t.Error("a missing profile is not fake-only")
+	}
+}
+
+// TestProfileViews_ReviewerSeatsCount: a profile whose fake author sits beside real `reviewers` seats
+// makes real model calls, and its seats block removing the adapter they name.
+func TestProfileViews_ReviewerSeatsCount(t *testing.T) {
+	m := mutMgr(t)
+	m.Cfg.Profiles["seated"] = config.Profile{
+		Lanes:     map[string]config.Lane{"author_remediator": {Execution: "host", Adapter: "fake", Model: "fake-model"}},
+		Reviewers: []config.Lane{{Execution: "adapter", Adapter: "fake", Model: "fake-model"}, {Execution: "adapter", Adapter: "some-acp", Model: "m"}},
+	}
+	if m.IsFakeOnlyProfile("seated") {
+		t.Error("a profile with a real reviewer seat was reported fake-only")
+	}
+	if got := m.acpBlockedBy(m.Cfg.Profiles["seated"]); len(got) != 1 || got[0] != "reviewer-2=some-acp" {
+		t.Errorf("acpBlockedBy = %v, want [reviewer-2=some-acp]", got)
+	}
+	uses := m.adapterUsage()["some-acp"]
+	if len(uses) != 1 || uses[0].Profile != "seated" || uses[0].Role != "reviewer-2" {
+		t.Errorf("adapterUsage[some-acp] = %+v, want the seated profile's reviewer-2 seat", uses)
 	}
 }

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -51,13 +51,26 @@ func (p panelPick) echo(out *pipeline.Result) map[string]any {
 		"selected":   p.selected,
 		"configured": p.configured,
 	}
+	// Once canonicalization ran, the executed canonicalizers are the ones that proposed; before then, or
+	// when it never ran, they are the requested seats.
 	exec["canonicalizers"] = canonSeats(p.plan.Canonicalizers)
+	if out != nil {
+		if seats := runview.ProposingCanonicalizers(*out); seats != nil {
+			exec["canonicalizers"] = seats
+		}
+	}
 	exec["canonicalizerSource"] = canonicalizerSourceOf(p, out)
 	if out != nil && out.CanonicalizerIndependence != "" {
 		exec["canonicalizerIndependence"] = out.CanonicalizerIndependence
 	}
 	if out != nil {
+		if subs := runview.CanonicalizerSubstitutions(*out); subs != nil {
+			exec["canonicalizerSubstitutions"] = subs
+		}
+	}
+	if out != nil {
 		exec["dropped"] = len(out.Dropped)
+		exec["droppedExplorers"] = runview.DroppedSeats(*out)
 	}
 	return map[string]any{"requested": req, "executed": exec}
 }
@@ -116,32 +129,8 @@ func governanceBlock(out pipeline.Result) map[string]any {
 	return gov
 }
 
-// identityCaveatMaps converts runview.IdentityCaveats to maps. The slice is never nil; empty means every
-// seat was verified.
-func identityCaveatMaps(out pipeline.Result) []map[string]any {
-	caveats := runview.IdentityCaveats(out)
-	res := make([]map[string]any, 0, len(caveats))
-	for _, c := range caveats {
-		m := map[string]any{"role": c.Role, "identityStatus": c.Status}
-		if c.Adapter != "" {
-			m["adapter"] = c.Adapter
-		}
-		if c.Model != "" {
-			m["model"] = c.Model
-		}
-		if c.Effort != "" {
-			m["effort"] = c.Effort
-		}
-		if c.Evidence != "" {
-			m["identityEvidence"] = c.Evidence
-		}
-		if c.Caveat != "" {
-			m["caveat"] = c.Caveat
-		}
-		res = append(res, m)
-	}
-	return res
-}
+// identityCaveatMaps is runview.CaveatMaps: every weak seat, with its round and phase.
+func identityCaveatMaps(out pipeline.Result) []map[string]any { return runview.CaveatMaps(out) }
 
 // completeResult builds the terminal payload for a run that finished cleanly.
 func completeResult(rec *record, raw schema.RawTask, pick panelPick, out pipeline.Result, capturedID string) (map[string]any, string) {
@@ -160,6 +149,9 @@ func completeResult(rec *record, raw schema.RawTask, pick panelPick, out pipelin
 	}
 	if detail := runview.ModeDetail(out); detail != nil {
 		structured["result"] = detail
+	}
+	if reason := runview.NarrativeUnavailable(out); reason != "" {
+		structured["narrativeUnavailable"] = reason
 	}
 	// A dry run is flagged explicitly so it is not mistaken for a run that found nothing.
 	if out.Shape != nil {
@@ -187,6 +179,9 @@ func renderShape(rec *record, sh pipeline.Shape) string {
 	fmt.Fprintf(&b, "The round-1 prompt is %d bytes, identical for every explorer (payload sha256 %s); it is in structuredContent.shape.payload.\n",
 		sh.Payload.PromptBytes, sh.Payload.PayloadHash)
 	b.WriteString("The count is exact rather than a range: an exploration's round count is fixed by its mode contract. Only a halt makes it fewer.\n")
+	if sh.MaxSubstitutionCalls > 0 {
+		fmt.Fprintf(&b, "Up to %d more call(s) if the host-derived canonicalizer-b is unavailable: each fallback explorer tried costs a pre-flight and a canonicalize call (maxSubstitutionCalls).\n", sh.MaxSubstitutionCalls)
+	}
 	b.WriteString("The identity pre-flight was NOT run — it is a real call per governed role. Nothing here says the collator answered.")
 	return b.String()
 }
@@ -214,10 +209,17 @@ func haltResult(rec *record, pick panelPick, raw schema.RawTask, out pipeline.Re
 		structured["haltClass"] = "cancelled"
 		structured["reasonCode"] = "run_cancelled"
 	}
+	degraded := runview.Degraded(out)
+	if degraded != nil {
+		structured["degraded"] = degraded
+	}
 	text := fmt.Sprintf("Exploration %s (run %s): %s [haltClass=%v reasonCode=%v exitCode=%v]",
-		state, rec.ID, err.Error(), structured["haltClass"], structured["reasonCode"], structured["exitCode"])
+		state, rec.ID, runview.RedactPaths(err.Error()), structured["haltClass"], structured["reasonCode"], structured["exitCode"])
 	if n := len(out.Dropped); n > 0 {
 		text += fmt.Sprintf("\n%d explorer(s) were dropped; see failure.dropped for each reason.", n)
+	}
+	if degraded != nil {
+		text += "\nA DEGRADED artifact of what was gathered before the halt is in structuredContent.degraded; it is not a result."
 	}
 	return structured, text
 }
@@ -235,14 +237,8 @@ func refusalResult(runID string, err error) (map[string]any, string) {
 	return structured, err.Error()
 }
 
-// reasonOf returns err's reason code, or "unclassified" when there is none. The output schema requires a
-// non-empty reasonCode. It matches the review MCP surface's reasonOf.
-func reasonOf(err error) string {
-	if r := fault.ReasonOf(err); r != "" {
-		return r
-	}
-	return "unclassified"
-}
+// reasonOf is runview.ReasonCode, which the review MCP surface's reasonOf matches.
+func reasonOf(err error) string { return runview.ReasonCode(err) }
 
 // Limits on the failure breakdown returned to the client.
 const (
@@ -291,6 +287,9 @@ func renderComplete(structured map[string]any, out pipeline.Result) string {
 			parts = append(parts, fmt.Sprintf("%v %v/%v (%v)", c["role"], c["adapter"], c["model"], c["identityStatus"]))
 		}
 		b.WriteString(strings.Join(parts, "; ") + ". Each of these seats contributed normally — identity is reported, not enforced.\n")
+	}
+	if reason := runview.NarrativeUnavailable(out); reason != "" {
+		fmt.Fprintf(&b, "Narrative unavailable: %s. The host-computed result is complete; only the collator's explanation is missing.\n", reason)
 	}
 	b.WriteString("The full machine-readable result is in structuredContent.")
 	return b.String()

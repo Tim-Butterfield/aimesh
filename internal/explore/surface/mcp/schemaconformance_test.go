@@ -1,16 +1,21 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/pool"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
@@ -71,7 +76,7 @@ func conformanceTask() schema.RawTask {
 func conformanceResult() pipeline.Result {
 	return pipeline.Result{
 		Mode:           mode.Map,
-		Formulation:    schema.Formulation{Source: schema.FormulationFreeMap},
+		Formulation:    schema.Formulation{Source: schema.FormulationFreeSource},
 		CollatorStatus: schema.IdentityVerified,
 		Envelopes: []schema.Envelope{
 			{Identity: schema.ExplorerIdentity{Adapter: "fake", Model: "m1"}, IdentityStatus: schema.IdentityVerified},
@@ -83,7 +88,13 @@ func conformanceResult() pipeline.Result {
 			},
 		},
 		Dropped: []pipeline.Dropped{{Explorer: schema.ExplorerIdentity{Adapter: "fake", Model: "m3"}, Reason: "empty response"}},
-		Output:  schema.CollatorOutput{SynthesisSummary: "synthesized", Findings: []schema.Finding{{Statement: "f1"}}},
+		CanonicalizerSubstitutions: []pipeline.CanonicalizerSubstitution{{
+			Role: "canonicalizer-b", Phase: schema.PhaseCanonicalize, Reason: pipeline.UnavailableQuota,
+			Original: schema.ExplorerIdentity{Adapter: "fake", Model: "m1"}, Detail: "HTTP 402",
+			PassedOver: []pipeline.CanonicalizerAttempt{{Identity: schema.ExplorerIdentity{Adapter: "fake", Model: "m2"}, Phase: schema.PhasePreflight, Reason: pipeline.UnavailableModel}},
+			Substitute: schema.ExplorerIdentity{Adapter: "fake", Model: "m3"},
+		}},
+		Output: schema.CollatorOutput{SynthesisSummary: "synthesized", Findings: []schema.Finding{{Statement: "f1"}}},
 		Governance: &govern.Report{
 			Panel: govern.Panel{
 				Members:    []schema.ExplorerIdentity{{Adapter: "fake", Model: "m1"}, {Adapter: "fake", Model: "m2"}},
@@ -153,12 +164,46 @@ func TestEmittedPayloadsSatisfyTheirDeclaredOutputSchema(t *testing.T) {
 	}
 	dryRun, _ := completeResult(rec, task, pick, dry, "")
 
+	// Each list-bearing mode's inline result, and a fixed-space run that completed without its narrative.
+	withOutput := func(o mode.ModeOutput, narrativeUnavailable string) map[string]any {
+		r := conformanceResult()
+		r.Output, r.NarrativeUnavailable = o, narrativeUnavailable
+		p, _ := completeResult(rec, task, pick, r, "")
+		return p
+	}
+	id := schema.ExplorerIdentity{Adapter: "fake", Model: "m1"}
+	challenge := withOutput(mode.ChallengeOutput{Register: []mode.ChallengeEntry{{CanonicalID: "c1", Statement: "s", Severity: "high"}}}, "")
+	shortlist := withOutput(mode.ShortlistOutput{Decision: "d", Ranked: []mode.ShortlistEntry{{Rank: 1, Name: "n", Score: 3, Voters: []schema.ExplorerIdentity{id}}}}, "")
+	compare := withOutput(mode.CompareOutput{Options: []string{"a"}, ScalarRanking: []govern.ScalarEntry{{Rank: 1, Option: "a", Score: 1}}},
+		"the collator call failed: boom")
+	forecast := withOutput(mode.ForecastOutput{IndividualEstimates: []pool.Estimate{{Explorer: id, Value: 1}}}, "")
+	if compare["narrativeUnavailable"] != "the collator call failed: boom" {
+		t.Errorf("a missing narrative must be reported: %v", compare["narrativeUnavailable"])
+	}
+
+	// A catalog whose canonicalizer proposed no dimensions: the array-typed field must not encode as null.
+	catalog := withOutput(schema.CatalogOutput{}, "")
+	if dims, ok := catalog["result"].(map[string]any)["proposedDimensions"].([]string); !ok || dims == nil {
+		t.Errorf("proposedDimensions must be a non-nil array, got %#v", catalog["result"].(map[string]any)["proposedDimensions"])
+	}
+
 	halted, _ := haltResult(rec, pick, task, out, halt, "20260101T000000-0002", false)
 	cancelledAfterSpend, _ := haltResult(rec, pick, task, out, halt, "", true)
+	// A halt after the fan-out carries the degraded artifact of what was gathered.
+	degradedOut := out
+	deg := schema.Degrade(schema.EmergentSpace, "map", schema.DegradedCollatorUnavailable, "collator gone at /Users/me/x", out.Envelopes, "")
+	degradedOut.Degraded = &deg
+	haltedDegraded, haltedDegradedText := haltResult(rec, pick, task, degradedOut, halt, "", false)
+	if d, ok := haltedDegraded["degraded"].(map[string]any); !ok || d["degraded"] != true || strings.Contains(fmt.Sprint(d["degradedDetail"]), "/Users") {
+		t.Errorf("a halt with a degraded artifact must carry it, path-redacted: %#v", haltedDegraded["degraded"])
+	}
+	if !strings.Contains(haltedDegradedText, "DEGRADED") {
+		t.Errorf("the halt text must point at the degraded artifact: %s", haltedDegradedText)
+	}
 
 	// A refusal carrying NO run id — the branch with no panel to echo. Nothing on the run-starting
-	// path produces one any more (the admission bounds that did are gone), so this is a synthetic
-	// payload asserting that the SHAPE still validates if a future refusal takes it.
+	// path produces one, so this is a synthetic payload asserting that the shape validates if a
+	// future refusal takes it.
 	refusal, _ := refusalResult("", fault.New(fault.Policy, "run refused before it was admitted").
 		WithHalt("policy").WithReason("run_refused"))
 	unknown, _ := refusalResult("run-nope", fault.New(fault.Usage, "unknown or expired runId").
@@ -185,8 +230,14 @@ func TestEmittedPayloadsSatisfyTheirDeclaredOutputSchema(t *testing.T) {
 	}{
 		{"exploration complete", complete},
 		{"exploration complete, a mode that emits no counts", completeNoCounts},
+		{"challenge complete with its register inline", challenge},
+		{"shortlist complete with its ranking inline", shortlist},
+		{"compare complete with its scalar order, narrative unavailable", compare},
+		{"forecast complete with its estimates inline", forecast},
 		{"dry run: the call completed, the exploration did not", dryRun},
 		{"exploration halted", halted},
+		{"exploration halted with a degraded artifact", haltedDegraded},
+		{"catalog complete with no proposed dimensions", catalog},
 		{"exploration cancelled after the spend", cancelledAfterSpend},
 		{"pre-spend refusal (admission)", refusal},
 		{"unknown runId", unknown},
@@ -202,14 +253,36 @@ func TestEmittedPayloadsSatisfyTheirDeclaredOutputSchema(t *testing.T) {
 		})
 	}
 
-	// run_status has its own (deliberately looser) schema; the payload it builds is judged against it.
+	// run_status has its own (deliberately looser) schema; the payloads its handler emits for a running, a
+	// complete and a cancelled run are judged against it.
 	t.Run("explore_run_status", func(t *testing.T) {
-		for _, p := range []map[string]any{
-			{"runId": rec.ID, "state": StateRunning, "tool": rec.Tool, "mode": rec.Mode, "elapsedSeconds": 1.5, "panel": pick.echo(nil)},
-			{"runId": rec.ID, "state": StateCancelled, "tool": rec.Tool, "mode": rec.Mode, "elapsedSeconds": 2.0, "captured": true},
-		} {
+		rs := &Server{runs: newRegistry()}
+		admit := func(id string) *record {
+			t.Helper()
+			r, _, aerr := rs.runs.admit(id, "explore", mode.Map, "", func() {})
+			if aerr != nil {
+				t.Fatalf("admit: %v", aerr)
+			}
+			r.attachPick(pick)
+			return r
+		}
+		admit("run-running")
+		admit("run-complete").finish(StateComplete, complete, "done", false)
+		cancelledRec := admit("run-cancelled")
+		cs, ctext := haltResult(cancelledRec, pick, task, out, halt, "20260101T000000-0003", true)
+		cancelledRec.finish(StateCancelled, cs, ctext, true)
+		for _, id := range []string{"run-running", "run-complete", "run-cancelled"} {
+			args, _ := json.Marshal(map[string]any{"runId": id})
+			res, herr := rs.runStatusHandler(context.Background(), &proto.Call{Name: "explore_run_status", Arguments: args})
+			if herr != nil {
+				t.Fatalf("%s: run_status: %v", id, herr)
+			}
+			p := structuredOf(t, res)
+			if p["runId"] != id {
+				t.Errorf("%s: run_status names run %v", id, p["runId"])
+			}
 			if err := status.ValidateGo(p); err != nil {
-				t.Fatalf("run_status emitted a payload its declared schema rejects: %v", err)
+				t.Fatalf("%s: run_status emitted a payload its declared schema rejects: %v", id, err)
 			}
 		}
 	})
@@ -248,6 +321,14 @@ func TestTheDriftTheSchemaNowCatches(t *testing.T) {
 	if err := result.ValidateGo(confused); err == nil {
 		t.Fatal("a payload with an undeclared state validates — the state consts are not doing their job")
 	}
+
+	// (4) An inline result list without its truncation mark: a reader could not tell a partial list from
+	// the whole result.
+	unmarked, _ := completeResult(rec, conformanceTask(), conformancePick(t), conformanceResult(), "")
+	unmarked["result"] = map[string]any{"register": map[string]any{"items": []any{}, "total": 3}}
+	if err := result.ValidateGo(unmarked); err == nil {
+		t.Fatal("an inline list with no truncated mark validates — the list schema has no teeth")
+	}
 }
 
 // TestReasonCodeIsNeverEmpty pins the machine-readability of `reasonCode` — the field the instructions,
@@ -257,10 +338,10 @@ func TestTheDriftTheSchemaNowCatches(t *testing.T) {
 //
 // The guarantee is two-layered, and the point of this test is that it holds at BOTH layers:
 //
-//   - meshcore's fault.ReasonOf already returns a code-shaped fallback for any non-nil error (the
+//   - internal/fault's ReasonOf already returns a code-shaped fallback for any non-nil error (the
 //     per-exit-code table: `internal_error` for something nobody classified). So the two servers agree
 //     on an unclassified halt today, and neither can emit "" from a real error;
-//   - the package-local reasonOf adds the last guard, for the one input meshcore answers "" to. It is
+//   - the package-local reasonOf adds the last guard, for the one input fault.ReasonOf answers "" to. It is
 //     character-for-character reviewmesh's, so the two surfaces cannot drift apart here later.
 func TestReasonCodeIsNeverEmpty(t *testing.T) {
 	rec := conformanceRec("explore", mode.Map)
@@ -274,14 +355,14 @@ func TestReasonCodeIsNeverEmpty(t *testing.T) {
 	if got, _ := refused["reasonCode"].(string); got == "" {
 		t.Fatal("an unclassified refusal emitted an EMPTY reasonCode")
 	}
-	// Both servers land on meshcore's stable per-code fallback for an unclassified error. Pinning the
+	// Both servers land on internal/fault's stable per-code fallback for an unclassified error. Pinning the
 	// literal is what stops one app quietly answering something else.
 	if halted["reasonCode"] != "internal_error" || refused["reasonCode"] != "internal_error" {
-		t.Fatalf("an unclassified error must yield meshcore's stable fallback, got %v / %v",
+		t.Fatalf("an unclassified error must yield internal/fault's stable fallback, got %v / %v",
 			halted["reasonCode"], refused["reasonCode"])
 	}
 
-	// The local guard, exercised on the one input meshcore answers "" to.
+	// The local guard, exercised on the one input fault.ReasonOf answers "" to.
 	if got := reasonOf(nil); got != "unclassified" {
 		t.Fatalf("reasonOf(nil) = %q, want %q — the last guard against an empty machine field", got, "unclassified")
 	}

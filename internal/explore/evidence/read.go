@@ -41,6 +41,8 @@ const (
 	filePreflight        = "preflight.json"
 	fileMediations       = "mediations.json"
 	fileDegraded         = "degraded.json"
+	filePanel            = "panel.json"
+	fileCanonCalls       = "canonicalizer-calls.json"
 )
 
 // roundWire mirrors round.Round's JSON encoding. round.Round keeps its fields unexported and has no decoder.
@@ -70,6 +72,10 @@ type runRecord struct {
 	Preflight    []pipeline.PreflightRecord
 	Mediations   []round.Mediation
 	Degraded     *schema.DegradedOutput
+	// Panel is the frozen panel with its participation outcome, nil for a run that froze none.
+	Panel *govern.Panel
+	// CanonCalls are the canonicalizer calls in call order.
+	CanonCalls []capture.CanonicalizerCallEntry
 }
 
 // readRun loads a captured run directory. A missing or unreadable manifest, or a malformed artifact, is an
@@ -118,6 +124,12 @@ func readRun(dir string) (*runRecord, error) {
 		return nil, err
 	}
 	if rec.Degraded, err = readOptional[schema.DegradedOutput](dir, fileDegraded); err != nil {
+		return nil, err
+	}
+	if rec.Panel, err = readOptional[govern.Panel](dir, filePanel); err != nil {
+		return nil, err
+	}
+	if err := readJSONFile(dir, fileCanonCalls, &rec.CanonCalls, false); err != nil {
 		return nil, err
 	}
 	// A run that halted before the fan-out has no round and still exports; envelopes without a round mean

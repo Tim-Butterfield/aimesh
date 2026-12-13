@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // readinessOf returns the "profile: <name> ready" check, or a failure.
@@ -38,7 +38,7 @@ func TestReadiness_JudgesTheCallersPlanWhenGivenOne(t *testing.T) {
 		"reviewer":          {},
 		"author_remediator": {},
 	}}
-	adapters := map[string]model.Adapter{"fake": fake.New(fake.Valid)}
+	adapters := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}
 
 	// WITHOUT the caller's plan: unchanged behaviour, and it correctly reports the profile as unready.
 	ok, _ := readinessOf(t, Input{Config: c, Adapters: adapters, Profile: "p"}, "p")
@@ -57,6 +57,105 @@ func TestReadiness_JudgesTheCallersPlanWhenGivenOne(t *testing.T) {
 	}
 }
 
+// TestReadiness_AReportPlanSkipsTheWorker: a report run never calls the remediation worker, so an
+// unavailable worker adapter neither fails its readiness nor is required. A write plan still needs it.
+func TestReadiness_AReportPlanSkipsTheWorker(t *testing.T) {
+	c := config.Default()
+	c.Adapters["ghost"] = config.Adapter{}
+	c.Profiles["p"] = config.Profile{Lanes: map[string]config.Lane{"reviewer": {}}}
+	adapters := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ghost": stubAdapter{"ghost", false}}
+	plan := func(mode review.Mode) *review.RunPlan {
+		return &review.RunPlan{Surface: "cli", Mode: mode, Lanes: map[review.Role]review.LaneResolution{
+			review.RoleReviewer:          {Execution: "adapter", Adapter: "fake", Model: "fake-model"},
+			review.RoleRemediationWorker: {Execution: "adapter", Adapter: "ghost", Model: "g"},
+		}}
+	}
+	report := plan(review.ModeReport)
+	in := Input{Config: c, Adapters: adapters, Profile: "p", Resolved: report}
+	if ok, detail := readinessOf(t, in, "p"); !ok {
+		t.Errorf("a report plan is unready on its skipped worker: %s", detail)
+	}
+	if requiredAdapter(t, Run(in), "ghost") {
+		t.Error("a report plan requires the worker's adapter")
+	}
+	if _, ok := report.Lanes[review.RoleRemediationWorker]; !ok {
+		t.Error("doctor mutated the caller's plan")
+	}
+	in.Resolved = plan(review.ModeApply)
+	if ok, _ := readinessOf(t, in, "p"); ok {
+		t.Error("an apply plan is ready though its worker's adapter is unavailable")
+	}
+}
+
+// TestProfileAdapters_IncludesReviewerSeats: standalone doctor requires every adapter a profile's
+// `reviewers` seats name, not only its lanes.
+func TestProfileAdapters_IncludesReviewerSeats(t *testing.T) {
+	c := config.Default()
+	c.Profiles["p"] = config.Profile{
+		Lanes:     map[string]config.Lane{"author_remediator": {Adapter: "fake"}},
+		Reviewers: []config.Lane{{Adapter: "fake"}, {Adapter: "ghost"}},
+	}
+	if got := profileAdapters(c, "p"); !got["ghost"] || !got["fake"] {
+		t.Errorf("profileAdapters = %v, want fake and the seat-2 adapter ghost", got)
+	}
+}
+
+// requiredAdapter reports whether doctor marked adapter name as required.
+func requiredAdapter(t *testing.T, r Report, name string) bool {
+	t.Helper()
+	for _, c := range r.Checks {
+		if c.Name == "adapter: "+name {
+			return strings.HasPrefix(c.Detail, "required")
+		}
+	}
+	return false
+}
+
+// TestRequired_FollowsTheResolvedPlan: with a resolved plan, the adapters doctor requires are the ones
+// the run will call. A profile lane an override replaced is not required, so preflight never fails on an
+// adapter the run never calls, and every seat's adapter is.
+func TestRequired_FollowsTheResolvedPlan(t *testing.T) {
+	c := config.Default()
+	c.Adapters["ghost"] = config.Adapter{}
+	c.Adapters["seat2"] = config.Adapter{}
+	c.Profiles["p"] = config.Profile{Lanes: map[string]config.Lane{
+		"author_remediator": {Execution: "host", Adapter: "ghost", Model: "m"},
+		"reviewer":          {Execution: "adapter", Adapter: "fake", Model: "fake-model"},
+	}}
+	adapters := map[string]modelcall.Adapter{
+		"fake":  fake.New(fake.Valid),
+		"ghost": stubAdapter{"ghost", false},
+		"seat2": stubAdapter{"seat2", false},
+	}
+	// The run overrode author_remediator onto fake; seat 2 uses an unavailable adapter.
+	resolved := review.RunPlan{Surface: "cli", Lanes: map[review.Role]review.LaneResolution{
+		review.RoleAuthorRemediator: {Execution: "host", Adapter: "fake", Model: "fake-model"},
+		review.RoleReviewer:         {Execution: "adapter", Adapter: "fake", Model: "fake-model"},
+	}}
+	seats := []review.LaneResolution{
+		{Execution: "adapter", Adapter: "fake", Model: "fake-model"},
+		{Execution: "adapter", Adapter: "seat2", Model: "s"},
+	}
+	in := Input{Config: c, Adapters: adapters, Profile: "p", Resolved: &resolved, ResolvedSeats: seats}
+	required := map[string]bool{}
+	for a := range resolvedAdapters(*in.Resolved, in.ResolvedSeats) {
+		required[a] = true
+	}
+	if required["ghost"] {
+		t.Error("the overridden profile lane's adapter is required, though the run never calls it")
+	}
+	if !required["seat2"] || !required["fake"] {
+		t.Errorf("required = %v, want fake and seat2", required)
+	}
+	r := Run(in)
+	if requiredAdapter(t, r, "ghost") {
+		t.Errorf("doctor requires ghost, which the resolved plan never calls: %+v", r.Checks)
+	}
+	if !requiredAdapter(t, r, "seat2") {
+		t.Errorf("doctor does not require seat 2's adapter: %+v", r.Checks)
+	}
+}
+
 // TestReadiness_ChecksEverySeatOfAComposedPanel. `Lanes[reviewer]` is only seat 1, so a panel whose
 // seats sit on different adapters would otherwise have the rest go unchecked — and an unavailable
 // adapter would be discovered at dispatch instead of at preflight, which is the whole point of
@@ -68,7 +167,7 @@ func TestReadiness_ChecksEverySeatOfAComposedPanel(t *testing.T) {
 	c.Profiles["p"] = config.Profile{Lanes: map[string]config.Lane{"reviewer": {}}}
 	// REGISTERED but reporting unavailable — the state this check exists to catch. An adapter that
 	// is not registered at all is skipped here by design; resolution refuses it earlier.
-	adapters := map[string]model.Adapter{
+	adapters := map[string]modelcall.Adapter{
 		"fake":  fake.New(fake.Valid),
 		"ghost": stubAdapter{"ghost", false},
 	}

@@ -7,8 +7,10 @@ package runview
 import (
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -101,7 +103,8 @@ func Shape(out pipeline.Result) map[string]any {
 
 // ModeDetail returns the terminal output's `summary` and per-mode detail, or nil when there is no output.
 // Each result is reported with its qualifiers, such as a ballot's decision label, a comparison's disagreed
-// cells and withheld ranking, and a forecast's pooling rule.
+// cells and withheld ranking, and a forecast's pooling rule, and with the full result list InlineResult
+// projects for the mode.
 func ModeDetail(out pipeline.Result) map[string]any {
 	if out.Output == nil {
 		return nil
@@ -129,6 +132,13 @@ func ModeDetail(out pipeline.Result) map[string]any {
 		em["decisionInputsHash"] = o.DecisionInputsHash
 		if o.TieOutcome != "" {
 			em["tieOutcome"] = o.TieOutcome
+		}
+		if c := o.Conditional; c != nil {
+			em["conditionalRanking"] = map[string]any{
+				"contestedMappings":     len(c.ContestedMappings),
+				"contestedCanonicalIds": c.ContestedCanonicalIDs,
+				"note":                  c.Note,
+			}
 		}
 	case mode.CompareOutput:
 		em["options"] = len(o.Options)
@@ -161,6 +171,7 @@ func ModeDetail(out pipeline.Result) map[string]any {
 		em["computedBy"] = o.Method.ComputedBy
 		em["spaceNote"] = o.SpaceNote
 	}
+	maps.Copy(em, InlineResult(out))
 	return em
 }
 
@@ -184,57 +195,161 @@ func disagreedCells(o mode.CompareOutput) int {
 	return n
 }
 
-// Caveat is one seat's identity verdict: its role and identity, the evidence tier, and the caveat text when
-// the evidence is weak.
+// Caveat is one call's identity verdict: its role and identity, the evidence tier, and the caveat text when
+// the evidence is weak. An explorer caveat names the round, or the confirm phase, its call belonged to.
 type Caveat struct {
 	Role     string `json:"role"` // "explorer" | "collator" | "canonicalizer"
 	Adapter  string `json:"adapter"`
 	Model    string `json:"model"`
 	Effort   string `json:"effort,omitempty"`
+	Round    int    `json:"round,omitempty"`
+	Phase    string `json:"phase,omitempty"`
 	Status   string `json:"identityStatus"`
 	Evidence string `json:"identityEvidence,omitempty"`
 	Caveat   string `json:"caveat,omitempty"`
 }
 
-// IdentityCaveats returns every explorer, collator or canonicalizer whose identity was not verified. The
-// slice is never nil: empty means every seat was verified. Seats with no status never ran and are skipped.
+// ProposingCanonicalizers returns the canonicalizers whose call produced a proposal, in call order, as
+// adapter, model and effort maps. A call a substitute replaced is left out and its substitute is
+// listed. It returns nil when no canonicalizer was called.
+func ProposingCanonicalizers(out pipeline.Result) []map[string]any {
+	var seats []map[string]any
+	for _, cc := range out.CanonicalizerCalls {
+		if cc.Replaced {
+			continue
+		}
+		seats = append(seats, map[string]any{"adapter": cc.Identity.Adapter, "model": cc.Identity.Model, "effort": cc.Identity.Effort})
+	}
+	return seats
+}
+
+// IdentityCaveats returns every explorer, collator or canonicalizer call whose identity was not verified:
+// the blind round, the confirmation round and every later round, each named. The slice is never nil:
+// empty means every call was verified. Seats with no status never ran and are skipped.
 func IdentityCaveats(out pipeline.Result) []Caveat {
 	caveats := make([]Caveat, 0, 2)
-	for _, env := range out.Envelopes {
+	explorer := func(env schema.Envelope, round int) {
 		if env.IdentityStatus == "" || !env.IdentityStatus.IsWeak() {
-			continue
+			return
 		}
 		caveats = append(caveats, Caveat{
 			Role: "explorer", Adapter: env.Identity.Adapter, Model: env.Identity.Model, Effort: env.Identity.Effort,
-			Status: string(env.IdentityStatus), Evidence: string(env.IdentityEvidence), Caveat: env.IdentityCaveat,
+			Round: round, Status: string(env.IdentityStatus), Evidence: string(env.IdentityEvidence), Caveat: env.IdentityCaveat,
 		})
+	}
+	for _, env := range out.Envelopes {
+		explorer(env, 1)
+	}
+	if out.Confirmation != nil {
+		for _, w := range out.Confirmation.IdentityCaveats {
+			caveats = append(caveats, Caveat{
+				Role: "explorer", Adapter: w.Explorer.Adapter, Model: w.Explorer.Model, Effort: w.Explorer.Effort,
+				Phase: schema.PhaseConfirm, Status: string(w.IdentityStatus), Evidence: string(w.IdentityEvidence), Caveat: w.Caveat,
+			})
+		}
+	}
+	// Rounds[0] is the blind round, whose envelopes are out.Envelopes.
+	later := out.Rounds
+	if out.HaltedRound != nil {
+		later = append(slices.Clip(later), *out.HaltedRound)
+	}
+	for _, r := range later {
+		if r.Index() <= 1 {
+			continue
+		}
+		for _, env := range r.Envelopes() {
+			explorer(env, r.Index())
+		}
 	}
 	if out.CollatorStatus != "" && out.CollatorStatus.IsWeak() {
 		caveats = append(caveats, Caveat{Role: "collator", Status: string(out.CollatorStatus), Caveat: out.CollatorCaveat})
 	}
-	if out.CanonicalizerStatus != "" && out.CanonicalizerStatus.IsWeak() {
+	// Every canonicalizer call is listed, so the second canonicalizer of a dual pair is not omitted. A
+	// result without call records falls back to the first canonicalizer's verdict.
+	if len(out.CanonicalizerCalls) > 0 {
+		for _, rec := range out.CanonicalizerCalls {
+			if rec.Status == "" || !rec.Status.IsWeak() {
+				continue
+			}
+			caveats = append(caveats, Caveat{
+				Role: "canonicalizer", Adapter: rec.Identity.Adapter, Model: rec.Identity.Model, Effort: rec.Identity.Effort,
+				Status: string(rec.Status), Caveat: rec.Caveat,
+			})
+		}
+	} else if out.CanonicalizerStatus != "" && out.CanonicalizerStatus.IsWeak() {
 		caveats = append(caveats, Caveat{Role: "canonicalizer", Status: string(out.CanonicalizerStatus), Caveat: out.CanonicalizerCaveat})
 	}
 	return caveats
 }
 
-// Failure returns the structured breakdown of a halt: the purpose, halt class, formulation and collator
-// state, and dropped explorers with their reasons.
-func Failure(raw schema.RawTask, out pipeline.Result, err error) map[string]any {
-	dropped := make([]map[string]any, 0, len(out.Dropped))
-	for _, d := range out.Dropped {
-		dropped = append(dropped, map[string]any{
-			"adapter": d.Explorer.Adapter, "model": d.Explorer.Model, "effort": d.Explorer.Effort, "reason": d.Reason,
-		})
+// CanonicalizerSubstitutions returns each host-derived canonicalizer-b that was replaced because its
+// provider was unavailable, as maps: role, phase, original, reason, detail, passedOver and substitute.
+// It returns nil when no substitution happened.
+func CanonicalizerSubstitutions(out pipeline.Result) []map[string]any {
+	if len(out.CanonicalizerSubstitutions) == 0 {
+		return nil
 	}
+	res := make([]map[string]any, 0, len(out.CanonicalizerSubstitutions))
+	for _, s := range out.CanonicalizerSubstitutions {
+		m := map[string]any{
+			"role": s.Role, "phase": s.Phase, "reason": s.Reason,
+			"original": identityMap(s.Original), "substitute": identityMap(s.Substitute),
+		}
+		if s.Detail != "" {
+			m["detail"] = SanitizeDetail(s.Detail)
+		}
+		if len(s.PassedOver) > 0 {
+			po := make([]map[string]any, 0, len(s.PassedOver))
+			for _, a := range s.PassedOver {
+				pm := map[string]any{"identity": identityMap(a.Identity), "phase": a.Phase, "reason": a.Reason}
+				if a.Detail != "" {
+					pm["detail"] = SanitizeDetail(a.Detail)
+				}
+				po = append(po, pm)
+			}
+			m["passedOver"] = po
+		}
+		res = append(res, m)
+	}
+	return res
+}
+
+// Degraded returns the degraded artifact a halt left, projected like a degraded terminal output, or nil
+// when the halt left none.
+func Degraded(out pipeline.Result) map[string]any {
+	if out.Degraded == nil {
+		return nil
+	}
+	m := InlineResult(pipeline.Result{Output: *out.Degraded})
+	m["summary"] = out.Degraded.Summary()
+	return m
+}
+
+// NarrativeUnavailable returns the sanitized reason a fixed-space run completed without the collator's
+// narrative, or "" when the narrative is present.
+func NarrativeUnavailable(out pipeline.Result) string {
+	if out.NarrativeUnavailable == "" {
+		return ""
+	}
+	return SanitizeDetail(out.NarrativeUnavailable)
+}
+
+// identityMap renders an identity as an adapter, model and effort map.
+func identityMap(id schema.ExplorerIdentity) map[string]any {
+	return map[string]any{"adapter": id.Adapter, "model": id.Model, "effort": id.Effort}
+}
+
+// Failure returns the structured breakdown of a halt: the purpose, halt class, formulation and collator
+// state, and dropped explorers with their reasons. The message and reasons are path-redacted.
+func Failure(raw schema.RawTask, out pipeline.Result, err error) map[string]any {
 	return map[string]any{
 		"purpose":           raw.Purpose,
-		"message":           err.Error(),
+		"message":           RedactPaths(err.Error()),
 		"haltClass":         HaltClass(err),
 		"formulationSource": string(out.Formulation.Source),
 		"collatorStatus":    string(out.CollatorStatus),
 		"panelSize":         len(out.Envelopes),
-		"dropped":           dropped,
+		"dropped":           DroppedSeats(out),
 	}
 }
 

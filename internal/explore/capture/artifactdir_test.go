@@ -6,7 +6,7 @@ package capture
 // .aimesh>/explore/runs` when the user has actually made a state directory, a namespaced subdirectory
 // of the OS temp directory otherwise, and $EXPLOREMESH_ARTIFACT_DIR over both.
 //
-// The rule itself lives in meshcore/localstate.RunDir — reviewmesh resolves its runs the same way. These
+// The rule itself lives in internal/localstate.RunDir — reviewmesh resolves its runs the same way. These
 // tests cover exploremesh's binding to it; localstate has its own.
 
 import (
@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // TestArtifactDir_DefaultsToTheProjectStateDirWhenOneExists: `init` / `repo init` created `.aimesh/` at the
@@ -68,9 +68,9 @@ func TestArtifactDir_FallsBackToTheOSTempDir(t *testing.T) {
 	if !within(t, got, os.TempDir()) {
 		t.Errorf("ArtifactDir() = %q, want a subdirectory of the OS temp dir %q", got, os.TempDir())
 	}
-	// Namespaced by app under the OS temp dir, so two aimesh components never interleave their runs.
-	if want := filepath.Join("aimesh", ArtifactSubdir, localstate.RunsSubdir); !strings.HasSuffix(got, want) {
-		t.Errorf("ArtifactDir() = %q, want it to end in %q", got, want)
+	// Namespaced by app under the per-user temp base, so two aimesh components never interleave their runs.
+	if want := localstate.TempRunDir(ArtifactSubdir); got != want {
+		t.Errorf("ArtifactDir() = %q, want %q", got, want)
 	}
 	// Answering "where" must not CREATE anything: a user who never captures a run gets no directories.
 	if _, err := os.Stat(filepath.Join(root, "tmp")); err == nil {

@@ -10,17 +10,21 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/httpident"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/setup"
 	"github.com/Tim-Butterfield/aimesh/internal/review/utility/doctor"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 // App holds the resolved configuration and wired components. The config snapshot (Cfg, Layers,
@@ -29,17 +33,21 @@ import (
 type App struct {
 	Cfg         config.Config
 	Layers      config.Layers // which config layers were discovered and loaded
-	Adapters    map[string]model.Adapter
+	Adapters    map[string]modelcall.Adapter
 	ArtifactDir string
 	TempBase    string
 
-	mu         sync.RWMutex  // guards Cfg, Layers and Adapters, which loadConfig replaces wholesale
+	mu sync.RWMutex // guards Cfg, Layers, Adapters and build, which loadConfig replaces wholesale
+	// build rebuilds Adapters at a run's per-call limit from the same inputs; Adapters is build at
+	// calltimeout.Default. Each run's manager calls it, so the shared registry is never mutated.
+	build      func(callTimeout time.Duration) map[string]modelcall.Adapter
 	configPath string        // explicit --config path, re-read by ReloadConfig
 	scenario   fake.Scenario // fake scenario, kept for rebuilding adapters on reload
 	launch     *LaunchConfig // non-nil when configured from launch arguments only (MCP, ACP)
 	// artifactOverride is the explicit run-directory base (Options.ArtifactDir, else
 	// REVIEWMESH_ARTIFACT_DIR); it wins over the per-workspace location.
 	artifactOverride string
+	acpRemoval       string // Options.ACPRemoval
 }
 
 // LaunchConfig is the configuration an MCP or ACP server takes from its launch arguments. A server
@@ -62,6 +70,10 @@ type Options struct {
 	// Launch, when set, builds the app from launch arguments alone (see LaunchConfig); ConfigPath is
 	// then ignored.
 	Launch *LaunchConfig
+	// ACPRemoval names the ACP instance the command removes (`setup --acp remove`). A reserved-name
+	// entry under that name does not fail the load and is not loaded (config.LoadLayeredForACPRemoval);
+	// every other command leaves it empty.
+	ACPRemoval string
 }
 
 // New loads config and wires the components. Without ConfigPath it discovers a project config under
@@ -89,6 +101,7 @@ func New(opts Options) (*App, error) {
 		scenario:         scenario,
 		launch:           opts.Launch,
 		artifactOverride: override,
+		acpRemoval:       opts.ACPRemoval,
 	}
 	if err := a.loadConfig(); err != nil {
 		return nil, err
@@ -104,29 +117,35 @@ func (a *App) loadConfig() error {
 		return nil
 	}
 	cwd, _ := os.Getwd()
-	cfg, layers, err := config.LoadLayered(cwd, a.configPath)
+	cfg, layers, err := config.LoadLayeredForACPRemoval(cwd, a.configPath, a.acpRemoval)
 	if err != nil {
 		return err
 	}
 	// Without a tag, the fully-local-ollama profile fails resolution with guidance.
 	cfg = config.WithOllamaModel(cfg, os.Getenv("REVIEWMESH_OLLAMA_MODEL"))
 
-	// Every shell recipe is registered so a profile may select it and doctor can report it; none
-	// is chosen automatically.
+	// Every shell and hosted-API recipe is registered so a profile may select it and doctor can
+	// report it; none is chosen automatically.
 	paths := make(map[string]string, len(cfg.Adapters))
 	for name, ad := range cfg.Adapters {
 		paths[name] = ad.Path
 	}
-	adapters := shell.Registry(paths, 0)
-	// User-defined ACP instances from the shared adapters.yaml, each driven by acpagent.Adapter.
-	maps.Copy(adapters, acpagent.Registry(acpInstances(layers), 0))
-	if fake.Enabled() {
-		adapters["fake"] = fake.New(a.scenario)
+	instances := acpInstances(layers)
+	scenario := a.scenario
+	build := func(callTimeout time.Duration) map[string]modelcall.Adapter {
+		adapters := shell.Registry(paths, callTimeout)
+		maps.Copy(adapters, httpapi.Registry(callTimeout, httpident.Options()...))
+		// User-defined ACP instances from the shared adapters.yaml, each driven by acpagent.Adapter.
+		maps.Copy(adapters, acpagent.Registry(instances, callTimeout))
+		if fake.Enabled() {
+			adapters["fake"] = fake.New(scenario)
+		}
+		return adapters
 	}
 
 	// Readers holding an earlier snapshot stay safe because the maps are replaced, never mutated.
 	a.mu.Lock()
-	a.Cfg, a.Layers, a.Adapters = cfg, layers, adapters
+	a.Cfg, a.Layers, a.Adapters, a.build = cfg, layers, build(calltimeout.Default), build
 	a.mu.Unlock()
 	return nil
 }
@@ -144,19 +163,26 @@ func (a *App) loadLaunch() {
 	}
 	cfg.Adapters = named
 
-	all := shell.Registry(a.launch.Adapters.Paths(), 0)
-	adapters := make(map[string]model.Adapter, len(named))
-	for name := range named {
-		if ad, ok := all[name]; ok {
-			adapters[name] = ad
+	launchPaths := a.launch.Adapters.Paths()
+	withFake := fake.Enabled() && a.launch.Adapters.Has(launchflags.FakeAdapter)
+	scenario := a.scenario
+	build := func(callTimeout time.Duration) map[string]modelcall.Adapter {
+		all := shell.Registry(launchPaths, callTimeout)
+		maps.Copy(all, httpapi.Registry(callTimeout, httpident.Options()...))
+		adapters := make(map[string]modelcall.Adapter, len(named))
+		for name := range named {
+			if ad, ok := all[name]; ok {
+				adapters[name] = ad
+			}
 		}
-	}
-	if fake.Enabled() && a.launch.Adapters.Has(launchflags.FakeAdapter) {
-		adapters[launchflags.FakeAdapter] = fake.New(a.scenario)
+		if withFake {
+			adapters[launchflags.FakeAdapter] = fake.New(scenario)
+		}
+		return adapters
 	}
 
 	a.mu.Lock()
-	a.Cfg, a.Layers, a.Adapters = cfg, config.Layers{}, adapters
+	a.Cfg, a.Layers, a.Adapters, a.build = cfg, config.Layers{}, build(calltimeout.Default), build
 	a.mu.Unlock()
 }
 
@@ -190,7 +216,7 @@ func (a *App) Manager() *run.Manager {
 
 // managerLocked builds a Manager over cfg. The caller holds a.mu.
 func (a *App) managerLocked(cfg config.Config) *run.Manager {
-	m := &run.Manager{Cfg: cfg, Adapters: a.Adapters, ArtifactDir: a.ArtifactDir, TempBase: a.TempBase}
+	m := &run.Manager{Cfg: cfg, Adapters: a.Adapters, BuildAdapters: a.build, ArtifactDir: a.ArtifactDir, TempBase: a.TempBase}
 	if a.launch != nil {
 		m.ArtifactDirFor = a.artifactDirFor
 	}

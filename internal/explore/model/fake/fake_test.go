@@ -6,7 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
@@ -40,12 +41,18 @@ func modeTask(name string) schema.RawTask {
 	return raw
 }
 
-// modeTasks is the per-mode task table. It is keyed by mode name so TestFake_CoversEveryRegisteredMode
-// can assert it covers the registry EXACTLY — a ninth mode landing without fake support fails there
-// rather than silently degrading every demo/gate run that mode touches.
+// fixturedModes lists, by hand, every mode the fake has been checked against. It is a literal rather than
+// mode.Names(), so TestFake_CoversEveryRegisteredMode fails when a mode is registered without being added
+// here, instead of silently degrading every demo and gate run that mode touches.
+var fixturedModes = []string{
+	mode.Map, mode.Synthesize, mode.Catalog, mode.Challenge,
+	mode.Shortlist, mode.AICollab, mode.Compare, mode.Forecast,
+}
+
+// modeTasks is the per-mode task table, keyed by mode name.
 func modeTasks() map[string]schema.RawTask {
 	out := map[string]schema.RawTask{}
-	for _, name := range mode.Names() {
+	for _, name := range fixturedModes {
 		out[name] = modeTask(name)
 	}
 	return out
@@ -56,8 +63,8 @@ func modeTasks() map[string]schema.RawTask {
 // is only meaningful against the real prompt.
 func exploreOnce(t *testing.T, a *Adapter, spec mode.ModeSpec, raw schema.RawTask, modelName string) map[string]any {
 	t.Helper()
-	res, err := a.Invoke(context.Background(), model.Call{
-		Phase:  schema.PhaseExplore,
+	ctx := calllabel.With(context.Background(), "explorer", schema.PhaseExplore)
+	res, err := a.Invoke(ctx, modelcall.Call{
 		Model:  modelName,
 		Effort: "high",
 		Prompt: spec.Prompt(raw),
@@ -99,24 +106,36 @@ func TestFake_ValidAgainstEveryModeExplorerSchema(t *testing.T) {
 // TestFake_PanelDisagreesPerMode: a panel of fakes must produce genuinely DIFFERENT answers, or every
 // count, frontier and outlier the host computes is vacuous. Each explorer's answer stays schema-valid.
 func TestFake_PanelDisagreesPerMode(t *testing.T) {
-	// The two personas a panel gets: the construction tag (most modes) and the model suffix (the
-	// fixed-space modes, which share ONE registry entry per adapter NAME and so key on the per-call model).
+	// A panel shares ONE fake per adapter name (registry.Build), so the per-call model is what gives its
+	// members distinct personas.
 	for name, raw := range modeTasks() {
 		spec, _ := mode.Lookup(name)
 		t.Run(name, func(t *testing.T) {
+			shared := New("fake", "A", Valid)
 			seen := map[string]bool{}
-			for _, p := range []struct{ tag, model string }{{"A", "fake-a"}, {"B", "fake-b"}} {
-				resp := exploreOnce(t, New("fake", p.tag, Valid), spec, raw, p.model)
+			for _, model := range []string{"fake-a", "fake-b"} {
+				resp := exploreOnce(t, shared, spec, raw, model)
 				if err := schema.ValidateResponse(spec.ExplorerSchema(), resp); err != nil {
-					t.Fatalf("explorer %s: %v", p.tag, err)
+					t.Fatalf("explorer %s: %v", model, err)
 				}
 				b, _ := json.Marshal(resp)
 				seen[string(b)] = true
 			}
 			if len(seen) != 2 {
-				t.Errorf("mode %q: a 2-explorer panel of fakes produced IDENTICAL answers — nothing to synthesize", name)
+				t.Errorf("mode %q: a 2-explorer panel of one shared fake produced IDENTICAL answers — nothing to synthesize", name)
 			}
 		})
+	}
+}
+
+// A model with no one-letter suffix keeps the adapter's construction tag.
+func TestFake_PersonaFallsBackToTheTag(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"fake-a", "A"}, {"fake-B", "B"}, {"m-c", "C"}, {"m1", "T"}, {"fake-collator", "T"}, {"", "T"}, {"-", "T"},
+	} {
+		if got := New("fake", "T", Valid).as(tc.model).tag; got != tc.want {
+			t.Errorf("as(%q).tag = %q, want %q", tc.model, got, tc.want)
+		}
 	}
 }
 
@@ -144,11 +163,7 @@ func TestFake_AbstentionValidAgainstEveryModeSchema(t *testing.T) {
 // number of explorer schemas the single fake adapter has to satisfy.
 func TestFake_CoversEveryRegisteredMode(t *testing.T) {
 	registered := mode.Names()
-	covered := make([]string, 0, len(registered))
-	for name := range modeTasks() {
-		covered = append(covered, name)
-	}
-	slices.Sort(covered)
+	covered := slices.Sorted(slices.Values(fixturedModes))
 	if !slices.Equal(covered, registered) {
 		t.Fatalf("fake mode coverage drifted from the registry:\n covered:    %v\n registered: %v", covered, registered)
 	}

@@ -9,9 +9,9 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/registry"
@@ -31,8 +31,9 @@ type Manager struct {
 	acpInstances map[string]acpagent.Instance // resolved ACP adapter instances
 
 	cwd        string // directory used for scope resolution
-	savePath   string // profiles write target (profile.DefaultProfilesPath)
+	savePath   string // profiles write target: the loaded file, else profile.DefaultProfilesPath
 	sharedPath string // user-scope adapters.yaml write target
+	acpRemoval string // the ACP instance a NewForACPRemoval manager removes
 }
 
 // BlockedError reports that an adapter cannot be removed because roster slots still use it.
@@ -46,6 +47,17 @@ func (e *BlockedError) Error() string { return e.Message }
 // New returns a manager for cwd. It loads the discovered profiles file if one exists, otherwise a
 // single-profile set built from r, and resolves the adapter configuration.
 func New(cwd string, r roster.Roster) (*Manager, error) {
+	return newManager(cwd, r, "")
+}
+
+// NewForACPRemoval is New for a command that removes the ACP instance named removing: a reserved-name
+// entry under that name does not fail the load and is not loaded
+// (registry.ResolveACPInstancesForRemoval), so RemoveACP can repair the file.
+func NewForACPRemoval(cwd string, r roster.Roster, removing string) (*Manager, error) {
+	return newManager(cwd, r, removing)
+}
+
+func newManager(cwd string, r roster.Roster, removing string) (*Manager, error) {
 	if err := profile.CheckMisplaced(cwd); err != nil {
 		return nil, err
 	}
@@ -58,18 +70,21 @@ func New(cwd string, r roster.Roster) (*Manager, error) {
 		return nil, err
 	}
 	set := profile.FromRoster(r)
+	// A write goes back to the file the set was loaded from, so editing a user-scope set inside a
+	// repository does not copy it into a project file that would then shadow it. The file is read without
+	// validation, so an invalid profile does not block the writes that repair it or unrelated adapter
+	// writes; every profile write validates the whole set before saving.
 	if p, ok := profile.DiscoverProfiles(cwd); ok {
-		loaded, lerr := profile.Load(p)
+		loaded, lerr := profile.Read(p)
 		if lerr != nil {
 			return nil, lerr
 		}
-		set = loaded
+		set, savePath = loaded, p
 	}
-	def, err := set.Default()
-	if err != nil {
-		return nil, err
-	}
-	m := &Manager{profiles: set, roster: def.Roster(), cwd: cwd, savePath: savePath, sharedPath: sharedPath}
+	// The default profile's panel as written, valid or not, so a write that would orphan one of its
+	// adapters is still refused.
+	def, _ := set.Get(set.DefaultProfile)
+	m := &Manager{profiles: set, roster: def.Roster(), cwd: cwd, savePath: savePath, sharedPath: sharedPath, acpRemoval: removing}
 	if err := m.reresolveLocked(); err != nil {
 		return nil, err
 	}
@@ -84,7 +99,7 @@ func (m *Manager) reresolveLocked() error {
 	if err != nil {
 		return err
 	}
-	acpInsts, err := registry.ResolveACPInstances(m.cwd)
+	acpInsts, err := registry.ResolveACPInstancesForRemoval(m.cwd, m.acpRemoval)
 	if err != nil {
 		return err
 	}

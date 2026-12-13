@@ -17,10 +17,10 @@ from the arguments and environment the host starts them with, so they work on a 
 setup step. Saved configuration (`~/.aimesh`, a project `.aimesh/`, profiles, the model catalog) is for
 the CLI only; a project `.aimesh/` may still hold run records, but it is never read as configuration.
 
-The protocol transport is shared: `meshcore/mcp`, a hand-rolled, domain-free JSON-RPC 2.0 server over the
-newline-delimited framing MCP stdio uses (itself shared with `meshcore/acp`). Everything from
+The protocol transport is shared: `internal/mcp`, a hand-rolled, domain-free JSON-RPC 2.0 server over the
+newline-delimited framing MCP stdio uses (itself shared with `internal/acp`). Everything from
 [Protocol surface](#protocol-surface) to [Error model](#error-model) describes that shared transport and
-applies to both servers; the tools, schemas, job registry and admission governor are each app's own.
+applies to both servers; the tools, schemas, job registry and per-call limits are each app's own.
 
 The sections up to [Security posture](#security-posture) use `aimesh explore mcp` as the worked example.
 
@@ -47,7 +47,7 @@ aimesh may write a workspace (`--allow-writes`) and the optional root ceiling (`
 per-call: the caller is a model, and one that could grant itself an adapter, write access or a wider
 filesystem reach would make the grant meaningless. Everything a caller legitimately varies per run —
 the absolute workspace, extra `roots`, the panel and its model identifiers, `waitSeconds`,
-`maxParallel`, `dryRun`, `verifyReadiness` — is a tool parameter, so **one server entry serves many
+`maxParallel`, `dryRun`, `verifyReadiness`, and the per-call limit `callTimeoutSeconds` — is a tool parameter, so **one server entry serves many
 repos, folders and non-repos, and many simultaneous conversations, without editing a config or
 restarting the host.**
 
@@ -60,16 +60,20 @@ all. Launched with no `--adapter`, it still serves: `review_doctor` and `explore
 invalid (an unknown adapter name, an undefined variable in a path); `aimesh mcp` then serves the other
 domain and says so on stderr, and with `--only` it exits.
 
-`dryRun: true` is the one every calling model should know about: it resolves the plan, the panel and
-the preflight, then stops before the first model call and answers with `status: "planned"` and a
-`shape` object — the seats it would convene, the lanes it would call, the minimum and maximum model
-calls the run is bounded by, a `payload` naming every file those calls would carry with the
-byte total, and an `egress` list saying which destinations would receive that payload. Every
-configuration error a real run would raise is raised by it, for free. A model
-deciding whether a five-seat panel on a large tree is worth it has no other way to find out
-cheaply, and `payload.bytes` is the figure that decides it: the workspace is sent whole, once per
-seat, per round. Its `findings` array is empty because it looked at nothing, never because the tree
-was clean — branch on `status`, not on the count.
+`dryRun: true` is the one every calling model should know about. It resolves the plan and stops before
+the first model call, raising every configuration error a real run would raise, for free. The two
+domains answer in different shapes:
+
+- **`review_report`** answers with `status: "planned"` and a `shape` object — the seats it would
+  convene, the lanes it would call, the minimum and maximum model calls the run is bounded by, a
+  `payload` naming every file those calls would carry with the byte total, and an `egress` list saying
+  which destinations would receive that payload. A model deciding whether a five-seat panel on a large
+  tree is worth it has no other way to find out cheaply, and `payload.bytes` is the figure that decides
+  it: the workspace is sent whole, once per seat, per round. Its `findings` array is empty because it
+  looked at nothing, never because the tree was clean — branch on `status`, not on the count.
+- **`explore`** answers with `dryRun: true`, `state: "complete"` and a `shape` block — the panel, every
+  stage that would be called, a single exact `modelCalls` total (not a range) and the exact round-1
+  prompt. See [Common parameters](#common-parameters).
 
 ## At a glance
 
@@ -78,7 +82,7 @@ aimesh mcp         [--only review|explore] <flags of the domains served>
 aimesh explore mcp [--adapter <name>[=<path>]]... [--no-capture] <shared flags>
 aimesh review mcp  [--adapter <name>[=<path>]]... [--allow-writes] [--root <dir>]... [--allow-broad-root]
                    [--verify-cmd <cmd>]... [--verify-timeout <dur>] [--verify-baseline]
-                   [--allow-protected-paths] <shared flags>
+                   [--allow-protected-path <path>]... <shared flags>
 
 shared flags: [--protocol dual|legacy] [--framing newline|content-length]
               [--wait-seconds <n>] [--turn-timeout <dur>] [--strict-schema]
@@ -94,12 +98,16 @@ The per-domain commands serve exactly one domain each.
 | `--allow-writes` | review | Lets `review_remediate` with `output: "apply"` write the workspace. Without it aimesh never changes project content; `output: "patch"` still supplies the diff. |
 | `--root <dir>` | review | Optional **ceiling**, repeatable: every path a call declares must lie inside it. Without it a call may declare any absolute directory that is not the filesystem root, a home directory, a system tree or a protected directory. |
 | `--allow-broad-root` | review | Permit a `--root` that is normally refused as over-broad. Never waives the read denylist. |
+| `--allow-protected-path <path>` | review | Waive the protected-write rule for one path (a file, or a directory and everything under it) inside agent/IDE configuration such as `.claude` or `.vscode`. Repeatable. Must lie inside `--root` when one is set; `~` and environment variables are expanded as for `--root`. A waiver naming a secret, `.git` or `.aimesh` is refused at launch (exit 2, `scope_waiver_unwaivable`). No call can name one. See [security.md §2](security.md#2-what-is-refused-even-inside-an-allowed-root-the-denylist). |
 | `--no-capture` | explore | Do not write a run directory per run. |
 
-**Adapter names** are the built-in recipes: `claude-code`, `codex-cli`, `gemini-cli`, `agy-cli`,
-`cursor-cli`, `devin-cli`, `ollama`. An unknown name, a duplicate, an empty entry or an empty `name=` path
-refuses startup (`adapter_unknown`, `adapter_duplicate`, `adapter_empty_entry`, `adapter_empty_path`), as
-does setting both forms (`adapter_flag_env_conflict`). User-defined ACP adapters from saved configuration
+**Adapter names** are the built-in recipes: `claude-code`, `codex-cli`, `grok-cli`, `copilot-cli`,
+`gemini-cli`, `agy-cli`, `devin-cli`, `ollama`, and the hosted APIs `anthropic`, `openai` and
+`openrouter`, which have no CLI: name one bare, and put its key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`) in the server's environment. An unknown name, a duplicate, an empty entry, an
+empty `name=` path or a path for a hosted API refuses startup (`adapter_unknown`, `adapter_duplicate`,
+`adapter_empty_entry`, `adapter_empty_path`, `adapter_path_not_applicable`), as does setting both forms
+(`adapter_flag_env_conflict`). User-defined ACP adapters from saved configuration
 are not available here.
 
 **Path expansion** follows the platform the path was written for, so a path copied from that platform's
@@ -189,7 +197,9 @@ does not implement modernly is `-32022` (`UnsupportedProtocolVersionError`) carr
 
 **The era latch.** A process commits to ONE era and stays there:
 
-- A valid `initialize` latches **legacy**; a fully valid modern request latches **modern**.
+- A valid `initialize` latches **legacy**; a fully valid modern request latches **modern**. An
+  `initialize` whose params cannot be decoded (an array, `null`, a scalar, or wrongly typed fields) or
+  whose client capabilities are `null` is `-32602` before any handshake state exists, and latches nothing.
 - A request latches **only after it has passed every step that could reject it** — envelope, method,
   required `_meta`, supported version, and the method's own params — and the latch is a single atomic
   compare-and-set. So a malformed opener cannot strand the well-formed caller behind it, and **`-32022`
@@ -259,8 +269,7 @@ Trace Context and W3C Baggage formats respectively."
 A modern request that carries them has them **written into the run record**, verbatim — `run-state.json`'s
 `trace` object for `aimesh review mcp`, `manifest.json`'s for `aimesh explore mcp`. That is the whole feature: a
 run directory that can be correlated with whatever traced the caller. A request that carries none writes no
-`trace` key at all, so every run record without one is byte-identical to a record written before the field
-existed.
+`trace` key at all.
 
 **They are carried and never interpreted.** Nothing branches on a value, and a malformed `traceparent` is
 recorded exactly as it arrived rather than refused. The format MUST above binds the **sender**, and the
@@ -270,10 +279,14 @@ does not own. On the legacy era the keys are not part of the revision's `_meta` 
 that sends them anyway is not refused, and nothing reaches the record.
 
 **What this does NOT give you, said in the record itself.** The `trace` object carries
-`"measures": "correlation_only"`. No run in either app records token counts or cost — a real and
-documented observability gap — so a reader who finds a trace id must not conclude the run was metered.
-The constant exists so that the day a run *does* record spend, the value changes and a consumer can tell
-the two generations of the record apart rather than inferring it from which fields happen to be present.
+`"measures": "correlation_only"`: the trace field correlates and measures nothing, so a reader who finds a
+trace id must not conclude the run was metered. Neither app keeps a normalized whole-run spend total — a
+real and documented observability gap — with one exception: `remediationTeam.spend` in `run-state.json`
+sums the token and cost figures of the remediation team's calls only, counting only what the services
+reported. Some per-call artifacts do carry usage: a hosted-API adapter (`openrouter`, for example) writes
+the token counts and cost the service reported to that call's `stderr.txt` in the audit, as a `served:`
+line. Those are raw per-call figures, present only when the service reports them, and nothing else sums
+them.
 
 ### Progress
 
@@ -299,9 +312,17 @@ frames arrived" is worth nothing unless the same harness is shown to see them wh
 pipeline aborts, the subprocess tree is torn down, and nothing further is spent. The cancelled request
 receives **no response**: on `2025-06-18` the server **SHOULD NOT** send one and the client is told to ignore
 a late one anyway, and under `2026-07-28` over stdio it **MUST NOT** send any further message for that
-request at all. The receipt therefore lives elsewhere and always exists: the
-run record on disk, and the run itself, which stays reachable through its `runId` and through the caller's
-`idempotencyKey` in state `cancelled`.
+request at all. The outcome therefore lives elsewhere: the run itself, which stays reachable through its
+`runId` and through the caller's `idempotencyKey` in state `cancelled` for as long as the server process
+holds it in its run registry, and the run record on disk. Every review run writes that record; an
+exploration writes it only when capture is on (the default), so a server launched with `--no-capture`
+leaves nothing on disk to recover from after a restart. One case does not end `cancelled`: a review
+remediation whose write had already entered the commit when the cancel arrived completes, and its receipt
+says so (see [The write window](#the-write-window)); the run's record then carries that real outcome, not
+`cancelled`. When the client disconnects, the server cancels every in-flight run and waits for each to
+finish tearing down before it exits; this holds for `aimesh review mcp`, `aimesh explore mcp` and the
+combined `aimesh mcp` alike (an explore teardown that outlasts 30 seconds is reported on the diagnostics
+stream).
 
 ### Wire tolerance
 
@@ -313,18 +334,18 @@ still owed an answer it can act on. Unparseable input yields `-32700` and the se
 
 These servers spawn model CLIs, so the protocol stream is guarded in three places:
 
-1. `meshcore/mcp` writes JSON-RPC frames and nothing else to its output stream, and exposes a separate
+1. `internal/mcp` writes JSON-RPC frames and nothing else to its output stream, and exposes a separate
    `Diagnostics` sink so server-side logging has an explicit non-stdout home.
 2. **Both** servers **repoint `os.Stdout` at stderr** before serving; the protocol stream is the writer
    captured beforehand. Any stray print — from this process, from a library, or from a child that
    inherited the descriptor — lands on stderr instead of corrupting a frame.
-3. meshcore's adapters capture child stdio explicitly (`cmd.Stdout` is a buffer, never the parent's).
+3. modelcall's adapters capture child stdio explicitly (`cmd.Stdout` is a buffer, never the parent's).
 
 **Test coverage.** The real-binary stdout-purity test — driving the built binary over real stdio
 through a full run with progress and log notifications interleaved, asserting that every stdout line
 parses as JSON-RPC 2.0 — exists for **both** servers
-(`exploremesh/internal/surface/mcp/subprocess_test.go`,
-`reviewmesh/internal/surface/mcp/subprocess_test.go`). The reviewmesh one launches with
+(`internal/explore/surface/mcp/subprocess_test.go`,
+`internal/review/surface/mcp/subprocess_test.go`). The review one launches with
 `--allow-writes` on purpose: that launch prints a write notice *before* serving, so the test also
 proves the notice lands on stderr rather than in a frame.
 
@@ -334,16 +355,16 @@ proves the notice lands on stderr rather than in a frame.
 (`github.com/modelcontextprotocol/go-sdk`) as a **test-only** dependency: `initialize` →
 `notifications/initialized` → `tools/list` (including paged, with a cursor) → `tools/call` success →
 `tools/call` `isError` → protocol error → progress with **and** without a token → cancellation →
-`logging/setLevel` → `ping`. `go build` pulls none of it; either shipped binary's dependency set is
-unchanged (`GOWORK=off go list -deps ./cmd/...` contains no `modelcontextprotocol` entry).
+`logging/setLevel` → `ping`. `go build` pulls none of it: the `aimesh` binary's dependency set
+(`GOWORK=off go list -deps ./cmd/...`) contains no `modelcontextprotocol` entry.
 
 **Which revision this certifies, and by whose client.** There are **two** transcripts, and they are
 not equally strong. State the difference rather than average it:
 
 | Era | Client that walks it | Where |
 |---|---|---|
-| Legacy (`2025-06-18`, `2025-03-26`, `2024-11-05`) | the **official MCP Go SDK client**, `github.com/modelcontextprotocol/go-sdk v1.4.0` (test-only) | `*/internal/surface/mcp/conformance_test.go`, `subprocess_test.go` |
-| Modern (`2026-07-28`) | a **hand-written** client, over the real binary and real stdio | `*/internal/surface/mcp/modernsubprocess_test.go` |
+| Legacy (`2025-06-18`, `2025-03-26`, `2024-11-05`) | the **official MCP Go SDK client**, `github.com/modelcontextprotocol/go-sdk v1.4.0` (test-only) | `internal/{review,explore}/surface/mcp/conformance_test.go`, `subprocess_test.go` |
+| Modern (`2026-07-28`) | a **hand-written** client, over the real binary and real stdio | `internal/{review,explore}/surface/mcp/modernsubprocess_test.go` |
 
 **The modern transcript is the weaker of the two, and it is weaker on purpose.** A hand-rolled server
 checked only by a hand-rolled client proves that two pieces of the same author's understanding agree,
@@ -374,7 +395,7 @@ versions, and the two MUST NOTs below.
 Both run against **both** binaries. The legacy transcript is re-run unchanged and must stay
 byte-identical.
 
-The shared transport (`meshcore/mcp`) is the same code both servers run, but each transcript is walked
+The shared transport (`internal/mcp`) is the same code both servers run, but each transcript is walked
 against that server's own **tool layer** — so reviewmesh's tool list, its `destructiveHint` on the write
 tool, and its cancellation settlement are read back through a client nobody here wrote. reviewmesh keeps
 its in-repo client too: that one asserts the reviewmesh *contract* (which tools exist, what they refuse,
@@ -394,21 +415,26 @@ So every run-starting tool is job-shaped:
 - `explore_run_status` polls; `explore_run_result` fetches. Re-reading a finished run is free and never re-runs it.
 
 `waitSeconds` is **not** the run's own timeout. The run's wall clock is `--turn-timeout` (default 10
-minutes), set by the operator at launch, not by the caller.
+minutes), set by the operator at launch, not by the caller. Inside that budget, each single model call of
+a run — an exploration, or a review or remediation — is bounded by the caller's `callTimeoutSeconds`
+(default 600, at most 7200). A
+`callTimeoutSeconds` above the server's `--turn-timeout` is refused as invalid params naming
+`--turn-timeout`, because the run would be cut off before any call could use the longer limit; a caller
+that needs longer calls asks the operator to raise `--turn-timeout`.
 
 ### Run registry
 
-Runs are held per server process, bounded two independent ways because they fail differently:
+Runs are held per server process. The registry has one bound, retention:
 
 | Bound | Default | What it protects |
 |---|---|---|
 | retention | 50 finished runs / 1 hour | memory; a **running** run is never evicted (losing the handle would leave a live subprocess tree with nothing able to cancel it) |
 
-**There is no lifetime run cap.** A cumulative "this process may start N runs ever" bound is cleared
-by stopping and starting the server, so it was never the spend ceiling it read as — and a limit whose
-guarantee evaporates on restart is worse than none, because it invites an operator to rely on it. The
-in-flight bound is not cumulative, so there is nothing for a restart to reset. How much a client
-spends is governed by what it is instructed to ask for, and by the panel it composes per call.
+**There is no admission bound.** The registry does not limit how many runs start or run at once, and
+there is no lifetime run cap: a cumulative "this process may start N runs ever" bound is cleared by
+stopping and starting the server, so it would not be the spend ceiling it reads as. Concurrency inside
+one run is the caller's `maxParallel`. How much a client spends is governed by what it is instructed to
+ask for, and by the panel it composes per call.
 
 A `runId` that has been evicted comes back as an `isError` result with `reasonCode: "unknown_run_id"` — a
 legitimate outcome of the retention bound, not a malformed request.
@@ -463,8 +489,10 @@ remaining retention and decreases on each poll. Two caveats a client should know
 **`taskId` is durable for the life of the server process, not across restarts of it.** The registry is
 in memory. A `taskId` from a server that has since restarted is answered `-32602` — the honest answer,
 not a silently-empty task. The extension's overview describes a task id as a durable handle that
-survives a *client* restart; that much holds, because the server outlives the client. Surviving a
-*server* restart would need on-disk run records and is out of scope.
+survives a *client* restart. **Over stdio that does not hold here:** this server is a subprocess of its
+client, so a client restart closes stdin, the server cancels every in-flight run at EOF, and the
+registry — task handles and idempotency keys with it — is gone. A `taskId` survives only as long as the
+connection and the server process that issued it.
 
 **Cancellation.** Use `tasks/cancel`. `notifications/cancelled` **must not** be used for task
 cancellation and cannot achieve it here: once the `CreateTaskResult` is returned, the originating
@@ -473,11 +501,13 @@ nothing. The acknowledgement to `tasks/cancel` means **the cancel signal has bee
 context — nothing more.** It is not a promise about the terminal status. What this server does
 guarantee is stronger where it matters and weaker where it does not:
 
-> **Binding with respect to writes, cooperative with respect to terminal status.** A cancellation
-> delivered *before* a governed write window is entered guarantees that no byte is written to the live
-> workspace by that run, and the task reaches `cancelled`. A cancellation that arrives *after* the
-> window was entered is acknowledged identically, the commit completes, and the task reaches
-> `completed`. The extension explicitly permits the second.
+> **Binding with respect to writes, cooperative with respect to terminal status.** The cutoff is the
+> lock-protected entry into the commit (the commit gate), not the start of journaling or staging. A
+> cancellation delivered *before* the commit gate — including one that arrives while hunks are being
+> journaled or staged in the copy — guarantees that no byte is written to the live workspace by that
+> run, and the task reaches `cancelled`. A cancellation that arrives *after* the commit was entered is
+> acknowledged identically, the commit completes, and the task reaches `completed`. The extension
+> explicitly permits the second.
 
 **We decline `notifications/tasks`.** Task notifications ride `subscriptions/listen`; the extension
 makes them optional and polling the default. We advertise `listChanged: false` everywhere and adding a
@@ -516,23 +546,19 @@ client — is already there and already tested.
 | Tool | Spends? | Purpose |
 |---|---|---|
 | `explore` | **yes** | every mode, selected by the required `mode` parameter |
-| `explore_list` | no | the adapters this server was launched with and whether each can start, modes, admission limits |
+| `explore_list` | no | the adapters this server was launched with and whether each can start, modes, and `limits` (panel size, wait and argument bounds, plus the runs in flight and started, which are reported, not limited) |
 | `explore_doctor` | no | static readiness of the launched adapters |
 | `explore_run_status` | no | poll a run |
 | `explore_run_result` | no | fetch a run's full result |
-
-The mode split is deliberate. `challenge`/`compare`/`forecast` each require declarations the others do not,
-and a **flat, all-required** schema is filled correctly on the first try far more often than a
-conditionally-required one. `explore` covers exactly the modes whose parameter shape is the common one.
 
 ### Annotations
 
 | Tool | `readOnlyHint` | `openWorldHint` | `idempotentHint` | `destructiveHint` |
 |---|---|---|---|---|
-| `explore*` | **false** | **true** | **false** | false |
+| `explore` | **false** | **true** | **false** | false |
 | `explore_list`, `explore_doctor`, `explore_run_status`, `explore_run_result` | **true** | false | true | false |
 
-The explore tools spawn processes and spend money, so they are **not** read-only. A host uses these hints
+The `explore` tool spawns processes and spends money, so it is **not** read-only. A host uses these hints
 to decide whether to ask the human first; mis-marking a spending tool read-only is the single most
 dangerous mistake an annotation can make. Annotations are advisory — nothing server-side keys off them.
 
@@ -548,7 +574,8 @@ Every run-starting tool takes:
 | `panel` | ✓ | `{explorers[], collator}` — see below. There is no default panel |
 | `canonicalizers[]` | | exactly two seats, or omitted (the host derives them) |
 | `waitSeconds` | | 1..120, default 25 |
-| `maxParallel` | | ≥1. Bounds how many explorers invoke at once — wall clock only, never cost |
+| `maxParallel` | | ≥0 (negative is refused). Bounds how many explorers invoke at once; omitted or 0 runs the whole panel. Wall clock only, never cost |
+| `callTimeoutSeconds` | | 1..7200, default 600. The limit for each single model call; an explorer whose call runs past it is dropped, and the drop reason names the limit and how to raise it. Refused as invalid params when above the server's `--turn-timeout`. Echoed as `shape.callTimeoutSeconds` on a dry run and recorded in the run manifest |
 | `dryRun` | | resolve everything, spend nothing — see below |
 | `verifyReadiness` | | before the run, one bounded one-token call per distinct adapter/model/effort the panel names; any agent that cannot do real work halts the run before the panel is paid for. **Spends**; `dryRun` prices it |
 | `idempotencyKey` | | ≤200 chars. A repeat returns the **existing** run |
@@ -564,9 +591,13 @@ Two ways it differs from `aimesh review mcp`'s `dryRun`, both structural:
 
 - **`modelCalls` is one number, not a min/max pair.** A review iterates until adjudication converges;
   an exploration's round count is fixed by its mode contract and every other multiplier is settled
-  before the run starts. Report the number as given — only a halt makes it smaller.
-- **It proves nothing about reachability.** A review's static preflight is free, so its shape can
-  promise every adapter answered. exploremesh's first stage is the identity **pre-flight**, which
+  before the run starts. It is the planned count: a halt makes the real figure smaller, and replacing
+  an unavailable host-derived canonicalizer `b` makes it larger, by at most `shape.maxSubstitutionCalls`
+  (see [explore.md → When a derived slot `b` is unavailable](explore.md#commands)). Neither counts a
+  retry after a schema-invalid response.
+- **It proves nothing about reachability.** A review's static preflight is free and invokes nothing: it
+  establishes that each adapter is available (its binary or key is present), not that any adapter
+  answered. exploremesh's first stage is the identity **pre-flight**, which
   *invokes*; the stop sits in front of it. The claim is that nothing left is a configuration
   question, not that the collator replied. To find out whether the agents can do real work, pass
   `verifyReadiness: true`; with `dryRun` its calls appear as a `readiness` stage in `shape.calls` and
@@ -599,7 +630,9 @@ exploration must satisfy, while the axes are what the option set is measured on.
 different meanings are a first-try error generator.
 
 `mode` is required on `explore` rather than defaulted, because a server-side default would make the same
-call mean different things on different installs — a difference a machine caller cannot see.
+call mean different things on different installs — a difference a machine caller cannot see. The CLI
+(profile `defaultMode`, else `map`) and ACP (`map`) accept an absent mode; a client that sends `mode`
+explicitly gets identical behaviour on all three surfaces.
 
 ### `panel`: every call composes its own
 
@@ -645,7 +678,7 @@ There is **no** `summary` vs `full` detail parameter. The result is always compl
 > that matches no branch fails the build rather than reaching a client. The pair exists because a result
 > builder and its declared schema drift apart one rare state at a time (a cancelled call, a still-running
 > run). Both servers are validated against the same subset validator — literally one package,
-> [`meshcore/jsonschema`](../meshcore/jsonschema) — so neither can be held to a looser standard than
+> [`internal/jsonschema`](../internal/jsonschema) — so neither can be held to a looser standard than
 > the other.
 
 #### `--strict-schema`: the same check, opt-in, at send time
@@ -653,7 +686,8 @@ There is **no** `summary` vs `full` detail parameter. The result is always compl
 Build-time validation cannot speak for a payload the tests do not construct — a field whose value depends
 on a provider's output, a branch reached only by a rare halt. So both servers accept `--strict-schema`
 (or `AIMESH_MCP_STRICT_SCHEMA=1`), which validates every `structuredContent` against its own tool's
-declared `outputSchema` **immediately before the frame is written**.
+declared `outputSchema` **immediately before the frame is written** — a `tools/call` result and the
+result a `tasks/get` returns for a task alike.
 
 - **On a violation the call fails loudly.** The result becomes an `isError` internal-error naming the
   offending tool and quoting the validator, and it carries **no** `structuredContent` — the only
@@ -701,16 +735,23 @@ retrievability.
 payload), and `receipt.patchSha256`. Fetch with `resources/read`, verify against the digest:
 
 ```jsonc
-{ "name": "review_remediate", "arguments": { "fromRun": "run-9f3c…", "workspace": "/abs/project", "output": "patch" } }
-// ← content: [ {"type":"text", …}, {"type":"resource_link", "uri":"aimesh://run/run-4a1b…/patch", "mimeType":"text/x-diff"} ]
-//   receipt: { patchArtifact: "patches/changes.patch", patchSha256: "sha256:…", patchResource: "aimesh://run/run-4a1b…/patch" }
+{ "name": "review_remediate", "arguments": { "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/abs/project", "output": "patch" } }
+// ← content: [ {"type":"text", …}, {"type":"resource_link", "uri":"aimesh://run/20260728T141502-0187-4a1b…/patch", "mimeType":"text/x-diff"} ]
+//   receipt: { patchArtifact: "patches/changes.patch", patchSha256: "sha256:…", patchResource: "aimesh://run/20260728T141502-0187-4a1b…/patch" }
 
-{ "method": "resources/read", "params": { "uri": "aimesh://run/run-4a1b…/patch" } }
-// ← contents: [ { "uri": "aimesh://run/run-4a1b…/patch", "mimeType": "text/x-diff", "text": "--- a/…" } ]
+{ "method": "resources/read", "params": { "uri": "aimesh://run/20260728T141502-0187-4a1b…/patch" } }
+// ← contents: [ { "uri": "aimesh://run/20260728T141502-0187-4a1b…/patch", "mimeType": "text/x-diff", "text": "--- a/…" } ]
 ```
 
 The patch is **linked, never inlined**, at any size. A truncated-but-syntactically-valid diff reads as
 complete, which is worse than a reference.
+
+**A patch larger than 4 MiB cannot be fetched over MCP.** `resources/read` refuses any artifact over its
+4 MiB bound (below), and the patch has no other channel on this surface: the remediation still succeeds
+and its receipt still names the resource and its digest, but the read is refused. Such a patch exists
+only in the run directory on the server's machine. A caller that must receive every patch should treat
+a refused read of `patch` as "patch not delivered" and narrow the remediation (fewer findings per apply)
+or use the CLI.
 
 **What a resource read enforces.** The store resolves a *registration*, never a caller-supplied path, so
 there is no request shape that reaches a file the server did not itself publish — an unpublished URI is
@@ -719,7 +760,9 @@ no-follow, regular-file-only path the containment layer uses (`workspace.ReadUnd
 4 MiB and **refuses** an oversized artifact rather than truncating it, and when the artifact was
 published with a recorded digest that digest is **re-verified on every read** — an artifact that no
 longer matches what its receipt says is refused rather than served as though the receipt still described
-it.
+it. A read that fails for any reason other than a containment refusal returns a fixed message with
+`reasonCode: "artifact_unreadable"` and no path; the detail goes to the server's diagnostics stream, so
+a failure never discloses the run directory.
 
 **Retention follows the run.** A run's resources are dropped when the run is evicted from the registry, at
 the same moment `explore_run_result` stops answering for it. See [Known gaps](#known-gaps).
@@ -754,16 +797,50 @@ against every emitted payload in the build (see the note under [Results](#result
   quorum. A mode that emits no counts sets `countsEmitted: false` with a note, rather than omitting the
   block: an absent key and an honest "this mode does not count" are different facts.
 - **`identityCaveats`** — every seat whose model identity could not be verified, with the evidence tier and
-  the caveat text. An **empty array is the positive statement** that every seat was verified — which is why
-  it is required rather than omitted when empty. A synthesis from an unverifiable model must not read like
-  one from a verified model.
-- **`panel`** — `requested` **and** `executed`. A seat that dropped mid-run is visible only by comparing
-  the two halves. `requested.source` is always `"adhoc"`: every call composes its panel.
+  the caveat text. An explorer's entry also names which of its calls it was: `round` (the explorer round)
+  or `phase: "confirm"` (the confirmation round). An **empty array is the positive statement** that every
+  seat was verified — which is why it is required rather than omitted when empty. A synthesis from an
+  unverifiable model must not read like one from a verified model.
+- **`panel`** — `requested` **and** `executed`. A seat that dropped mid-run is visible by comparing the
+  two halves, and `executed.droppedExplorers` names each dropped explorer with its reason. `requested.source` is always `"adhoc"`: every call composes its panel.
+  `executed.canonicalizers` lists the identities whose calls actually proposed the canonicalization, in
+  call order, with a substitute in place of the call it replaced; before canonicalization runs, or in a
+  mode without it, it lists the requested identities (empty when the host derives them —
+  `canonicalizerSource` says which).
 - `result` — the mode's own terminal detail, with its honesty pairs intact: a ballot's `decision` label
   beside its counts, a comparison's `disagreedCells`/`rankingWithheld` beside its Pareto frontier, a
-  forecast's `computedBy`/`poolingRule` beside its aggregate.
+  forecast's `computedBy`/`poolingRule` beside its aggregate. It also carries the mode's **full result
+  lists**:
 
-The governance and mode-detail projections are computed by `exploremesh/internal/surface/runview`, shared
+  | Mode | Lists (and other result fields) |
+  |---|---|
+  | `map` | `findingList`, `disagreementList` |
+  | `synthesize` | `componentProvenanceList`, `minorityReportList`, plus `rationale` |
+  | `catalog` | `clusters`, plus `proposedDimensions` and `coverageNotes` |
+  | `challenge`, `ai-collab` | `register`, `survivingStrengthList` |
+  | `shortlist` | `ranking` (the ranked candidates with their tallies), `rejectList`, plus `conditionalRanking` when the candidate universe is contested |
+  | `compare` | `cells`, `paretoEntries`, `dominatedList`, `excludedByFilterList`, `incomparableList`, `missingEvidenceList`, and `scalarOrder` only when every scored axis has a weight (otherwise there is none, and `rankingWithheld` says why) |
+  | `forecast` | `individualEstimates` (the attributed estimates that were pooled), `outlierList`, `rejectedEstimateList`, `assumptions` |
+  | a degraded run | `degraded: true`, `degradedClass`, `degradedReason`, `degradedDetail`, `label`, and the lists `envelopes`, `claimIndex`, `degradedRegister` |
+
+  `conditionalRanking` (`contestedMappings` — a count — `contestedCanonicalIds`, `note`) marks a shortlist
+  in which no entry is definitively ranked: every entry carries `withheld_conditional_ranking` or
+  `withheld_contested_partition`. See [explore.md → Commands](explore.md#commands). A candidate no ballot
+  placed is never in `ranking`, so the shortlist can be shorter than the cut (tally rule
+  `host-ballot-tally@v2`); a candidate no ballot placed appears in `rejectList`.
+
+  A halted exploration that still computed a degraded artifact returns it as `degraded` in the halt's
+  structured content, with a text note; ACP returns it in the halt error's `data.degraded`.
+
+  Each list is shaped `{items, total, truncated, note?}` and is capped at **200 items or 256 KiB** of
+  encoded items. Past the cap it is cut in order and marked `truncated: true`, `total` still counts every
+  item, and `note` points to `synthesis.json` in the captured run, which holds the whole list. No item is
+  dropped without that mark.
+- `narrativeUnavailable` — top level, present only when a fixed-space run (`compare`, `forecast`)
+  completed without the collator's narrative: the reason. The host-computed result is complete; report
+  both. See [explore.md → When a fixed-space narrative fails](explore.md#when-a-fixed-space-narrative-fails).
+
+The governance and mode-detail projections are computed by `internal/explore/surface/runview`, shared
 with the ACP surface, so the two surfaces cannot drift on what a run reported.
 
 ### `instructions`
@@ -808,14 +885,18 @@ Two carriers, and the split is deliberate.
 ```
 
 JSON-RPC `error.data` is routinely flattened or dropped by clients — the halt taxonomy would be lost
-exactly when the model needs it in order to react. Identity mismatch, adapter failure, quota, an admission
-refusal and an unknown `runId` all take this path. Branch on `reasonCode`, never on the message text.
+exactly when the model needs it in order to react. Identity mismatch, adapter failure, quota and an
+unknown `runId` all take this path. Branch on `reasonCode`, never on the message text.
 
 `exitCode` and `haltClass` are always present on a halt. `failure` is present only when the halt has a
-structured breakdown to give (an admission refusal, for instance, has none). **`reasonCode` is never
-empty, on either server**: an error nobody classified still yields a code-shaped reason from meshcore's
+structured breakdown to give; not every halt has one. **`reasonCode` is never
+empty, on either server**: an error nobody classified still yields a code-shaped reason from `internal/fault`'s
 stable per-exit-code table (`internal_error`), never `""` and never a sentence. A cancelled run says
-`run_cancelled`. Branch on it directly — there is no empty case to special-case.
+`run_cancelled` (with `haltClass: "cancelled"`) on this wire, on both servers. A cancelled review run
+records the same `run_cancelled` in its on-disk `halt-record.json`. A write run (`review_remediate`, or a
+`patch`/`apply` run) cancelled at a write-window boundary records `remediate_cancelled` on its halt
+record and receipt instead, so a reader of the run record can tell a cancelled write from a cancelled
+review. Branch on `reasonCode` directly — there is no empty case to special-case.
 
 `exitCode` is the shared aimesh halt taxonomy (see [architecture.md](architecture.md#halt-taxonomy)): 3
 config, 4 adapter, 5 model/identity, 6 containment, 7 policy/cap, 8 internal.
@@ -841,8 +922,7 @@ the field and the accepted values, so the corrected call is derivable rather tha
 | Modern request naming a version we do not implement modernly | `-32022` (`UnsupportedProtocolVersionError`) with `data.supported` + `data.requested` — the one **recognized modern error**, so a probing client stays modern and retries from the list rather than falling back to `initialize` |
 | `ping` / `logging/setLevel` on the modern era | `-32601`, naming the replacement |
 | Modern request on a legacy-latched process (or the reverse) | `-32600` / `-32601`, teaching: start a new process for the other era |
-| Admission refusal | `isError`, `haltClass: policy`, exit 7 |
-| Run halt (adapter, config, containment, unparseable output) | `isError`, the halt's own class. **Model identity is never one of these** — it is reported in `identityCaveats` and the run completes normally. |
+| Run halt (adapter, config, containment, unparseable output, a proven identity mismatch) | `isError`, the halt's own class. A proven mismatch is exit 5 with `reasonCode: model_identity_mismatch` (review `haltClass: E`; explore `haltClass: model`). **Any weaker identity status is never a halt** — it is reported in `identityCaveats` and the run completes normally. |
 | Unknown / expired `runId` | `isError`, `reasonCode: unknown_run_id` |
 | Remediation that COMMITTED but refused a protected-path finding | `isError`, `state: "complete"`, `outcome: "partial_refusal"`, `reasonCode: apply_refused_protected_path` — see [Partial refusal](#partial-refusal-a-protected-path-target-does-not-discard-the-run) |
 
@@ -861,13 +941,19 @@ names the limit and the current count**.
 
 | Control | Default | Refusal |
 |---|---|---|
-| Panel size | 2..16 | `-32602`, naming the cap |
+| Panel size | explore: 2..16 explorers; review: 1..16 reviewers | `-32602`, naming the cap |
 | Arguments per call | 1 MiB | `-32602`, naming the limit |
 | `waitSeconds` | 1..120 | `-32602` |
-| `idempotencyKey` | — | a duplicate returns the **existing** run, active or finished; it never re-spends |
+| `idempotencyKey` | — | a duplicate sent to the **same server process** while the run is still in its registry returns the **existing** run, active or finished; it never re-spends. On `aimesh review mcp` the key is also bound to the tool and the run-forming arguments: a reuse with different ones is `-32602` |
 
-The idempotency guard is checked **before** admission accounting: a retry after a dropped connection must
-return the original run, not a second panel billed to the same person for the same question.
+The idempotency guard is checked **before** a run is admitted, so a retry of a dropped *request* on the
+same connection returns the original run rather than a second panel billed to the same person for the
+same question. **It does not survive a dropped connection.** The keys live in the in-memory
+[run registry](#run-registry): when the stdio transport reaches EOF the server cancels every in-flight
+run and the keys go with it, and an evicted finished run's key is gone too. Reissuing the call on a new
+server process starts — and pays for — a new run. A caller that must not double-spend after a
+reconnect should first look for the earlier run's result through its own records rather than retrying
+blind.
 
 Concurrency is set per call with `maxParallel` rather than at launch: the right bound depends on the
 caller's machine (memory, local model weights) and on provider rate limits, neither of which the server
@@ -875,8 +961,11 @@ can see. It limits parallelism only; every seat or explorer still runs.
 
 ## Security posture
 
-Both servers share the first, third, fourth and last of these; the reviewmesh-specific posture (per-call
-scope and the write primitive) is in [aimesh review mcp](#aimesh-review-mcp).
+Both servers share the first, second and last of these. The bullets that name `explore` tools —
+no filesystem reads, the sanitized `explore_list`/`explore_doctor`, static doctor, run capture —
+describe `aimesh explore mcp` only: `aimesh review mcp` **does** read the files under the absolute
+`workspace`, `roots` and authority paths a call declares. Its posture (per-call scope, the sanitized
+`review_list`/`review_doctor`, and the write primitive) is in [aimesh review mcp](#aimesh-review-mcp).
 
 - **No configuration, read or written.** The server reads no saved aimesh configuration, and there is no
   setup, repair, adapter-add or model-key tool, and no parameter that reaches configuration. Its adapters
@@ -884,13 +973,13 @@ scope and the write primitive) is in [aimesh review mcp](#aimesh-review-mcp).
 - **Egress is bounded by the named adapters.** Content a call sends reaches only the adapters the operator
   named with `--adapter` (or `AIMESH_ADAPTERS`). Naming an adapter is the operator's decision about who may
   receive content; nothing on the wire adds one.
-- **No filesystem reads.** The artifact under review is supplied inline. There is no path parameter on any
-  explore tool.
+- **No filesystem reads (explore only).** The artifact under exploration is supplied inline. There is no
+  path parameter on any explore tool.
 - **`explore_list` and `explore_doctor` are sanitized.** They report adapter identifiers, their availability, modes
   and readiness booleans — and **no binary paths, launch arguments or environment detail**. A tool result
   is inference input for a third party: whatever these return is likely to end up in someone else's model
   provider's logs. The projection types carry no path field at all, so the rule cannot be forgotten by the
-  next person to add a field; readiness details composed by meshcore (which legitimately name where a
+  next person to add a field; readiness details composed by the adapters and `internal/doctor` (which legitimately name where a
   binary was found) are redacted to `<path>` on the way out, and the redaction is **visible** rather than
   silent.
 - **`explore_doctor` is static only.** No model call is made and nothing is spent, which is what lets it
@@ -910,24 +999,25 @@ scope and the write primitive) is in [aimesh review mcp](#aimesh-review-mcp).
 
 | Tool | Fields |
 |---|---|
-| `explore_list` | `adapters[]` (`name`, `kind` `shell`\|`fake`, `available`, `reason` when not available, `source` `flag`\|`env`, `identityEvidenceCapability`), `modes[]`, `limits`, `note` |
+| `explore_list` | `adapters[]` (`name`, `kind` `shell`\|`http`\|`fake`, `available`, `reason` when not available, `source` `flag`\|`env`, `identityEvidenceCapability`), `modes[]`, `limits`, `note` |
 | `explore_doctor` | `ok` (at least one launched adapter can start), `checks[]` (`adapters` when none was named, else one `adapter: <name>` row each), `protocolMode`, `protocolEra`, `note` |
 
 ## `aimesh review mcp`
 
 ```bash
 aimesh review mcp [--adapter <name>[=<path>]]... [--allow-writes]
-                  [--root <dir>]... [--allow-broad-root]
+                  [--root <dir>]... [--allow-broad-root] [--allow-protected-path <path>]...
+                  [--verify-cmd <cmd>]... [--verify-timeout <dur>] [--verify-baseline]
                   [--protocol dual|legacy] [--framing newline|content-length]
-                  [--wait-seconds <n>] [--turn-timeout <dur>]
+                  [--wait-seconds <n>] [--turn-timeout <dur>] [--strict-schema]
 ```
 
 ```json
 { "mcpServers": { "reviewmesh": { "command": "aimesh", "args": ["review", "mcp", "--adapter", "claude-code", "--adapter", "codex-cli"] } } }
 ```
 
-Everything above about the transport, the job shape, the run registry, the error model and the admission
-governor applies unchanged. What follows is what is different — and all of it follows from one fact:
+Everything above about the transport, the job shape, the run registry, the error model and the per-call
+limits applies unchanged. What follows is what is different — and all of it follows from one fact:
 **this server takes filesystem paths, and one of its tools writes.**
 
 ### Scope is declared per call
@@ -942,15 +1032,29 @@ directories it is about**, and that call is judged against exactly those:
 - **`roots[]`** adds other absolute directories the call reads — for example the project folder that holds
   authority documents while the workspace is a temporary copy. Each follows the same rules as the workspace.
 - No declared path may be the filesystem root, a home directory or its parent, a system or shared tree, or a
-  protected directory; the non-overridable read denylist still applies inside every declared path.
+  secret path; the read denylist, which nothing waives, still applies inside every declared path. A
+  workspace that is, or sits inside, `.git` or agent/IDE configuration (`.claude`, `.cursor`, `.codex`,
+  `.gemini`, `.vscode`, `.idea`, `.windsurf`, `.mcp.json`) is refused too — **unless the operator launched
+  the server with `--allow-protected-path` naming that workspace or a directory above it** (inside the
+  `--root` ceiling when one is set), which admits it and permits writes at or under the waived path. A root
+  inside `.git` is refused whatever the launch flags; `.git`, `.aimesh` and secret paths are never
+  writable, and root confinement still applies. With no ceiling, a waiver applies to a call only inside
+  the paths that call declares. See
+  [security.md §2](security.md#2-what-is-refused-even-inside-an-allowed-root-the-denylist).
 - **`--root <dir>`** (repeatable) is an optional operator **ceiling**: every declared path must lie inside
   it (`scope_outside_root_ceiling`). `--allow-broad-root` is the explicit, recorded opt-in for a `--root`
   the degenerate rule would refuse; it never waives the denylist, and a path a call declares can never
   waive it.
 - A legacy client that declares `capabilities.roots` answers `roots/list`; those roots only **narrow**:
-  every declared path must also lie inside them. A modern client has no `roots/list`, and declares its
-  scope on the call.
+  every declared path must also lie inside them. Only local `file://` roots count: a root list with no
+  `file://` entry (empty, or only other URI schemes) narrows nothing, and the `--root` ceiling still
+  bounds every call. A modern client has no `roots/list`, and declares its scope on the call.
 - An `inlineWorkspace` consumes no scope: its content is materialized into a directory this process owns.
+  A present `inlineWorkspace` is judged by presence, not size: `{}` alone is refused as empty, and `{}`
+  beside `workspace` is refused as ambiguous.
+  It is bounded at 200 entries, 256 KiB per file and 768 KiB in total, the same bounds as ACP.
+- A blank `--root` value (or one that expands to blank) is refused at launch with `acp_root_unusable`,
+  never read as "no ceiling".
 
 The implementation is shared with the ACP surface (`internal/review/surface/acp/roots.go`), so the two
 agent surfaces cannot diverge on what a call may read.
@@ -961,22 +1065,22 @@ agent surfaces cannot diverge on what a call may read.
 |---|---|---|---|
 | `review_report` | **yes** | no | run the governed cycle; return the adjudicated findings with per-seat provenance |
 | `review_remediate` | **yes** | with `output: "apply"` only | produce the diff for, or apply, an already-adjudicated accepted set — listed on every server |
-| `review_list` | no | no | the launched adapters and their availability, the write modes (`report`/`patch`/`apply` — reviewmesh's sense of "mode", not exploremesh's exploration modes), who performs writes, the ceiling count, and the admission limits |
+| `review_list` | no | no | the launched adapters and their availability, the write modes (`report`/`patch`/`apply` — reviewmesh's sense of "mode", not exploremesh's exploration modes), who performs writes, the ceiling count, and `limits` (per-call bounds, plus run counts that are reported, not limited) |
 | `review_doctor` | no | no | static readiness of the launched adapters, plus who performs writes |
+| `review_run_status` | no | no | poll a run |
+| `review_run_result` | no | no | fetch a run's full result (or a remediation's receipt) |
 
 #### `review_list` and `review_doctor` payloads
 
 | Tool | Fields |
 |---|---|
-| `review_list` | `adapters[]` (`name`, `displayName`, `kind` `shell`\|`fake`, `available`, `reason`, `source` `flag`\|`env`, `identityEvidenceCapability`), `modes[]`, `limits`, `remediation` (`writes`, `diffAvailable`, `note`), `roots` (`ceiling`: the number of `--root` directories), `note` |
+| `review_list` | `adapters[]` (`name`, `displayName`, `kind` `shell`\|`http`\|`fake`, `available`, `reason`, `source` `flag`\|`env`, `identityEvidenceCapability`), `modes[]`, `limits`, `remediation` (`writes`, `diffAvailable`, `note`), `roots` (`ceiling`: the number of `--root` directories), `note` |
 | `review_doctor` | `ok`, `checks[]`, `writes`, `diffAvailable`, `rootCeiling`, `verify` (`commands` count, `baseline`, `timeoutSeconds` — never the commands), `protocolMode`, `protocolEra`, `note` |
 
 `writes` is `"aimesh"` when the server was launched with `--allow-writes` (so `output: "apply"` writes the
 workspace) and `"agent"` otherwise (aimesh changes no project content; ask for `output: "patch"` and apply
 the diff yourself). `diffAvailable` is always `true`. No path — adapter binary, ceiling directory or
 workspace — appears in either payload.
-| `review_run_status` | no | no | poll a run |
-| `review_run_result` | no | no | fetch a run's full result (or a remediation's receipt) |
 
 #### Annotations
 
@@ -1002,13 +1106,19 @@ writes a run directory, and it changes no workspace file.
 | Field | Required | Notes |
 |---|---|---|
 | `workspace` **XOR** `inlineWorkspace` | ✓ | strict top-level `oneOf`. `workspace` is an **absolute** directory — see [Scope](#scope-is-declared-per-call) |
-| `panel` | ✓ | `{reviewers[], author_remediator, cross_check?, verifier?}` — see below |
+| `panel` | ✓ | `{reviewers[], author_remediator, cross_check?, verifier?, remediation_worker?}` — see below |
 | `roots[]` | | extra absolute directories the call reads |
 | `authority[]` | | the authority manifest — see below |
+| `paths[]` | | review only these **workspace-relative** paths or globs (the CLI's `--path`) — see [File scope](#file-scope-paths-changedsince-changedvs) |
+| `changedSince` | | review only files modified within a window (the CLI's `--changed-since`): a duration or an RFC3339 stamp |
+| `changedVs` | | review only files changed against `diff`, `staged` or a ref (the CLI's `--changed-vs`); needs a git repository |
+| `workspaceOverrides` | | `{include[], exclude[]}`, the CLI's `workspace` configuration section: workspace-relative paths that re-include a directory excluded only by a generic build or dependency name, or that add exclusions — see [review.md → What a review leaves out](review.md#what-a-review-leaves-out-workspace-exclusions). Strictly decoded; an invalid entry is invalid params with its `reasonCode` (`workspace_override_path_invalid`, `workspace_include_protected`, `workspace_override_path_missing`) before any model call. Applies to inline workspaces too |
 | `waitSeconds` | | 1..120, default 25 |
-| `maxParallel` | | ≥1. Bounds how many reviewer seats invoke at once — wall clock only |
-| `dryRun` | | resolve everything, spend nothing: `status: "planned"` and a `shape` |
+| `maxParallel` | | ≥0 (negative is refused). Bounds how many reviewer seats invoke at once; omitted or 0 runs the whole panel. Wall clock only |
+| `callTimeoutSeconds` | | 1..7200, default 600. The limit for each single model call (the CLI's `--call-timeout`); a reviewer seat whose call runs past it is lost to the panel, any other lane's halts the run, and either message names the limit, how to raise it and the seat's effort. Refused as invalid params when above the server's `--turn-timeout`. Echoed as `shape.callTimeoutSeconds` on a dry run and recorded in `run-state.json` |
+| `dryRun` | | resolve everything, spend nothing: `status: "planned"` and a `shape`. The text content renders the shape as a plan (seat and lane counts, the call range) and states that no model was contacted and no model identity was verified |
 | `verifyReadiness` | | before dispatch, one bounded one-token call per distinct adapter/model; **spends**, and `dryRun` prices it |
+| `includeHostReview` | | the CLI's `--include-host-review`: a report-only pass in which `author_remediator` reviews too; its findings carry `source: "author_self_review"` and are never written, including by a later `review_remediate`. **Spends**, and `dryRun` prices it. `review_remediate` refuses it as invalid params (`host_self_review_mode_invalid`) |
 | `idempotencyKey` | | ≤200 chars. A repeat returns the **existing** run |
 
 `panel` is **required**:
@@ -1028,6 +1138,12 @@ writes a run directory, and it changes no workspace file.
   caller never saw.
 - **`cross_check`** and **`verifier`** — optional. A run without them does not perform those steps and lists
   them in the result's `shape.skippedSteps`.
+- **`remediation_worker`** — optional. When named, a run that writes drafts each finding's edits with
+  this seat and the `author_remediator` checks them, taking over when the worker fails twice (see
+  [review.md → The remediation team](review.md#the-remediation-team)). It must differ from
+  `author_remediator` in adapter or model; an identical seat is invalid params with `reasonCode`
+  `remediation_worker_same_as_lead`. `review_report` accepts it and writes nothing, so it lists
+  `remediation_worker` in `shape.skippedSteps`.
 - A single-slot role seat takes no `effort` (refused rather than silently dropped); put an effort-bearing
   identifier in its `model` instead.
 - Every seat names an adapter the server was launched with whose CLI can start now, and the exact model
@@ -1039,13 +1155,39 @@ A `profile` key is an unknown field: the server reads no saved profiles.
 `authority[]` entries are `{name, path XOR content, mediaType?, expectedHash?, completeness?, ranges?}` —
 the same declaration the CLI takes via `--authority-manifest` and ACP via `_meta.reviewmesh.authority[]`,
 enforced by the same engine and therefore with the identical fail-closed rules: root-scoped path reads,
-hash pinning, **no silent truncation** (an oversized `requireFull` document is a refusal, not a shortened
-prompt), and inline `content` is **report-mode only** and excluded from the host-adjudication prompt. The
-budget is the same everywhere: **8 documents, 64 KiB embedded per document, 192 KiB total** — and the
-tool schema's `maxItems` is *derived from* the engine's constant rather than restated beside it, with a
-test asserting the two agree, so a caller learns the bound from the declaration instead of from a refusal.
+hash pinning, **no silent truncation** (a `requireFull` document is embedded whole at any size; partial
+inclusion happens only through declared `ranges`), and inline `content` is **report-mode only** and
+excluded from the host-adjudication prompt. There is no byte budget; the one cap is the same everywhere:
+**8 documents** (`authority_too_many_docs`) — and the tool schema's `maxItems` is *derived from* the
+engine's constant rather than restated beside it, with a test asserting the two agree, so a caller learns
+the bound from the declaration instead of from a refusal.
 "Exactly one
-of `path`/`content`" is enforced by the server rather than expressed as a schema `oneOf`.
+of `path`/`content`" is enforced by the server rather than expressed as a schema `oneOf`. A `path` must be
+**absolute** and inside the call's declared scope: a relative one is refused (`-32602`,
+`scope_call_path_relative`) before anything is read, because this server shares no working directory with
+its caller. (The CLI resolves a typed relative path against its own working directory.)
+
+#### File scope: `paths`, `changedSince`, `changedVs`
+
+These are the CLI's `--path`, `--changed-since` and `--changed-vs`, with the same semantics: the same run
+code builds the selection, several selectors select the **union** of their files, and the result carries
+the same `scope` block (see [review.md → Reviewing part of a tree](review.md#reviewing-part-of-a-tree-scope)).
+
+- **`paths`** are **workspace-relative**, as on the CLI, and resolve against the call's absolute
+  `workspace` (or the directory an `inlineWorkspace` is materialized into). An absolute path is refused
+  (`scope_invalid`). Each path is then judged by the call's scope resolver — a plain path as written, a
+  glob by the directory prefix before its first wildcard — so a path outside the declared roots
+  (`scope_outside_root`) or on the read denylist (`scope_read_denied`) is a containment halt (M6), never
+  a silently narrower review.
+- **`changedSince`** takes a duration (`"2h"`) or an RFC3339 stamp and works in any directory.
+- **`changedVs`** takes `diff`, `staged` or a ref, and needs a git repository; elsewhere it is refused
+  (`scope_baseline_unavailable`).
+- A selector that matches no file is refused (`scope_selected_nothing`) rather than falling back to the
+  whole tree; a present but empty `paths` array is refused the same way. An unparseable window is
+  `scope_invalid`.
+
+All three are refused on `review_remediate` (`-32602`): a remediation acts on the files its source run
+selected and cannot re-select them.
 
 #### Result
 
@@ -1063,13 +1205,17 @@ rather than promised in prose:
 
 | Field | Why it is required |
 |---|---|
-| `findings[]` | each with `supportingSeats[{seatId, adapter, model, identityTier}]`, host-computed `agreementCount`, `dissentingSeats[]`, the qualifiers that say what the count was worth (`distinctModels`, `agreementIndependence`) and what the seats that ran did with it (`consensus`), and `applyable: false` + `applyRefusalReason` when the write-path rule refused it |
+| `findings[]` | each with `supportingSeats[{seatId, adapter, model, identityTier}]`, host-computed `agreementCount`, `dissentingSeats[]`, the qualifiers that say what the count was worth (`distinctModels`, `agreementIndependence`) and what the seats that ran did with it (`consensus`), and `applyable: false` + `applyRefusalReason` (`authority_only`, `no_workspace_evidence`, `report_only_lane`, `protected_path`) when a write rule refused it; each also carries `grounding`, the host's check of its citation against the tree (see [review.md](review.md#does-the-finding-point-at-real-code-citation-grounding)) |
 | `counts` | host-computed totals, including `accepted` (exactly what `review_remediate` would write) and `quarantined` |
 | `identityCaveats[]` | an **empty array is the positive statement** that every lane was verified |
 | `authority[]` | the inclusion manifest: per document the source, full/embedded hashes, byte counts, `complete` |
 | `withheld[]` | files a containment rule kept out of the reviewed set — silence about a file nobody was shown is not approval |
 | `panel` | `requested` **and** `executed`: one entry per requested seat, including one that halted |
-| `status`, `mode`, `workspaceSource`, `remediable` | |
+| `status`, `mode`, `workspaceSource`, `remediable` | `remediable` is `false` for an inline review and for a run with zero accepted findings — there is nothing to apply |
+
+When `remediable` is true, the text rendering ends with the exact `review_remediate` call for the diff, and
+on a server launched with `--allow-writes` the exact apply call too. Halt, refusal and receipt text and the
+server's log messages redact host paths; the `reasonCode` is the branchable signal.
 
 `runId` has the shape `<UTC timestamp>-<sub-second>-<random>`, e.g. `20260728T140311-0421-9f8e7d6c5b4a3210`.
 It carries **nothing about this host and is never a filesystem path** — the audit run directory is
@@ -1082,8 +1228,12 @@ there so run directories sort chronologically alongside the CLI's and ACP's, whi
 The random component makes the name collision-free: two runs admitted in the same 0.1 ms would otherwise
 be handed the same directory.
 
-A finding with `applyable: false` is **reportable and never writable** — it is supported only by
-weak-identity seats, or traces only to authority text. That verdict is computed once, by the host, during
+A finding with `applyable: false` is **reportable and never writable** — a write rule refused it,
+for example because it traces only to authority text (`authority_only`), or because a report-only pass
+raised or recovered it: the verifier, the host self-review, or a dismissal the final self-critique
+overturned (`report_only_lane`). The flag is persisted with the decision set, so a `fromRun` replay refuses
+the finding too. A seat's identity tier never makes a finding
+unwritable; it is reported in `identityCaveats` and `supportingSeats`. That verdict is computed once, by the host, during
 the run that produced it, and the remediation path re-reads it rather than re-deriving it.
 
 ### `review_remediate` — the diff always, the write on a double opt-in
@@ -1091,7 +1241,8 @@ the run that produced it, and the remediation path re-reads it rather than re-de
 `review_remediate` is listed on every server, because the **diff is always available**:
 `output: "patch"` produces the complete unified diff of the accepted set (collected as a
 [resource](#fetching-what-a-run-produced-resources)) and changes no project content. An agent that is
-allowed to edit files can apply that diff with its own tools. Writing the workspace from aimesh itself —
+allowed to edit files can apply that diff with its own tools. It is a git-style diff with LF-normalized
+lines, so a CRLF file needs the conversion described in [review.md → Applying into a tree you were already working in](review.md#applying-into-a-tree-you-were-already-working-in). Writing the workspace from aimesh itself —
 `output: "apply"` — takes two gates.
 
 **Gate 1 — the operator, at launch.** `output: "apply"` is refused with `-32602` unless the server was
@@ -1128,11 +1279,17 @@ before the write request was ever sent**, and cancellation cannot retract a mess
 is the specification's own prescribed pattern: state spanning requests "**MUST** be referenced by an
 explicit identifier the client passes on each request" (`basic/index`). The rule applies on both eras.
 
+`review_remediate` also takes `waitSeconds`, `select[]`, `idempotencyKey` and `callTimeoutSeconds` (the
+per-call limit for the remediation call, with the same range and `--turn-timeout` check as on
+`review_report`). It also takes `workspaceOverrides`, but the write always uses the overrides the source
+run recorded: an absent value or the same value restated is accepted, and any other value is invalid
+params with `reasonCode: "workspace_overrides_conflict"` before anything is written.
+
 ```jsonc
 // The diff, on any server
-{ "fromRun": "run-9f3c…", "workspace": "/abs/project", "output": "patch" }
+{ "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/abs/project", "output": "patch" }
 // The write, on a server launched with --allow-writes
-{ "fromRun": "run-9f3c…", "workspace": "/abs/project", "output": "apply", "allowWrite": true }
+{ "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/abs/project", "output": "apply", "allowWrite": true }
 ```
 
 Adjudication is paid **once**, and the accepted set is readable by a human *before* anything is written.
@@ -1159,14 +1316,15 @@ accepted set is applied.
 **The selector is the HOST-COMPUTED `fingerprint`, never a finding's `id`.** Every finding in
 `review_report`'s result carries both. The `id` is model-authored and is renumbered by the run; keying
 a write set on one would let a model relabel findings until "apply only this one" selected something
-else. A fingerprint is derived by us from the finding's own file and normalized location, so the
+else. A fingerprint is derived by us from the finding's own file and the host's anchor for its
+location (see [review.md](review.md)), and a model cannot set the anchor, so the
 only way a model changes what a fingerprint names is by proposing a **different finding, openly**.
 
 ```jsonc
 // 1. read the accepted findings and their fingerprints
 { "workspace": "/abs/path", "panel": { … } }        // → review_report
 // 2. write exactly two of them
-{ "fromRun": "run-9f3c…", "workspace": "/abs/path", "output": "apply", "allowWrite": true,
+{ "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/abs/path", "output": "apply", "allowWrite": true,
   "select": ["sha1:1a2b…", "sha1:9f8e…"] }         // → review_remediate
 ```
 
@@ -1180,16 +1338,29 @@ The rules, all fail-closed:
   nor survive.
 - **A selection that matches *nothing* is refused too**, with `reasonCode:
   "apply_selection_matched_nothing"` and the unmatched list. Nothing is written.
+- **A selection on a run whose effective mode is `report` is refused** (`reasonCode:
+  "select_without_write"`, exit 3 on the CLI), on every surface: a selection narrows a write, and a
+  run degraded to `report` by its surface ceiling writes nothing to narrow.
 - The result carries `selection: {requested, matched, unmatched}` — all three lists always present —
   and the receipt records it durably, so a caller whose response was lost can still answer "what did I
   ask to narrow to" from the run directory.
 
-**One remediation per source run, selection or not.** The idempotency guard that stops a decision set
-being applied twice does not distinguish selections: a second `review_remediate {fromRun: X}` with a
-*different* `select` attaches to the first and returns the original receipt. So **"apply 1–3, then
-4–5" is not available from one report run** — choose the selection in one call, or produce a fresh
+**One write per source run, selection or not.** On the same server process, the source-run guard decides
+whether an earlier `review_remediate {fromRun: X}` answers a new one, and it does not distinguish
+selections:
+
+| Earlier remediation of `X` | A new request in the **same** `output` | A new request in the **other** `output` |
+|---|---|---|
+| still running | attaches to it | refused, `reasonCode: "source_run_remediation_in_flight"`; retry when it finishes |
+| completed | returns its result | runs — a `patch` followed by an `apply` is the ordinary flow |
+| an `apply` that committed | returns its receipt | returns its receipt |
+| halted or cancelled with nothing committed | runs again | runs |
+
+So **"apply 1–3, then 4–5" is not available from one report run**: a second `apply` with a *different*
+`select` returns the first apply's receipt. Choose the selection in one call, or produce a fresh
 `review_report` for the second tranche. Loosening this would trade a caller convenience for the one
-guarantee this surface exists to keep.
+guarantee this surface exists to keep. A retried remediation is still held to the base-hash pins, so it
+can never write over files the first one changed.
 
 The same capability is `--select <fingerprint>` (repeatable) on the CLI and `select: [...]` on ACP's
 `session/prompt`. All three thread into the one governed write path, and all three guarantee the same
@@ -1214,18 +1385,28 @@ must carry a decision set whose recorded run id is that directory's own name. Ev
 path, a traversal, a run that recorded no set (a remediation does not) — is the same
 `reasonCode: "unknown_run_id"`, so a caller learns "not a run of mine" and nothing else.
 
+**What the stored set carries.** Besides the accepted findings and their decisions, the set records the
+source run's panel, its roles, and the `adapterOverride` and `modelOverride` it ran with, so the
+remediation seats of a `fromRun` write are the source run's own; a seat whose adapter this server was not
+launched with is a configuration fault (`reasonCode: "lane_adapter_unconfigured"`). Its base-hash pins are
+the file contents as reviewed, taken when the source run's cycle started, not when it ended.
+
 **What a second apply gets, and why it differs across a restart.** Neither answer writes twice; they
 report differently, and a client must be able to tell them apart:
 
 | When | Answer | Why |
 |---|---|---|
-| the server is still running | the **original receipt**, `isError: false` | the source-run guard is in memory and recognizes the replay |
-| after a restart (or after the entry was evicted) | a **halt**, `reasonCode: "stale_decision_set"`, nothing written | the guard is gone with the registry — but the first apply changed the very files the stored set pins, so the durable base hashes no longer match |
+| the same server process, while the first remediation is still in the registry | the **original result**, unchanged — its `isError` and `outcome` included, so a first apply that ended `partial_refusal` replays as `isError: true` with the same refusals; a first apply still running is attached to rather than restarted (a first apply that halted with nothing committed holds nothing, and the second runs) | the source-run guard is in memory and recognizes the replay |
+| after a restart (or after the entry was evicted) | normally a **halt**, `reasonCode: "stale_decision_set"`, nothing written | the guard is gone with the registry, and the first apply changed the very files the stored set pins, so the durable base hashes no longer match |
 
-This is deliberate and is exactly what ACP does. An on-disk "already applied" marker would make the second
-call return the original receipt across a restart too; it was considered and **not** built, because a
-durable record on a write path is where a wrong record becomes a false success — and an honest halt costs a
-caller a round trip, while a wrong receipt costs it the truth about its own files.
+**The base hashes are a staleness check, not an at-most-once guarantee.** Once the in-memory guard is
+gone, all that stands between a stored decision set and a second apply is whether the pinned files still
+hold the reviewed bytes. If they hold them again — the first apply was reversed with its undo patch, or
+the files were otherwise restored — a replay passes the check and applies the set a second time. There is
+no durable "already applied" record. This is deliberate and is exactly what ACP does: a durable record on
+a write path is where a wrong record becomes a false success, and an honest halt costs a caller a round
+trip, while a wrong receipt costs it the truth about its own files. A caller that reverses an apply and
+does not want it re-applied should not replay the same `fromRun`.
 
 `output: "apply"` needs `--allow-writes`; `output: "patch"` produces the diff artifact and changes
 nothing. `inlineWorkspace` is refused on this tool — there is nothing real to write to — and a `fromRun`
@@ -1244,11 +1425,18 @@ Before anything is written, four bindings are verified. Each answers a question 
 
 #### Staleness, checked twice
 
-The base hashes of every file the accepted findings target are captured **when the report run completes**
-and re-verified before the write window opens. One changed byte halts with
+The base hashes of every file the accepted findings target are captured **when the report run's cycle
+starts**, before any reviewer runs, so an edit made while the reviewers ran is caught. They are
+re-verified before the write window opens. (The reviewed root's device+inode identity is captured separately,
+when the report completes.) One changed byte halts with
 `reasonCode: "stale_decision_set"`, naming the files: the decisions describe a workspace that no longer
 exists, and applying them anyway would be acting on a stale judgment. A file that did **not** exist at
 review time is recorded as absent, so its later appearance is a mismatch too.
+
+A full-cycle `patch` or `apply` run (CLI `--patch`/`--apply`, an ACP `patch` turn deciding for itself) is
+held to the same rule within the run: it hashes the reviewable files when each cycle starts, and when that
+cycle's write window opens every target must still match. A target that changed while the reviewers and
+the adjudicator ran halts the run with the same `stale_decision_set` and nothing is written.
 
 That first check is not the last word, because everything between it and the commit takes time — a model
 call can take minutes. So each destination's **content** is digested again **inside the commit, immediately
@@ -1265,12 +1453,11 @@ back, with the same `stale_decision_set` code.
 #### The write window
 
 **journal → apply → receipt.** This window is **not MCP's** — it is the one governed write path in the
-product (`reviewmesh/internal/manager/review/writepath.go`), and `aimesh review run --apply` and an ACP
+product (`internal/review/manager/run/writepath.go`), and `aimesh review run --apply` and an ACP
 `apply` prompt open exactly the same one, with the same artifacts, the same content pins and the same
 cancel/commit lock. It is documented here because MCP is where a *model* asks for a write, but nothing
 below is a property of this surface. (A structural test asserts there is exactly one commit call site, so
-a second write path cannot quietly reappear beside a surface — which is how these guarantees came to be
-true on MCP alone in the first place.)
+a second write path cannot appear beside a surface.)
 
 1. Every intended hunk is computed and written to `remediation/journal.json` — **fsynced** — **before the
    first edit is applied**, and emitted as a log notification. A journal that cannot be made durable is a
@@ -1281,14 +1468,16 @@ true on MCP alone in the first place.)
 2. Edits are applied to an **isolated copy**, and a finding is **all-applied or none-applied**: its hunks are
    staged, so a finding whose second hunk fails has its first hunk rolled back out of the copy rather than
    shipped by a commit while the receipt says "not applied". Only `apply` mode commits, and only through the
-   same `scope.Resolver` guard and non-overridable write denylist every other reviewmesh write passes.
+   same `scope.Resolver` guard and write denylist every other reviewmesh write passes.
 3. The **receipt** is written to `remediation/receipt.json` — durably — on **every** path: success, halt,
    cancellation, nothing-to-do. Its `applied[]`, `files[]` and `committed` are derived **only from a commit
    that actually succeeded**; a commit that failed rolls back and is reported as `notApplied`. A receipt that
    cannot be persisted is a **terminal failure** of the run, not a logged inconvenience.
 
-Cancellation is honored **only at the window's boundaries** (before the journal, and before the commit), and
-the second boundary is decided **once under a lock**: "cancelled" and "entered the commit" are mutually
+Cancellation is honored **only at the window's boundaries** (once the journal is durable and before the
+first edit, and at the commit gate), and the commit gate is the cutoff: a cancellation that arrives while
+hunks are being staged in the copy is honored there, and nothing reaches the live tree. The commit gate is
+decided **once under a lock**: "cancelled" and "entered the commit" are mutually
 exclusive answers. A cancelled call never commits; a call whose commit had already begun completes it and
 does **not** report itself cancelled, because a receipt saying "cancelled" over a repository that changed is
 the one outcome worse than either.
@@ -1296,18 +1485,42 @@ the one outcome worse than either.
 On `2026-07-28` over stdio the server **MUST NOT** send any further message — response, log, or progress —
 for a cancelled request. On `2025-06-18` the server **SHOULD NOT** send a response, and a client is told to
 ignore one that arrives anyway. In neither case may a cancelled call's outcome be delivered on the cancelled
-request; it is reachable only by lookup. Under `2025-06-18` — the revision this server implements today — the
-receipt is therefore *also* emitted as a `notifications/message`, which that revision permits and
-`2026-07-28` stdio would not. So **"what did it actually write" is always answerable** — from the response
-when there is one, the notification, or the run record, which is the one channel that survives every
-revision.
+request; it is reachable only by lookup. On the legacy era (`2025-06-18` and older) the receipt is
+therefore *also* emitted as a `notifications/message`, which those revisions permit; on `2026-07-28` there
+is no such channel, because that era emits no log notifications. So **"what did it actually write" is
+always answerable** — from the response when there is one, the legacy-era notification, or the run record,
+which is the one channel that exists on every era.
 
 The receipt carries `{status, reasonCode?, baseHashesVerified, intended[], intentSha256, applied[],
-notApplied[], files[], patchArtifact, patchSha256, commitAttempted, committed}`. `commitAttempted`
+notApplied[], files[], patchArtifact, patchSha256, commitAttempted, committed}`. Every `intended[]`,
+`applied[]` and `notApplied[]` row carries the finding's host-computed `fingerprint`, the stable key that
+joins it to the reported findings (finding ids are renumbered after the write window). On a halt, every
+accepted finding that was not written appears in `notApplied[]` with the halt's reason (for example
+`stale_decision_set`). `commitAttempted` is true once the commit-attempt marker was written, and
 distinguishes the two ways `committed: false` happens — nothing was tried, or something was tried and rolled
-back. `patchArtifact` is a **reference plus a hash** to the complete patch in the run record — the content is
-never inlined and never truncated, because a syntactically valid truncated patch is worse than a link: it
-reads as complete.
+back. The receipt is persisted before the after-edit verification pass, whose record follows in
+`verification.json`; when the server was launched with `--verify-cmd`, the `review_remediate` result
+carries that record as `verification`, with host paths in `commands`, `command`, `output` and `unstartable` replaced by `<path>`. `baseHashesVerified` starts at 0 and counts only comparisons against the **live tree** that
+succeeded — a stored decision set's pins before the window opens, a patch's changed files before it is
+published, or the destinations a commit replaced; a refusal leaves it at the count reached before the
+refusing check, so it never reports a check that did not pass. `patchArtifact` is a **reference plus a
+hash** to this window's patch in the run record (`patches/changes.patch` for a run's first write window,
+`patches/cycle-<n>/changes.patch` for a later window of a converging apply; undoing the run means
+reversing every window's patch, latest first) — the content is never inlined and never truncated, because
+a syntactically valid truncated patch is worse than a link: it reads as complete.
+
+Each `notApplied[]` row carries a `reason`. Besides `protected_path` and `stale_decision_set`, the codes
+for a finding that produced no write are:
+
+| `reason` | Meaning |
+|---|---|
+| `target_not_shown_or_excluded` | the target file is empty, excluded, or was never shown to a reviewer |
+| `target_absent_from_copy` | the target is not in this window's isolated copy, so there is no base to edit |
+| `remediation_declined` | the remediator model answered and declined to fix the finding (`noEdit`, or no edits); nothing is written for it — no fix and no review marker — and it is not counted as applied |
+| `no_edit_proposed` | the remediator produced no usable answer (none configured or the fake host, an unreadable target, a failed remediation copy, a failed or non-zero call, or a reply unparseable after the retry) and the deterministic engine could not propose a review marker either |
+| `edit_failed` | a hunk did not apply, so the whole finding was rolled back |
+| `anchor_disturbed_by_earlier_edit` | an earlier finding's edit in the same window replaced text this finding's anchor overlaps, or changed how often the anchor occurs; nothing of the finding was staged |
+| `edit_no_change` | every hunk applied but the file's bytes are unchanged; not counted as applied, and nothing reaches the diff or the commit |
 
 **If the process dies mid-commit.** A crash between the commit and the receipt leaves the tree written and no
 receipt, and no lock-free design can prevent that. The run directory is made **reconcilable** instead:
@@ -1318,8 +1531,11 @@ ambiguity.
 
 #### Partial refusal: a protected-path target does not discard the run
 
-**Nothing is ever written to a protected path.** meshcore's write denylist (`.env*`, `.git/`, agent client
-config, `~/.aimesh/**`) is non-overridable. The question is what happens to *the other findings*.
+**Nothing is ever written to a denylisted path.** The `internal/scope` write denylist has three families:
+secrets (`.env*`, credential directories, key material), `.git/` and `.aimesh/` are absolute, and agent and
+IDE client configuration is waived only at or under a path the operator named with `--allow-protected-path`
+at launch — no call parameter can waive it. The question is what
+happens to *the other findings* when a target is denied.
 
 Halting the whole remediation would discard every other accepted finding with it, and because the refusal
 happens at *authorization* time, a caller who did not already know which finding was protected would pay
@@ -1336,7 +1552,7 @@ refusal is not silent anywhere:
   "isError": true,                    // the coarse "not clean" signal
   "content": [{"type": "text", "text": "REFUSED: 1 finding(s) target a PROTECTED PATH … "}],
   "structuredContent": {
-    "runId": "run-…",
+    "runId": "20260728T…",
     "state": "complete",              // the write DID commit — see below
     "outcome": "partial_refusal",
     "counts":   { "applied": 7, "refused": 1 },
@@ -1367,8 +1583,9 @@ refusal is not silent anywhere:
   collects it.
 - **The `content` block leads with the refusal**, before the applied summary. Some clients show the model
   nothing else, and a refusal buried under seven successes is a refusal nobody reads.
-- **It is not retryable.** Re-issuing `review_remediate {fromRun: X}` attaches to the existing reservation
-  and returns the *original* receipt, refusals included. The refused finding would be refused identically;
+- **It is not retryable.** Re-issuing `review_remediate {fromRun: X}` on the same server process attaches to
+  the existing reservation and returns the *original* result — `isError: true`, `outcome: "partial_refusal"`
+  and the refusals included. The refused finding would be refused identically;
   edit those paths by hand if they need changing.
 
 The same outcome, in each surface's own vocabulary: CLI **exit 7** with reason
@@ -1382,17 +1599,20 @@ diverge.
 
 | Guard | Covers |
 |---|---|
-| `idempotencyKey` | an explicit retry |
-| the source run | a retry that forgot the key, or invented a new one — a `fromRun` that has already been applied returns the **original receipt** |
+| `idempotencyKey` | an explicit retry. The key is bound to the tool and the run-forming arguments it was first sent with: reusing it on another tool or with different arguments is `-32602` invalid params, never another call's result |
+| the source run | a retry that forgot the key, or invented a new one — a `fromRun` whose apply committed returns the **original receipt**; see the table under [`select`](#select--selective-apply-keyed-on-the-fingerprint) for every case |
 
-Both return the original receipt without a second application. On a write primitive this is not a
-convenience: a second application is an unrequested write.
+Both return the original result — its `isError` and `outcome` included — without a second application,
+for as long as the same server process holds the first remediation in its registry. On a write primitive
+this is not a convenience: a second application is an unrequested write.
 
-**Both guards are in memory, and what takes their place across a restart is the base-hash pins.** A
-replay that reaches a server which no longer holds the reservation is not admitted twice: it is resolved
-from disk and then **halts** on stale pins, because the first apply changed the files the stored set pins.
-Same guarantee — the set is never applied twice — reported as `reasonCode: "stale_decision_set"` rather
-than as the original receipt. See [One form: `fromRun`](#one-form-fromrun).
+**Both guards are in memory; across a restart only a staleness check remains.** A replay that reaches a
+server which no longer holds the reservation is resolved from disk and checked against the stored base-hash
+pins. Normally the first apply changed the files those pins cover, so the replay **halts** with
+`reasonCode: "stale_decision_set"` and writes nothing. The pins prove only that the files no longer match
+the reviewed bytes; they do not record that the set was applied. If the touched files were restored to the
+reviewed bytes — the first apply reversed with its undo patch, for example — the replay passes the check
+and applies the set again. See [One form: `fromRun`](#one-form-fromrun).
 
 Both are decided by **one atomic reservation** taken before any write window opens, keyed by the idempotency
 key *and* by the source run. Checking "has this already been applied?" and then admitting a run are two acts,
@@ -1409,8 +1629,10 @@ by that model rather than by a human (see the note under Gate 2). What holds reg
 - **the launch grant** — without `--allow-writes` no call can reach `output: "apply"`;
 - **scope confinement** — a path outside what the call declared, or outside the `--root` ceiling, is refused
   before any spend;
-- **the non-overridable write denylist** — `~/.aimesh/**`, app config dirs, MCP client config, `.git/config`,
-  `.env*`, key-material patterns, enforced at the write layer, inside a declared path or not;
+- **the write denylist**, enforced at the write layer, inside a declared path or not — `.env*`, credential
+  directories and key-material patterns, `.git/**` and `.aimesh/**` are never writable on any launch; agent
+  and IDE config and MCP client config are writable only at or under a path the operator named with
+  `--allow-protected-path` at launch, which no call can grant;
 - **the write-path rule** — every applied hunk must trace to evidence in the workspace copy, so a finding
   supported by authority text alone is reportable and never applyable;
 - **the shown-files gate, per hunk** — the host only edits files a reviewer was actually shown, a `fromRun`
@@ -1419,7 +1641,7 @@ by that model rather than by a human (see the note under Gate 2). What holds reg
 - **identity binding** — the reviewed root by device+inode, the decisions to their findings by ID;
 - **`fromRun`'s inspectable decision set** — the accepted findings exist as an artifact before the write.
 
-See [security.md](security.md#5-remediation-over-mcp-what-the-double-opt-in-does-and-does-not-protect).
+See [security.md](security.md#5-remediation-over-mcp-and-acp-what-the-write-grant-does-and-does-not-protect).
 
 ### Worked example — report, then apply
 
@@ -1430,18 +1652,18 @@ See [security.md](security.md#5-remediation-over-mcp-what-the-double-opt-in-does
     "panel": { "reviewers": [ {"adapter": "claude-code", "model": "opus"},
                               {"adapter": "codex-cli", "model": "gpt-5", "effort": "high"} ],
                "author_remediator": {"adapter": "claude-code", "model": "opus"} },
-    "authority": [ {"name": "spec.md", "path": "docs/spec.md", "expectedHash": "sha256:…"} ],
+    "authority": [ {"name": "spec.md", "path": "/path/to/project/docs/spec.md", "expectedHash": "sha256:…"} ],
     "idempotencyKey": "review-2026-07-28" } }
-// ← { runId: "run-9f3c…", state: "complete", counts: {accepted: 3, quarantined: 1}, … }
+// ← { runId: "20260728T140311-0421-9f3c…", state: "complete", counts: {accepted: 3, quarantined: 1}, … }
 
 // 2a. on any server: get the diff and apply it with your own tools
 { "name": "review_remediate", "arguments": {
-    "fromRun": "run-9f3c…", "workspace": "/path/to/project", "output": "patch" } }
-// ← resource_link aimesh://run/run-4a1b…/patch; receipt: { patchSha256: "sha256:…", committed: false }
+    "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/path/to/project", "output": "patch" } }
+// ← resource_link aimesh://run/20260728T141502-0187-4a1b…/patch; receipt: { patchSha256: "sha256:…", committed: false }
 
 // 2b. on a server launched with --allow-writes: let aimesh apply it
 { "name": "review_remediate", "arguments": {
-    "fromRun": "run-9f3c…", "workspace": "/path/to/project", "output": "apply", "allowWrite": true } }
+    "fromRun": "20260728T140311-0421-9f3c…", "workspace": "/path/to/project", "output": "apply", "allowWrite": true } }
 // ← receipt: { intended: […], applied: […], files: ["…"], committed: true, patchSha256: "sha256:…" }
 ```
 
@@ -1449,33 +1671,35 @@ See [security.md](security.md#5-remediation-over-mcp-what-the-double-opt-in-does
 
 ## Known gaps
 
-Stated here rather than left for a reader to discover. None of these weakens a governance guarantee —
-every one of them is either a *declaration* that is looser than the enforcement, a bound that is
-deliberate, or coverage that has not been extended to the second server — but each is a real difference
-between what this page describes and what a client will observe.
+Stated here rather than left for a reader to discover. Each is a real difference between what a reader
+might assume and what a client will observe.
 
-| Gap | What is true today |
+| Gap | What is true |
 |---|---|
 | The `2026-07-28` conformance client is our own | The legacy transcript is walked by the official Go SDK client; the modern one is not, because adopting an SDK release that speaks `2026-07-28` would replace the legacy client too and void the byte-identical legacy transcript. See [Conformance](#conformance). The upgrade is owed at legacy removal. |
 | `2025-11-25` is not implemented | The version set skips it. It is a legacy-era revision published between the two we do implement; a client that only speaks it falls back through `initialize` and is refused with our supported list, which is the diagnostic that revision's clients can act on. |
 | The probe answers a legacy-latched process | `server/discover` is deliberately era-neutral and never latches, so a process that has already answered `initialize` still returns a `DiscoverResult` — and then refuses the modern request that follows, with the `-32600` teaching refusal. **Fixing it would make the probe latch, which is the trap the era-neutral rule declines**: a probe that latched would let a mis-probing client lock a process into an era it cannot use. On stdio a process serves one client, so this needs a client that both handshakes and then switches eras mid-process. |
 | `resources/read` emits `-32002` on the modern era | A **declared deviation**, recorded rather than hidden. `2026-07-28` says implementations of that revision "**MUST NOT** emit these codes: `-32002`" and names `-32602` as the replacement; `RunStore.ReadResource` is era-blind and returns `-32002` for an unpublished URI or a stale content digest on both eras. The message and `data.reasonCode` name the case, so a client is not misled about *what* happened — but the code is wrong for the era. Renumbering it is a wire-visible change to a live path and is deliberately not bundled into the legacy-sunset deletion, which touches a *different* `-32002` (the pre-initialization refusal). See [Error model](#error-model). |
-| Run correlation is trace context only — there is no spend accounting | A modern request's `_meta.traceparent` / `tracestate` / `baggage` are carried verbatim into the run record (`run-state.json` `trace` for reviewmesh, `manifest.json` `trace` for exploremesh), which makes a run externally correlatable with whatever traced the caller. It does **not** make the run metered: no run in either app records token counts or cost, and the record says so in its own `trace.measures: "correlation_only"` field rather than leaving a reader to assume. Every spend figure in this repo's evaluation documents is an estimate and says so. The values are never validated — the W3C-format MUST binds the sender, and the spec forbids implementations from assuming anything about a reserved `_meta` key's value — so a malformed `traceparent` is recorded as it arrived rather than refused. |
+| Run correlation is trace context only — there is no spend accounting | A modern request's `_meta.traceparent` / `tracestate` / `baggage` are carried verbatim into the run record (`run-state.json` `trace` for reviewmesh, `manifest.json` `trace` for exploremesh), which makes a run externally correlatable with whatever traced the caller. It does **not** make the run metered: neither app keeps a normalized whole-run token or cost total (the one exception is `remediationTeam.spend`, which covers only the remediation team's calls and only reported figures), and the record says so in its own `trace.measures: "correlation_only"` field rather than leaving a reader to assume. Raw per-call usage can still appear in the audit — a hosted-API adapter such as `openrouter` writes the token counts and cost the service reported to that call's `stderr.txt` — but nothing else sums it. Every spend figure in this repo's evaluation documents is an estimate and says so. The values are never validated — the W3C-format MUST binds the sender, and the spec forbids implementations from assuming anything about a reserved `_meta` key's value — so a malformed `traceparent` is recorded as it arrived rather than refused. |
 | `resources/*` paging and change notifications | `resources/list` returns the whole set in one page with no cursor, `resources/templates/list` is declared-and-empty, and neither `subscribe` nor `listChanged` is offered (both are declared `false`). A client learns that a finished run published something by re-listing. The set is small by construction — a handful of artifacts per retained run — but this is a real difference from `tools/list`, which does honor a cursor. |
 | Resource retention follows the run registry | A run's resources are dropped when the run is evicted (bounded by count and TTL, in memory), so a `resource_link` handed out earlier stops resolving at the same moment `review_run_result` stops answering. That is deliberate — a link the server can no longer explain is worse than no link — but it means a patch must be fetched within the retention window. |
+| A patch over 4 MiB cannot be delivered | `resources/read` refuses any artifact over 4 MiB, and the patch has no other MCP channel, so a very large patch-mode remediation returns a receipt whose `patchResource` cannot be read. The patch exists only in the run directory on the server's machine. See [Fetching what a run produced](#fetching-what-a-run-produced-resources). |
+| Surface-parity gaps | A from-run apply is not on the CLI. See [Surface parity](#surface-parity). |
 | Send-time schema validation is opt-in | `--strict-schema` / `AIMESH_MCP_STRICT_SCHEMA=1` is **off by default**, because it costs a schema walk per call. With it off, a payload that matched no branch would fail the build rather than the call — still the right trade for a hot path, but still not a runtime guarantee unless the operator asks for one. |
 | Windows | Every MCP path rule inherits the platform matrix in [security.md](security.md#7-platform-matrix--where-each-guarantee-actually-holds). The degenerate-root rule's Windows branch and the `%VAR%` path-expansion grammar are tested by substitution on any platform; separator handling in the per-call scope has not run against a real NTFS volume here. |
+| JSON-RPC batches are refused on every negotiated version | `2025-03-26` allowed a client to send a JSON array of requests; `2025-06-18` removed it. This server refuses an array as one invalid request whatever version the session negotiated, so a client that latched `2025-03-26` and sends a batch is refused by a server that accepted that revision. Send each request on its own. See [Wire tolerance](#wire-tolerance). |
 | `waitSeconds` schema `default` | Declared as a literal `25`; it does not track an operator's `--wait-seconds`. The *effective* default is the flag's value. |
-| Run-level call budget | Only the wall-clock bound (`--turn-timeout`) exists. There is no "maximum total provider calls per run" — spend is bounded by `maxParallel`, panel size and elapsed time. |
+| Run-level call budget | Only the wall-clock bound (`--turn-timeout`) exists. There is no "maximum total provider calls per run" — spend is bounded by panel size, the round and cycle caps, and the per-call and turn time limits. `maxParallel` changes wall clock only, never cost. |
 | Registry durability, and what it costs `taskId` | In-memory only; runs do not survive the transport closing or the process restarting. See [Run registry](#run-registry). This is also the honest limit on the tasks extension: the extension requires that a server not return a `CreateTaskResult` until the task is durably created, and ours is durable **for the life of the process** and no longer. A `taskId` presented to a restarted server yields `-32602` (unknown task), not a silently-empty one — which is the right refusal, but it is a refusal, and a host that persists task handles across its own restarts will meet it. The durable record of a run is the run directory on disk, not the registry. |
-| The `fromRun` **source-run guard** is in memory, so a second apply reports differently after a restart | `review_remediate {fromRun}` itself survives: the handle is resolved from the source run's own `decisions/decision-set.json` when the registry no longer holds it, so an evicted or pre-restart run applies exactly as it does on ACP. What does **not** survive is the guard that answers a *replay* with the original receipt. Across a restart the second call is refused by the durable base-hash pins instead, as a `stale_decision_set` halt with nothing written — the same guarantee, a different report, and a client must branch on both. An on-disk "already applied" marker would unify them and was deliberately not built: a durable record on a write path is where a wrong record becomes a false success. See [One form: `fromRun`](#one-form-fromrun). |
+| The `fromRun` **source-run guard** is in memory, so a second apply reports differently after a restart | `review_remediate {fromRun}` itself survives: the handle is resolved from the source run's own `decisions/decision-set.json` when the registry no longer holds it, so an evicted or pre-restart run applies exactly as it does on ACP. What does **not** survive is the guard that answers a *replay* with the original result. Across a restart the second call normally meets the durable base-hash pins instead, as a `stale_decision_set` halt with nothing written — a different report, and a client must branch on both. The pins are a staleness check, not a record of application: if the touched files were restored to the reviewed bytes (the first apply reversed with its undo patch, say), the replay passes them and the set is applied again. There is deliberately no on-disk "already applied" marker: a durable record on a write path is where a wrong record becomes a false success. See [One form: `fromRun`](#one-form-fromrun). |
 | `-32021` for `tasks/*` without the extension, where the extension says `-32003` | A **declared deviation with a MUST on each side**, not an oversight. The tasks extension says servers "**MUST** return this error [`-32003`] for non-declaring clients issuing `tasks/get`, `tasks/update`, and `tasks/cancel` requests." The core base protocol says a server "**MUST** return a `MissingRequiredClientCapabilityError` (`-32021`) whose `data.requiredCapabilities` lists the missing capabilities" when a request needs an undeclared capability — and separately that, of the `-32000..-32019` range `-32003` belongs to, "receivers **MUST NOT** assume any specific meaning for these codes", which makes `-32003` semantically inert to a conforming client. We emit `-32021` with `data.requiredCapabilities`. This is our declared behavior, asserted as such at the test site, and it is not a conformance claim about the extension. |
 
 ## Surface parity
 
 > For both apps, there is parity between ACP, MCP and CLI when performing reviews or explorations.
 
-Every run-forming capability is expressible on all three surfaces with identical fail-closed semantics.
+That is the rule ([AGENTS.md](../AGENTS.md), ground rule 4). The tables below record the current state
+against it, and the rows marked **gap** are capabilities that are not yet expressible on every surface.
 
 **reviewmesh:**
 
@@ -1483,32 +1707,39 @@ Every run-forming capability is expressible on all three surfaces with identical
 |---|---|---|---|
 | Configuration source | saved configuration (`~/.aimesh`, project `.aimesh/`): profiles, catalog, adapter paths, policy | launch arguments only (`--adapter`, `--allow-writes`, `--root`) | launch arguments only (`--adapter`, `--allow-writes`, `--root`) |
 | Adapters available | configured adapters | adapters named with `--adapter` / `AIMESH_ADAPTERS` | adapters named with `--adapter` / `AIMESH_ADAPTERS` |
-| Panel | `--profile`, or `--reviewer` ×N | `_meta.reviewmesh.panel {reviewers[], author_remediator, cross_check?, verifier?}` (required) | `panel {reviewers[], author_remediator, cross_check?, verifier?}` (required) |
-| Per-role lanes | `--set role.adapter=`/`role.model=` | `panel.{author_remediator, cross_check, verifier}` | `panel.{author_remediator, cross_check, verifier}` |
+| Panel | `--profile`, or `--reviewer` ×N | `_meta.reviewmesh.panel {reviewers[], author_remediator, cross_check?, verifier?, remediation_worker?}` (required) | `panel {reviewers[], author_remediator, cross_check?, verifier?, remediation_worker?}` (required) |
+| Per-role lanes | `--set role.adapter=`/`role.model=` | `panel.{author_remediator, cross_check, verifier, remediation_worker}` | `panel.{author_remediator, cross_check, verifier, remediation_worker}` |
 | Model identifiers | catalog keys or model arguments | passed verbatim to the adapter | passed verbatim to the adapter |
-| Readiness before spend | `doctor --probe-deep` (CLI) | `_meta.reviewmesh.verifyReadiness` | `verifyReadiness` |
+| Readiness before spend (run-bound: one bounded call per distinct adapter/model the run's panel names, before dispatch) | `run --verify-readiness` | `_meta.reviewmesh.verifyReadiness` | `verifyReadiness` |
+| Parallelism bound | `run --max-parallel` | `_meta.reviewmesh.maxParallel` | `maxParallel` |
+| Price it without running it | `run --dry-run` (with any mode) | `_meta.reviewmesh.dryRun` on a `report` or `patch` turn (refused on a `fromRun` turn, which every `apply` turn is) | `review_report` `dryRun` |
+| Host self-review pass (report-only: refused before any spend when patch or apply is requested) | `run --include-host-review` | `_meta.reviewmesh.includeHostReview` on a `report` turn | `review_report` `includeHostReview` (refused on `review_remediate`) |
+| File-level scope | `--path`, `--changed-since`, `--changed-vs` | `_meta.reviewmesh.{paths, changedSince, changedVs}` (workspace-relative paths; refused on a `fromRun` turn) | `review_report` `paths`, `changedSince`, `changedVs` (workspace-relative paths; refused on `review_remediate`) |
 | Authority documents | `--authority`, `--authority-hash`, `--authority-manifest` | `_meta.reviewmesh.authority[]` | `authority[]` |
+| Workspace include/exclude overrides (same validation and reason codes; a from-run write reuses the source run's overrides and refuses a different value with `workspace_overrides_conflict`) | `workspace` config section, `--set workspace.include=`/`workspace.exclude=` | `_meta.reviewmesh.workspaceOverrides {include[], exclude[]}` on any turn | `workspaceOverrides {include[], exclude[]}` on `review_report` and `review_remediate` |
 | Output mode | `--report`/`--patch`/`--apply` | `mode` (apply needs `--allow-writes` and a writable host) | `review_report` (report) / `review_remediate` `output` (apply needs `--allow-writes`) |
-| Apply the set you inspected (from-run write) | *(the one-turn full cycle: the human is the caller, is shown the run directory as the run starts, and has no response to lose)* | `session/prompt {mode: "apply", fromRun, select}` — reads the source run's **on-disk** decision set | `review_remediate {fromRun, workspace, select}` — the in-memory registry entry, falling back to the same **on-disk** decision set when it is gone |
+| Apply the set you inspected (from-run write) | **gap** — no from-run form. `--apply` runs a fresh full cycle and applies *that* run's adjudication (`--select` narrows it); the decision set of an earlier report run cannot be applied from the CLI | `session/prompt {mode: "apply", fromRun, select}` — reads the source run's **on-disk** decision set | `review_remediate {fromRun, workspace, select}` — the in-memory registry entry, falling back to the same **on-disk** decision set when it is gone |
 | Selective apply | `--select` ×N (narrows the run's own adjudication) | `select[]` (narrows the **stored** set on a `fromRun` turn; the turn's own adjudication otherwise) | `select[]` (narrows the **stored** set) |
 | Workspace | positional path (the human typed it — that *is* the consent) | absolute `workspace` / session `cwd` / `inlineWorkspace`, plus `_meta.reviewmesh.roots[]`, inside the `--root` ceiling | absolute `workspace` / `inlineWorkspace`, plus `roots[]`, inside the `--root` ceiling |
 | Turn budget | *(a foreground process the user can interrupt)* | `--turn-timeout` | `--turn-timeout` |
+| Per-call time limit (default 10m, at most 2h; out of range is refused) | `run --call-timeout <dur>` | `_meta.reviewmesh.callTimeoutSeconds` on any turn, `fromRun` included (may not exceed `--turn-timeout`) | `callTimeoutSeconds` on `review_report` and `review_remediate` (may not exceed `--turn-timeout`) |
 | Machine projection | `review --json` | the prompt response `_meta.reviewmesh` | `structuredContent` |
 
 The **write authority** differs by surface on purpose: the CLI surfaces read `surfaces.defaultModeBySurface`
-from saved configuration (`cli: apply`, `ci: report`, raised by the `allowRemediate` capability), while ACP
+from saved configuration (`cli: apply`, `ci: report`; `--ci` with a write mode is a usage error), while ACP
 and MCP write only when launched with `--allow-writes` — and always supply the diff.
 
 **exploremesh:**
 
 | Capability | CLI | ACP | MCP |
 |---|---|---|---|
-| Mode + mode params | `--mode`, `--artifact`, `--options`/`--criterion`, `--target`/`--unit`/`--horizon` | `_meta.exploremesh.{mode,artifact,options,compareCriteria,target,unit,horizon}` | `explore` (mode + its mode-specific params) |
+| Mode + mode params | `--mode` (absent: the profile's `defaultMode`, else `map`), `--artifact`, `--options`/`--criterion`, `--target`/`--unit`/`--horizon` | `_meta.exploremesh.{mode,artifact,options,compareCriteria,target,unit,horizon}` (absent or blank `mode`: `map`) | `explore` (`mode` is **required**, with its mode-specific params) |
 | Configuration source | saved configuration: profiles, adapter locations, ACP instances | launch arguments only (`--adapter`) | launch arguments only (`--adapter`) |
 | Panel | `--profile` + `--count`, or `--explorer` ×N + `--collator` | `_meta.exploremesh.panel {explorers[], collator}` (required) | `panel {explorers[], collator}` (required) |
-| Readiness before spend | `doctor --probe-deep` (CLI) | `_meta.exploremesh.verifyReadiness` | `verifyReadiness` |
+| Readiness before spend (run-bound: one bounded call per distinct adapter/model/effort the run's panel names, before dispatch) | `run --verify-readiness` | `_meta.exploremesh.verifyReadiness` | `verifyReadiness` |
 | Prior context | `--prior-context` | `_meta.exploremesh.priorContext` | `priorContext` |
 | Parallelism bound | `--max-parallel` | `_meta.exploremesh.maxParallel` | `maxParallel` |
+| Per-call time limit (default 10m, at most 2h; out of range is refused) | `--call-timeout <dur>` | `_meta.exploremesh.callTimeoutSeconds` (may not exceed `--turn-timeout`) | `callTimeoutSeconds` (may not exceed `--turn-timeout`) |
 | Price it without running it | `--dry-run` | `_meta.exploremesh.dryRun` → `status: "planned"` + `shape` | `dryRun` → `dryRun: true` + `shape` |
 | Run capture | `--dump-run` | `_meta.exploremesh.dumpRun` | on by default (`--no-capture` to disable) |
 

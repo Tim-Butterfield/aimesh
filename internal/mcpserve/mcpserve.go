@@ -9,11 +9,13 @@ package mcpserve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 
 	"github.com/Tim-Butterfield/aimesh/internal/agentguide"
 	exploremcp "github.com/Tim-Butterfield/aimesh/internal/explore/surface/mcp"
@@ -65,15 +67,39 @@ type Server struct {
 	Protocol    proto.ProtocolMode
 	Diagnostics io.Writer
 	Version     string
+	// StrictSchema validates every result against its tool's outputSchema before sending (see
+	// proto.Server.StrictSchema). Attached domains do not set it on the shared core.
+	StrictSchema bool
 }
 
-// Serve builds the composed tool set and serves until EOF.
+// Serve builds the composed tool set and serves until EOF. Before it returns, every in-flight run of
+// each served domain is cancelled and waited for, so a disconnected client leaves no model CLIs
+// running.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	core, err := s.build()
 	if err != nil {
 		return err
 	}
+	defer s.shutdown()
 	return core.Serve(in, out)
+}
+
+// shutdown stops the served domains' runs. Attached domain servers do not stop their own runs, because
+// the composed core, not theirs, owns the transport. Both domains drain at once, so one domain's slow
+// teardown does not delay cancelling the other's runs.
+func (s *Server) shutdown() {
+	var wg sync.WaitGroup
+	if s.Only.servesReview() && s.Review != nil {
+		wg.Go(s.Review.Shutdown)
+	}
+	if s.Only.servesExplore() && s.Explore != nil {
+		wg.Go(func() {
+			if !s.Explore.Close() && s.Diagnostics != nil {
+				fmt.Fprintln(s.Diagnostics, "aimesh mcp: an exploration did not stop in time after the client disconnected")
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // build assembles the protocol core with the selected domains attached.
@@ -84,6 +110,7 @@ func (s *Server) build() (*proto.Server, error) {
 		Framing:      s.Framing,
 		Protocol:     s.Protocol,
 		Diagnostics:  s.Diagnostics,
+		StrictSchema: s.StrictSchema,
 	}
 
 	var resources []proto.ResourceProvider
@@ -186,19 +213,35 @@ func (c resourceComposite) ListResources(ctx context.Context) ([]proto.Resource,
 	return out, nil
 }
 
-// ReadResource returns the contents from the first domain that owns the URI. A not-found error from
-// one provider only means the URI belongs to another.
+// ReadResource returns the contents from the first domain that owns the URI. A plain not-found error
+// from one provider only means the URI belongs to another; any other error is the owning domain's
+// answer and is returned at once. When every provider answers not-found, a not-found carrying a
+// reasonCode (such as a stale digest) is preferred over a plain one.
 func (c resourceComposite) ReadResource(ctx context.Context, uri string) ([]proto.ResourceContents, error) {
-	var lastErr error
+	var notFound error
 	for _, p := range c {
 		got, err := p.ReadResource(ctx, uri)
 		if err == nil {
 			return got, nil
 		}
-		lastErr = err
+		re, ok := errors.AsType[*proto.RequestError](err)
+		if !ok || re.Code != proto.CodeResourceNotFound {
+			return nil, err
+		}
+		if notFound == nil || hasReasonCode(re) {
+			notFound = err
+		}
 	}
-	// No provider owns the URI; return the last not-found error unchanged.
-	return nil, lastErr
+	return nil, notFound
+}
+
+// hasReasonCode reports whether a request error's data names a reasonCode.
+func hasReasonCode(re *proto.RequestError) bool {
+	if m, ok := re.Data.(map[string]any); ok {
+		_, has := m["reasonCode"]
+		return has
+	}
+	return false
 }
 
 type taskComposite []proto.TaskProvider

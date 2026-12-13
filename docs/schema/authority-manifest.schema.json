@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://reviewmesh.dev/schema/authority-manifest.schema.json",
   "title": "AuthorityInclusionManifest",
-  "description": "Written to `authority/inclusion-manifest.json` in the run record, and projected (as the `authority` array) into the review projection, run-state.json, and the ACP prompt result. It is the auditable answer to \"which intent was this run judged against\": one entry per declared authority/context document, recording the full-content hash, the hash of EXACTLY the bytes that reached the prompt, the byte counts, and whether the inclusion was complete. Partial inclusion only ever happens through caller-declared ranges — an oversized `requireFull` document is a fail-closed halt, never a silent truncation — so `complete: false` always means the CALLER asked for less, and `embeddedHash != fullHash` proves it.",
+  "description": "Written to `authority/inclusion-manifest.json` in the run record, and projected (as the `authority` array) into the review projection, run-state.json, and the ACP prompt result. It is the auditable answer to \"which intent was this run judged against\": one entry per declared authority/context document, recording the full-content hash, the hash of EXACTLY the bytes that reached the prompt, the byte counts, and whether the inclusion was complete. Partial inclusion only ever happens through caller-declared ranges — a `requireFull` document is embedded whole at any size, never silently truncated — so `complete: false` always means the CALLER asked for less, and `embeddedHash != fullHash` proves it.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "documents"],
@@ -34,7 +34,7 @@
         "source": {
           "type": "string",
           "enum": ["path", "inline"],
-          "description": "`path` = read root-scoped through meshcore/scope (allowed in every mode and every judging phase). `inline` = supplied by the caller; REPORT MODE ONLY, and excluded from the host-adjudication prompt (the provenance split)."
+          "description": "`path` = read root-scoped through internal/scope (allowed in every mode and every judging phase). `inline` = supplied by the caller; REPORT MODE ONLY, and excluded from the host-adjudication prompt (the provenance split)."
         },
         "mediaType": { "type": "string", "description": "advisory only; never changes how bytes are handled" },
         "fullHash": {

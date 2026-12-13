@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -409,7 +409,7 @@ func TestShortlist_HostTalliedRankingOverConfirmedUniverse(t *testing.T) {
 	// salience.
 	for _, text := range []string{out.Decision, out.Summary(), res.Decision.Rendering} {
 		// "consensus" may appear only as "not consensus".
-		if strings.Contains(strings.ToLower(text), "consensus") && !strings.Contains(strings.ToLower(text), "not consensus") {
+		if strings.Contains(strings.ReplaceAll(strings.ToLower(text), "not consensus", ""), "consensus") {
 			t.Errorf("a ballot must never be rendered as consensus: %q", text)
 		}
 	}
@@ -426,6 +426,40 @@ func TestShortlist_HostTalliedRankingOverConfirmedUniverse(t *testing.T) {
 	for _, b := range res.Decision.Ballots {
 		if b.EnvelopeRef == "" || len(b.Ranking) == 0 {
 			t.Errorf("every recorded ballot must be attributed to its envelope: %+v", b)
+		}
+	}
+}
+
+// Each canonicalizer's coverage notes are a separate narrative entry whose source is the canonicalizer that
+// wrote them, so canonicalizer b's prose is never attributed to canonicalizer a.
+func TestShortlist_CanonicalizeNarrativeAttributedPerCanonicalizer(t *testing.T) {
+	reg, plan := panelOf(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	res, err := runAdjudicative(t, reg, plan, mode.Shortlist, "", Options{}, nil)
+	if err != nil {
+		t.Fatalf("shortlist run: %v", err)
+	}
+	if res.Governance == nil || res.Canonicalization == nil {
+		t.Fatalf("a shortlist run must record governance and canonicalization")
+	}
+	cz := res.Canonicalization.Canonicalizers
+	if len(cz) != 2 || cz[0].Identity == cz[1].Identity {
+		t.Fatalf("the test needs two distinct canonicalizers, got %+v", cz)
+	}
+	var got []govern.Narrative
+	for _, n := range res.Governance.CollatorNarrative {
+		if n.Phase == schema.PhaseCanonicalize {
+			got = append(got, n)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("want one canonicalize narrative per canonicalizer, got %+v", got)
+	}
+	for i, n := range got {
+		if n.Source != cz[i].Identity {
+			t.Errorf("canonicalize narrative %d source = %+v, want canonicalizer %+v", i, n.Source, cz[i].Identity)
+		}
+		if strings.Contains(n.Prose, "canonicalizer A:") || strings.Contains(n.Prose, "canonicalizer B:") {
+			t.Errorf("narrative %d carries the merged, both-author text: %q", i, n.Prose)
 		}
 	}
 }

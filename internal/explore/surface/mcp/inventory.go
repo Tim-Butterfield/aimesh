@@ -1,9 +1,9 @@
 package mcp
 
 import (
-	"regexp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/runview"
 )
 
 // This file holds the sanitized configuration view behind explore_list and explore_doctor. Tool results
@@ -14,9 +14,11 @@ import (
 // AdapterFact is one adapter this server was launched with, projected to logical facts only.
 type AdapterFact struct {
 	Name string `json:"name"`
-	// Kind is "shell" for a built-in CLI recipe, or "fake" for the internal test adapter.
+	// Kind is "shell" for a built-in CLI recipe, "http" for a built-in hosted-API recipe, or "fake" for
+	// the internal test adapter.
 	Kind string `json:"kind"`
-	// Available reports whether the adapter's CLI can be started right now; Reason says why not.
+	// Available reports whether the adapter can be used right now (its CLI can be started, or its API
+	// key is set); Reason says why not.
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
 	// Source is where the operator named the adapter: "flag" or "env".
@@ -42,24 +44,11 @@ type Config interface {
 	Readiness() (bool, []ReadinessCheck)
 }
 
-// pathRE matches an absolute or home-relative path (POSIX or Windows) as a token. meshcore's readiness
-// details may name where a binary was found, so they are sanitized here.
-var pathRE = regexp.MustCompile(`(^|[\s"'(\[=:,])((?:[A-Za-z]:[\\/]|~[\\/]|[\\/])[^\s"'\)\],;]{2,})`)
+// sanitizeDetail is runview.SanitizeDetail. Every string composed outside this package passes through it;
+// internal/doctor's readiness details may name where a binary was found.
+func sanitizeDetail(s string) string { return runview.SanitizeDetail(s) }
 
-// maxDetailBytes bounds one readiness detail string.
-const maxDetailBytes = 400
-
-// sanitizeDetail redacts filesystem paths from a detail string and bounds its length. Every string composed
-// outside this package passes through it.
-func sanitizeDetail(s string) string {
-	s = pathRE.ReplaceAllString(s, "$1<path>")
-	if len(s) > maxDetailBytes {
-		s = s[:maxDetailBytes] + "…"
-	}
-	return s
-}
-
-// listPayload builds the `explore_list` result: the launched adapters, the modes and the admission limits.
+// listPayload builds the `explore_list` result: the launched adapters, the modes, the run counters and the per-call bounds.
 func (s *Server) listPayload() map[string]any {
 	adapters := make([]map[string]any, 0)
 	for _, a := range s.Config.Adapters() {

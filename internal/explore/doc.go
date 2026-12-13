@@ -2,6 +2,6 @@
 // two or more explorers, each a distinct (adapter, model, effort) identity, blind and in parallel. A
 // collator then turns the attributed, identity-verified responses into the mode's terminal output.
 //
-// The domain imports meshcore and never the review domain; the boundary check enforces this. Its
+// The domain imports modelcall and the shared internal packages, never the review domain; the boundary check enforces this. Its
 // schema, roster, pipeline and surfaces live in the packages under internal/explore.
 package explore

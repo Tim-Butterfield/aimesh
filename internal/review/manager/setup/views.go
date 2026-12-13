@@ -5,8 +5,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/httpident"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
 )
 
 // This file holds read-only projections of the resolved config as plain DTOs, so callers can render
@@ -106,7 +110,7 @@ type AdapterView struct {
 	DisplayName   string       `json:"displayName"` // readable product name
 	Provider      string       `json:"provider,omitempty"`
 	Implemented   bool         `json:"implemented"` // reviewmesh knows how to drive it (registered)
-	Configured    bool         `json:"configured"`  // fake, or a binary path is recorded
+	Configured    bool         `json:"configured"`  // fake, a binary path is recorded, or a hosted API's key is set
 	Used          bool         `json:"used"`        // referenced by at least one profile/lane
 	UsedBy        []AdapterUse `json:"usedBy"`
 	Path          string       `json:"path,omitempty"`
@@ -117,7 +121,9 @@ type AdapterView struct {
 	RemovableConfig bool `json:"removableConfig"`
 	// IsACP marks a user-defined generic ACP adapter rather than a built-in shell recipe; ACPArgs are
 	// the launch args that start its ACP server.
-	IsACP   bool     `json:"isAcp"`
+	IsACP bool `json:"isAcp"`
+	// IsHTTP marks a hosted API reached over HTTP: no binary, a key in the environment.
+	IsHTTP  bool     `json:"isHttp"`
 	ACPArgs []string `json:"acpArgs,omitempty"`
 }
 
@@ -197,11 +203,12 @@ type SmokePlanView struct {
 // new recipe's key here until it is verified.
 var specOnlyAdapters = map[string]bool{}
 
-// IsFakeOnlyProfile reports whether every lane of the named profile uses the built-in `fake` adapter,
-// so it makes no real model call. This is stricter than fully local, which also admits Ollama.
+// IsFakeOnlyProfile reports whether every lane and reviewer seat of the named profile uses the
+// built-in `fake` adapter, so it makes no real model call. This is stricter than fully local, which
+// also admits Ollama.
 func (m *Manager) IsFakeOnlyProfile(name string) bool {
 	p, ok := m.Cfg.Profiles[name]
-	if !ok || len(p.Lanes) == 0 {
+	if !ok || len(p.Lanes)+len(p.Reviewers) == 0 {
 		return false
 	}
 	for _, l := range p.Lanes {
@@ -209,7 +216,38 @@ func (m *Manager) IsFakeOnlyProfile(name string) bool {
 			return false
 		}
 	}
+	for _, l := range p.Reviewers {
+		if l.Adapter != "fake" {
+			return false
+		}
+	}
 	return true
+}
+
+// profileRefs lists a profile's adapter references as (role or seat id, adapter) pairs: its lanes
+// sorted by role, then each `reviewers` seat by its seat id. A pair already listed is not repeated.
+func profileRefs(p config.Profile) [][2]string {
+	roles := make([]string, 0, len(p.Lanes))
+	for r := range p.Lanes {
+		roles = append(roles, r)
+	}
+	sort.Strings(roles)
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	add := func(role, adapter string) {
+		ref := [2]string{role, adapter}
+		if !seen[ref] {
+			seen[ref] = true
+			out = append(out, ref)
+		}
+	}
+	for _, r := range roles {
+		add(r, p.Lanes[r].Adapter)
+	}
+	for i, l := range p.Reviewers {
+		add(config.SeatID(i), l.Adapter)
+	}
+	return out
 }
 
 // profileSources maps each merged profile name to the config layers that define it, in merge order.
@@ -254,17 +292,13 @@ func (m *Manager) profileSources() map[string][]string {
 	return out
 }
 
-// acpBlockedBy lists a profile's non-fake lanes as "role=adapter", sorted by role.
+// acpBlockedBy lists a profile's non-fake lanes and reviewer seats as "role=adapter", lanes sorted by
+// role, then seats in panel order.
 func (m *Manager) acpBlockedBy(p config.Profile) []string {
-	roles := make([]string, 0, len(p.Lanes))
-	for r := range p.Lanes {
-		roles = append(roles, r)
-	}
-	sort.Strings(roles)
 	var out []string
-	for _, r := range roles {
-		if a := p.Lanes[r].Adapter; a != "fake" {
-			out = append(out, r+"="+a)
+	for _, ref := range profileRefs(p) {
+		if ref[1] != "fake" {
+			out = append(out, ref[0]+"="+ref[1])
 		}
 	}
 	return out
@@ -379,7 +413,7 @@ func (m *Manager) ProfileViews() []ProfileView {
 	return out
 }
 
-// adapterUsage maps each adapter name to the profile roles that reference it.
+// adapterUsage maps each adapter name to the profile roles and reviewer seats that reference it.
 func (m *Manager) adapterUsage() map[string][]AdapterUse {
 	uses := map[string][]AdapterUse{}
 	pnames := make([]string, 0, len(m.Cfg.Profiles))
@@ -388,15 +422,9 @@ func (m *Manager) adapterUsage() map[string][]AdapterUse {
 	}
 	sort.Strings(pnames)
 	for _, pn := range pnames {
-		p := m.Cfg.Profiles[pn]
-		roles := make([]string, 0, len(p.Lanes))
-		for r := range p.Lanes {
-			roles = append(roles, r)
-		}
-		sort.Strings(roles)
-		for _, r := range roles {
-			if a := p.Lanes[r].Adapter; a != "" {
-				uses[a] = append(uses[a], AdapterUse{Profile: pn, ProfileDisplay: ProfileDisplayName(pn), Role: r})
+		for _, ref := range profileRefs(m.Cfg.Profiles[pn]) {
+			if a := ref[1]; a != "" {
+				uses[a] = append(uses[a], AdapterUse{Profile: pn, ProfileDisplay: ProfileDisplayName(pn), Role: ref[0]})
 			}
 		}
 	}
@@ -411,19 +439,6 @@ func (m *Manager) adapterProvider(name string) string {
 		}
 	}
 	return ""
-}
-
-// adapterDisplayNames maps adapter keys to readable product names. Keys remain the identifiers
-// everywhere; these names are labels.
-var adapterDisplayNames = map[string]string{
-	"codex-cli":   "Codex",
-	"claude-code": "Claude Code",
-	"agy-cli":     "Antigravity",
-	"devin-cli":   "Devin",
-	"gemini-cli":  "Gemini",
-	"cursor-cli":  "Cursor",
-	"ollama":      "Ollama",
-	"fake":        "Fake",
 }
 
 // viaSuffixPattern matches a trailing "(via <adapter-key>)" in a catalog DisplayName, so no adapter
@@ -489,14 +504,15 @@ func normalizeModelLabel(s string) string {
 }
 
 // descKeyRe matches a hyphenated adapter key appearing as a standalone token in a profile description
-// ("smoke for codex-cli." but not "codex-cli-compatible"). Keys come from adapterDisplayNames;
-// bare-word keys such as `fake` are excluded because they are ordinary words.
+// ("smoke for codex-cli." but not "codex-cli-compatible"). Keys are the shipped adapter names;
+// bare-word keys such as `ollama` are excluded because they may be ordinary words.
 var descKeyRe = buildDescKeyRe()
 
-// buildDescKeyRe builds descKeyRe from the hyphenated keys of adapterDisplayNames.
+// buildDescKeyRe builds descKeyRe from the hyphenated shipped adapter names.
 func buildDescKeyRe() *regexp.Regexp {
-	alts := make([]string, 0, len(adapterDisplayNames))
-	for key := range adapterDisplayNames {
+	shipped := adapterinfo.Shipped()
+	alts := make([]string, 0, len(shipped))
+	for _, key := range shipped {
 		if strings.Contains(key, "-") {
 			alts = append(alts, regexp.QuoteMeta(key))
 		}
@@ -513,34 +529,8 @@ func descriptionDisplay(desc string) string {
 	})
 }
 
-// AdapterDisplayName returns the readable product name for an adapter key. An unknown key is split on
-// hyphens and underscores, a trailing `cli` segment is dropped, and each word is capitalized.
-func AdapterDisplayName(key string) string {
-	if d, ok := adapterDisplayNames[key]; ok {
-		return d
-	}
-	if key == "" {
-		return ""
-	}
-	words := strings.FieldsFunc(key, func(r rune) bool { return r == '-' || r == '_' })
-	words = dropKeySuffix(words)
-	for i, w := range words {
-		if w == "" {
-			continue
-		}
-		words[i] = strings.ToUpper(w[:1]) + w[1:]
-	}
-	return strings.Join(words, " ")
-}
-
-// dropKeySuffix removes a trailing `cli` segment from a split adapter key; it distinguishes a terminal
-// binary from a desktop app and is not part of the product name. It never removes the only segment.
-func dropKeySuffix(words []string) []string {
-	if len(words) > 1 && strings.EqualFold(words[len(words)-1], "cli") {
-		return words[:len(words)-1]
-	}
-	return words
-}
+// AdapterDisplayName returns the readable product name for an adapter key (see adapterinfo.Display).
+func AdapterDisplayName(key string) string { return adapterinfo.Display(key) }
 
 // adapterDisplayLabel returns an adapter's label: a user-defined ACP instance's title (or
 // "ACP: <name>"), else AdapterDisplayName. AdapterViews and LaneOptions both use it, so labels agree.
@@ -631,16 +621,27 @@ func (m *Manager) AdapterViews() []AdapterView {
 		// A user-defined ACP instance is by definition configured; its display name is the instance
 		// title and it carries the editable launch args.
 		configured := a.Path != "" || isACP
+		hosted, isHTTP := httpapi.Recipes()[name]
+		if isHTTP {
+			// A hosted API has no path; it is configured when its key is set.
+			configured, _ = httpapi.New(hosted, 0, httpident.Options()...).Available()
+		}
 		display := m.adapterDisplayLabel(name)
 		_, implemented := m.Adapters[name] // reviewmesh actually knows how to drive it (live registry)
+		// The identity capability comes from the adapter's code, exactly as explore derives it.
+		tier, _ := identity.AdapterTier(name)
+		if isACP {
+			tier = identity.TierACP
+		}
 		out = append(out, AdapterView{
 			Name: name, DisplayName: display, Provider: m.adapterProvider(name),
 			Implemented: implemented, Configured: configured,
 			Used: len(usage[name]) > 0, UsedBy: usage[name],
-			Path: a.Path, ModelIdentity: a.ModelIdentity,
+			Path: a.Path, ModelIdentity: string(tier),
 			SpecOnly:        specOnlyAdapters[name],
 			RemovableConfig: name != "fake" && userLayer[name],
 			IsACP:           isACP,
+			IsHTTP:          isHTTP,
 			ACPArgs:         inst.Args,
 		})
 	}

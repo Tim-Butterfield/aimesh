@@ -43,6 +43,20 @@ func TestScripted_DeterministicAndExhausts(t *testing.T) {
 	}
 }
 
+// Stdin.Choose returns -1 for an empty or out-of-range answer, so Enter never picks the first option.
+func TestStdin_ChooseRejectsInvalidInput(t *testing.T) {
+	for _, in := range []string{"\n", "x\n", "0\n", "4\n"} {
+		p := NewStdin(strings.NewReader(in), &bytes.Buffer{})
+		if got := p.Choose("pick", []string{"a", "b", "c"}); got != -1 {
+			t.Errorf("Choose(%q) = %d, want -1", in, got)
+		}
+	}
+	p := NewStdin(strings.NewReader("2\n"), &bytes.Buffer{})
+	if got := p.Choose("pick", []string{"a", "b", "c"}); got != 1 {
+		t.Errorf("Choose(2) = %d, want 1", got)
+	}
+}
+
 // The interactive Stdin prompter parses a yes/no confirm and is the non-fake half of the
 // same contract.
 func TestStdin_ConfirmParsesYes(t *testing.T) {

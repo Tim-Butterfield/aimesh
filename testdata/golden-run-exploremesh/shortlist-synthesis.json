@@ -1,15 +1,103 @@
 {
-  "decision": "3 ballot(s) cast by 3 panel member(s) (3 respondents) over 2 confirmed candidate(s) at partition ba09510bfaa1, under decision inputs frozen as 33dc2cf5b7ec [host-ballot-tally@v1]. This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` (which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is).",
-  "decisionInputsHash": "33dc2cf5b7ec9c16b787772ed6dfb3199875bb33536e1077ce486caa8df0b8c0",
-  "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+  "decision": "3 ballot(s) cast by 3 panel member(s) (3 respondents) over 4 confirmed candidate(s) at partition 37b1e22126f8, under decision inputs frozen as 8ebdeec8ab67 [host-ballot-tally@v2]. This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` (which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is).",
+  "decisionInputsHash": "8ebdeec8ab67114968d4a86a87388c07726d8cdd38f44967bc386772883aed97",
+  "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
   "method": "host-positional-ballot@v1",
   "ranked": [
     {
       "rank": 1,
+      "canonicalId": "canon-3",
+      "name": "candidate-C",
+      "score": 11,
+      "approvals": 3,
+      "support": 3,
+      "claim": {
+        "query": "ballot-over-confirmed-universe@v1",
+        "subject": "canon-3",
+        "subjectLabel": "candidate-C",
+        "value": 3,
+        "kOfPanel": {
+          "k": 3,
+          "m": 3,
+          "basis": "panel"
+        },
+        "kOfRespondents": {
+          "k": 3,
+          "m": 3,
+          "basis": "respondents"
+        },
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+        "rulesVersion": "exploremesh-governance-rules@v1",
+        "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+        "baselineRoundId": "round-2",
+        "contributingSourceIds": [
+          "r2:envelope#0",
+          "r2:envelope#1",
+          "r2:envelope#2"
+        ],
+        "label": "ranked"
+      },
+      "voters": [
+        {
+          "adapter": "fake",
+          "model": "fake-a",
+          "effort": "high"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-b",
+          "effort": "medium"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-c",
+          "effort": "low"
+        }
+      ],
+      "provenance": [
+        {
+          "explorer": {
+            "adapter": "fake",
+            "model": "fake-c",
+            "effort": "low"
+          },
+          "envelopeRef": "envelope#2",
+          "rawNomination": "candidate-C"
+        }
+      ],
+      "emergentSalience": {
+        "query": "corroboration-over-blind-round-1@v1",
+        "subject": "canon-3",
+        "subjectLabel": "candidate-C",
+        "value": 1,
+        "kOfPanel": {
+          "k": 1,
+          "m": 3,
+          "basis": "panel"
+        },
+        "kOfRespondents": {
+          "k": 1,
+          "m": 3,
+          "basis": "respondents"
+        },
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+        "rulesVersion": "exploremesh-governance-rules@v1",
+        "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+        "baselineRoundId": "round-1",
+        "contributingSourceIds": [
+          "envelope#2"
+        ],
+        "label": "single_source"
+      }
+    },
+    {
+      "rank": 2,
       "canonicalId": "canon-1",
       "name": "SQLite",
-      "score": 6,
-      "approvals": 3,
+      "score": 8,
+      "approvals": 2,
       "support": 3,
       "claim": {
         "query": "ballot-over-confirmed-universe@v1",
@@ -26,8 +114,8 @@
           "m": 3,
           "basis": "respondents"
         },
-        "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-        "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
         "rulesVersion": "exploremesh-governance-rules@v1",
         "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
         "baselineRoundId": "round-2",
@@ -64,64 +152,44 @@
           },
           "envelopeRef": "envelope#0",
           "rawNomination": "SQLite"
-        },
-        {
-          "explorer": {
-            "adapter": "fake",
-            "model": "fake-b",
-            "effort": "medium"
-          },
-          "envelopeRef": "envelope#1",
-          "rawNomination": "SQLite"
-        },
-        {
-          "explorer": {
-            "adapter": "fake",
-            "model": "fake-c",
-            "effort": "low"
-          },
-          "envelopeRef": "envelope#2",
-          "rawNomination": "SQLite"
         }
       ],
       "emergentSalience": {
         "query": "corroboration-over-blind-round-1@v1",
         "subject": "canon-1",
         "subjectLabel": "SQLite",
-        "value": 3,
+        "value": 1,
         "kOfPanel": {
-          "k": 3,
+          "k": 1,
           "m": 3,
           "basis": "panel"
         },
         "kOfRespondents": {
-          "k": 3,
+          "k": 1,
           "m": 3,
           "basis": "respondents"
         },
-        "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-        "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
         "rulesVersion": "exploremesh-governance-rules@v1",
         "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
         "baselineRoundId": "round-1",
         "contributingSourceIds": [
-          "envelope#0",
-          "envelope#1",
-          "envelope#2"
+          "envelope#0"
         ],
-        "label": "corroborated"
+        "label": "single_source"
       }
     }
   ],
   "rejects": [
     {
-      "rank": 2,
+      "rank": 3,
       "canonicalId": "canon-0",
       "name": "Postgres",
-      "score": 3,
-      "approvals": 0,
+      "score": 6,
+      "approvals": 1,
       "support": 3,
-      "reason": "ranked 2 (score 3, placed by 3 ballot(s), 0 approval(s)) — below the frozen shortlist cut at rank 1",
+      "reason": "ranked 3 (score 6, placed by 3 ballot(s), 1 approval(s)) — below the frozen shortlist cut at rank 2",
       "provenance": [
         {
           "explorer": {
@@ -149,6 +217,26 @@
           },
           "envelopeRef": "envelope#2",
           "rawNomination": "Postgres"
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "canonicalId": "canon-2",
+      "name": "MySQL",
+      "score": 5,
+      "approvals": 0,
+      "support": 3,
+      "reason": "ranked 4 (score 5, placed by 3 ballot(s), 0 approval(s)) — below the frozen shortlist cut at rank 2",
+      "provenance": [
+        {
+          "explorer": {
+            "adapter": "fake",
+            "model": "fake-b",
+            "effort": "medium"
+          },
+          "envelopeRef": "envelope#1",
+          "rawNomination": "MySQL"
         }
       ]
     }
@@ -182,7 +270,16 @@
         "effort": "high"
       },
       "phase": "canonicalize",
-      "prose": "canonicalizer A: fake canonicalizer: clustered nominations by exact name match.\ncanonicalizer B: fake canonicalizer: clustered nominations by exact name match."
+      "prose": "fake canonicalizer: clustered nominations by exact name match."
+    },
+    {
+      "source": {
+        "adapter": "fake",
+        "model": "fake-a",
+        "effort": "high"
+      },
+      "phase": "canonicalize",
+      "prose": "fake canonicalizer: clustered nominations by exact name match."
     },
     {
       "source": {
@@ -200,7 +297,7 @@
         "effort": "medium"
       },
       "phase": "ballot",
-      "prose": "preference of voter A under the frozen criteria"
+      "prose": "preference of voter B under the frozen criteria"
     },
     {
       "source": {
@@ -209,7 +306,7 @@
         "effort": "low"
       },
       "phase": "ballot",
-      "prose": "preference of voter A under the frozen criteria"
+      "prose": "preference of voter C under the frozen criteria"
     }
   ]
 }

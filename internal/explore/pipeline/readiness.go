@@ -7,10 +7,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 )
@@ -42,7 +41,7 @@ func readinessTargets(reg Registry, plan roster.Plan) []readinessTarget {
 		if !ok {
 			return
 		}
-		if _, deep := a.(model.DeepProber); !deep {
+		if _, deep := a.(modelcall.DeepProber); !deep {
 			return
 		}
 		seen[readinessTarget{Adapter: adapter, Model: m, Effort: effort}] = true
@@ -62,25 +61,29 @@ func readinessTargets(reg Registry, plan roster.Plan) []readinessTarget {
 	return out
 }
 
-// verifyReadiness probes every readiness target concurrently and returns an error if any cannot do real
-// work. It runs before the identity pre-flight, which is the run's first model call.
+// verifyReadiness probes every readiness target concurrently, at most maxParallel at once (0 means all),
+// and returns an error if any cannot do real work. It runs before the identity pre-flight, which is the
+// run's first model call.
 //
 // Available only proves a binary exists; login, folder trust and model access fail only when the CLI is
 // invoked. A one-token deep probe finds those failures for one call per target instead of a panel's worth
 // of spend. A passing probe says nothing about quota for later calls.
-func verifyReadiness(ctx context.Context, reg Registry, plan roster.Plan, onEvent func(audit.EventLine)) error {
+func verifyReadiness(ctx context.Context, reg Registry, plan roster.Plan, maxParallel int, onEvent func(audit.EventLine)) error {
 	targets := readinessTargets(reg, plan)
 	if len(targets) == 0 {
 		return nil
 	}
 	emit(onEvent, "info", "readiness_started", "deep readiness probe: asking every panel agent whether it can do real work", map[string]any{"targets": len(targets)})
 
-	results := make([]model.ProbeResult, len(targets))
+	results := make([]modelcall.ProbeResult, len(targets))
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, explorerFanout(len(targets), maxParallel))
 	for i, t := range targets {
-		dp := reg[t.Adapter].(model.DeepProber)
+		dp := reg[t.Adapter].(modelcall.DeepProber)
 		wg.Go(func() {
-			results[i] = dp.ProbeDeep(ctx, model.DeepProbeSpec{ModelArg: core.ModelArg(t.Model), Effort: t.Effort})
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = dp.ProbeDeep(ctx, modelcall.DeepProbeSpec{Model: t.Model, Effort: t.Effort})
 		})
 	}
 	wg.Wait()

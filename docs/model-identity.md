@@ -1,130 +1,178 @@
 # Model identity
 
 Requesting a model through an adapter and getting a zero exit code is **not proof** that the model
-you asked for is the one that answered. `meshcore/verify` turns "which model actually answered" into
-an honest, tiered classification.
+you asked for is the one that answered. aimesh records, for every model call, what was requested,
+what the evidence says served it, and how strong that evidence is — and it stops a run only when the
+evidence **proves** that a different model answered.
 
-**The governing rule: identity is recorded, never acted on.**
+The judgement itself belongs to the [modelcall](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md#identity) library: each adapter
+hands its evidence to one judge, which classifies it. aimesh adds two things on top, both in
+`internal/identity`: the **seat policy** that turns a configured model name into the constraint a call
+is judged under, and the **wire vocabulary** recorded in run files, projections and the published
+schemas.
 
-> The content of a finding determines whether it is valid. A recorded identity never does. Nothing in
-> either app drops, downgrades, relegates, refuses, or de-prioritises a response because of what its
-> identity classification says — not a weak one, not an unknown one, not a proven mismatch.
+## The governing rule
 
-This is a claim about what is *knowable*, not a relaxation of standards. We can **ask** a CLI to use a
-model; we cannot make it **prove** it did. Every "verification" available here is really one of:
+**Only a proven mismatch fails a call. Everything weaker is a caveat.**
 
-- a **provider-sourced** signal the CLI passes through (Claude Code's `modelUsage` billing record —
-  genuine evidence, because it comes back from the API rather than from our own argument);
-- a **local fact** (the tag handed to `ollama run` *is* the model);
-- the model's **own claim** about itself, which is worth what any unverifiable self-report is worth; or
-- **an echo of the argument we passed in.**
+- **Proven mismatch** — proving evidence (wire tier `envelope`) shows that no model satisfying the
+  seat's constraint produced the output. The call fails and the run halts:
+  - **review**: halt Class **E**, reason `model_identity_mismatch`, exit code **5**. The call-status
+    records `verificationStatus: "mismatch"`.
+  - **explore**: a model fault with reason `model_identity_mismatch` (halt class `model`), exit code
+    **5**, on any governed role — an explorer, the collator, a canonicalizer, or the identity
+    pre-flight. An explorer is never silently dropped instead.
+- **Anything else** — `verified`, `observed`, `ambiguous`, `accepted`, `reported`, `self_reported`,
+  `unknown` — is recorded and surfaced to the reader. Anything other than `verified` is shown as a
+  caveat. None of them drops, downgrades, refuses or reorders a response.
 
-That last category is why the rule is absolute. `codex-cli` was declared at the second-strongest tier
-for months on the strength of its startup banner. An echo test — invoking it with
-`--model totally-not-a-real-model-9x` — showed the banner printing that name back verbatim before the
-API rejected it. The "evidence" could never disagree with the request, so it could never detect the
-substitution it existed to detect, while adapters that honestly reported nothing were the ones being
-penalised. A gate built on tiers like that doesn't enforce provenance; it enforces whichever adapter
-flatters us most convincingly.
+A call an executor refuses before the prompt because it does not offer the requested model (an error
+wrapping modelcall's `ErrModelUnavailable`, such as an ACP agent with no matching selection) also halts
+rather than running another model: review halt Class **D**, explore halt class `model`, both with
+reason `model_unavailable` and exit code **5**.
 
-**What this means in practice:** every seat participates, every classification is recorded on the run
-and surfaced to the reader, and *you* decide what an unexpected model means for your work. If a lane's
-identity matters to you, the manifest tells you exactly what each adapter could and could not prove.
+The content of a finding determines whether it is valid; a recorded identity never does. A halt on a
+proven mismatch is not a judgement of the answer's quality: it refuses to present one model's work
+under another model's name.
 
-**Before declaring any adapter's evidence tier, run the echo test:** invoke it asking for a model that
-cannot exist. If it reports that name back, the channel is an echo — declare `EvidenceNone`. If it
-errors, or names something else, the channel is connected to reality.
+This is a claim about what is *knowable*. We can **ask** a CLI to use a model; we can rarely make it
+**prove** it did. Every signal available is one of:
 
-See also [adapters.md](adapters.md) for how each adapter extracts its identity signal, and
-[../meshcore/README.md](../meshcore/README.md) for where `verify` sits in the rest of meshcore.
+- a **provider-sourced** record the executor passes through (Claude Code's `modelUsage`, OpenRouter's
+  response `model`) — evidence, because it comes back from the provider rather than from our own
+  argument;
+- an **executor report** not shown to reflect substitution (a local server's response `model`);
+- the executor **accepting our selector** and saying nothing else (`ollama run <tag>`, an ACP agent
+  confirming the model we selected);
+- the model's **own claim** about itself, worth what any unverifiable self-report is worth; or
+- **an echo of the argument we passed in**, which is no evidence at all.
 
-## The evidence-tier ladder
+That last category is why only proving evidence may fail a call. Codex's startup banner prints a
+`model:` line — and an echo test (`--model totally-not-a-real-model-9x`) shows it printing that name
+back verbatim. A channel that can never disagree with the request can never detect a substitution, so
+`codex-cli` declares no evidence.
 
-Every call records an **identity-evidence tier** — the kind of signal behind the model name an
-adapter reports, ranked strongest to weakest:
+## The seat policy
 
-```
-envelope > trace > cli_status > invocation_tag > self_report > none
-```
+Each seat names a model. `identity.Constraint` turns that name into a modelcall match constraint, with
+no model catalog. A trailing parameter suffix, `[...]` or `(...)`, is ignored when classifying the
+name, so `opus[1m]` is the bare word `opus`.
 
-| Evidence | Strength | Meaning |
+| Seat model | Example | Constraint |
 |---|---|---|
-| `envelope` | strongest | a structured JSON/usage envelope emitted by the CLI or provider (e.g. Claude Code's `modelUsage`) |
-| `trace` | strong | a deterministic CLI trace/event/status line the CLI itself emits (not the model) |
-| `cli_status` | medium | a CLI status/startup banner confirms the selected model (e.g. Codex's stderr `model:` line) |
-| `invocation_tag` | medium | the local runtime invocation tag *is* the identity (e.g. the tag passed to `ollama run`) |
-| `self_report` | **weak** | the model was asked to name itself and its answer was parsed out of its own output |
-| `none` | — | no usable identity evidence at all |
+| contains a digit | `claude-opus-4-8`, `gpt-5.6-sol`, `anthropic/claude-sonnet-5.5`, `Gemini 3.1 Pro (High)` | **Exact**: the served name must equal it, trimmed and lower-cased with a trailing `[...]` suffix ignored on both sides — or, for a name that does not itself end in an 8-digit date, be its dated snapshot `<name>-YYYYMMDD` (`claude-haiku-4-5` accepts `claude-haiku-4-5-20251001`) — or be the same model under the adapter's own naming rule from modelcall (a shell recipe's `Normalize`, or a shell recipe's or hosted API's `Resolves`: `grok-cli` serves `grok-4.7` as `grok-4.7-build`, `openai` serves `gpt-5.4-nano` as `gpt-5.4-nano-2026-03-17`). Nothing else is accepted. |
+| empty | — | The executor's default; unconstrained. |
+| a bare word with no digit and no `/` | `opus`, `sonnet`, `gpt-oss` | **Family**: any served model whose name contains the word as a whole token (tokens split on space, `-`, `_`, `/`, `.`, `:`, `[`, `]`, `(`, `)`, compared lower-case; a hyphenated alias must appear as the same run of tokens). |
+| a path with no digit | `openrouter/auto`, `openrouter/free` | **Selector with no constraint**: whatever the router picks is recorded as provenance; nothing is enforced. |
 
-`invocation_tag` and above are **STRONG** — authoritative enough both to mark a call `verified` and
-to prove a `mismatch` on a non-match. `self_report` and `none` are **WEAK** — they can, at best,
-produce `self_reported`, never `verified`, and a non-match there is `unknown`, not `mismatch`.
+**Known limitation: a `vendor/model` path with no digit is never enforced, on any adapter.** A router
+selector (`openrouter/auto`) and a concrete model id (`deepseek/deepseek-chat`) look the same, and
+modelcall does not yet say which names an adapter treats as selectors, so every such name is passed
+through and its served model recorded as provenance only. Enforcing concrete ids depends on a future
+modelcall release. To have a seat's model checked today, name it with a digit-bearing id.
 
-An adapter's tier is a **ceiling declared by its recipe** (`verify.CapEvidence`), so a model's own
-output can never inflate its way to a stronger tier. A recipe with no identity parser records **no**
-model — never the one we requested, which would be our own argument handed back as a "confirmation".
+Every bare word is enforced as a family. An alias whose word never appears in the served model's name
+— claude-code's `default` or `opusplan` — therefore fails against proving evidence and halts the run;
+name a concrete model (`claude-opus-4-8`) instead.
 
-`meshcore/verify` classifies `(evidence tier, requested model, actual model)` into one of:
+The model is always sent to the executor as configured; the constraint only decides how the evidence
+is judged. Effort is requested and never verified.
 
-- **`verified`** — strong evidence, and the actual model matches the requested one. (Claude Code
-  identity matching is Anthropic-alias-aware: a requested `opus` or `claude-opus-4-8` matches the
-  envelope's `claude-opus-4-8[1m]`; a different family, e.g. `sonnet`, does not.)
-- **`self_reported`** — weak evidence, and the self-report matches the requested model. Recorded
-  distinctly from `verified` and never silently promoted to it.
-- **`unknown`** — no or weak evidence with no confirmable model, or a self-report that doesn't
-  clearly match.
-- **`mismatch`** — strong evidence proves a *different* model answered.
+The naming rules for an adapter are modelcall's alone; no aimesh setting widens what a served name
+may be. For `grok-cli` that means: request the base model id (`grok-4.7`) and set `effort` separately
+(`low`, `medium`, `high` or `xhigh`). modelcall refuses an effort-suffixed id such as `grok-4.7-high`
+before anything is sent. A `-build` serving name for a different model is a mismatch; a name without
+`-build` is `reported`, because it may be the request repeated back, and so can neither verify nor
+fail the call.
 
-(`unverified` is a fifth status, but it's reserved for non-identity halts — containment breaches,
-cancellations, invocation failures — not identity classification itself.)
+## Statuses
 
-**All four are labels.** They change what a reader is told and nothing else.
+The judged identity is recorded per call as `verificationStatus`:
 
-## What each classification does — and does not — do
+| Status | Meaning | Effect |
+|---|---|---|
+| `verified` | Proving evidence: the sole or dominant producing model satisfies the constraint. | none |
+| `observed` | Proving evidence, nothing to judge against (an unconstrained selector or an empty model). | caveat |
+| `ambiguous` | Proving evidence lists several producing models and the constraint can be neither confirmed nor ruled out. | caveat |
+| `accepted` | The executor accepted the selector and reported nothing else; no served model is recorded. | caveat |
+| `reported` | The executor named a model through a channel not shown to reflect substitution. | caveat |
+| `self_reported` | The model named itself, and the name agrees with the request. | caveat |
+| `unknown` | No usable evidence, or a self-report naming a different model (inherently uncertain). | caveat |
+| `mismatch` | Proving evidence: no producing model satisfies the constraint. | **halts the run** |
+| `unverified` | Set by a non-identity halt (containment breach, cancellation, invocation failure, non-zero exit). | — |
 
-| Classification | Recorded | Response used | Run continues |
-|---|---|---|---|
-| `verified` | yes | yes | yes |
-| `self_reported` | yes, as a caveat | yes | yes |
-| `unknown` | yes, as a caveat | yes | yes |
-| `mismatch` | yes, as a **prominent** caveat | yes | yes |
+A self-report is never labelled `verified`, and a self-report that disagrees with the request is
+`unknown`, never `mismatch`.
 
-A `mismatch` is the strongest identity signal there is — a provider envelope naming a model nobody
-asked for — and it is still only a caveat. It says the configuration is not doing what you think, which
-is worth knowing loudly. It says nothing about whether the review that came back is correct.
+## Evidence tiers
 
-**What still halts a run:** output the host cannot parse, a containment breach, a cancelled context, an
-adapter that cannot be invoked, a panel with fewer than two responding explorers. Every one of those is
-about whether there is usable work to continue with — never about who produced it.
+Alongside the status, each call records `identityEvidence`, the kind of signal behind it:
 
-## The rules that remain
+| Tier | modelcall evidence | Meaning |
+|---|---|---|
+| `envelope` | proving | A channel shown to reflect the model that produced the output. The only tier that can verify or fail a call. |
+| `trace` | — | Reserved in the published vocabulary; no adapter produces it. |
+| `cli_status` | reported | The executor or service reported a model. |
+| `invocation_tag` | accepted | The executor accepted our selector and reported nothing else. |
+| `self_report` | self-report | The model named itself. |
+| `none` | none | No usable evidence. |
 
-- **A self-report is never labeled `verified`.** It's a fallback for adapters that expose nothing
-  stronger — useful when there's no envelope or trace, but permanently weaker and recorded separately.
-- **A declared tier is a ceiling, not a promise about the world.** It is our assertion about a CLI's
-  behavior, and it can be wrong (it was, for `codex-cli`). That is precisely why nothing load-bearing
-  is allowed to rest on it.
-- **Every surface reports identity.** CLI, ACP, MCP and the run manifest all carry the per-seat
-  classification. An empty caveat list is the positive statement that every seat verified — a
-  different fact from a surface that simply didn't say.
+What each built-in adapter produces:
 
-In short: adapters are described honestly by what they can prove, weak claims are never dressed up as
-strong ones, and no claim of either kind is allowed to decide what your findings are worth.
+| Adapter | Tier | Source |
+|---|---|---|
+| `claude-code` | `envelope` | the `modelUsage` object, keyed by every model that produced output (an auxiliary model listed beside the answering one can make a call `ambiguous`) |
+| `grok-cli` | `envelope` when the name carries grok's `-build` serving name; `cli_status` (status `reported`) otherwise | the `modelUsage` object of grok's JSON envelope. The `-build` rename is what shows the name came from xAI rather than from our own argument; a report of exactly the requested id, as under a cursor.com sign-in, could be that argument echoed back |
+| `anthropic`, `openai` | `envelope` | the response's `model` field |
+| `openrouter` | `envelope` | the response's `model` field; the upstream provider is recorded, never compared |
+| `copilot-cli` | `cli_status` | the model named on copilot's `assistant.message` event |
+| an OpenAI-compatible server | `cli_status` | the response's `model` field |
+| ACP-client instances | `invocation_tag` with a model requested; `cli_status` with none | the session's model selection; a requested model the agent does not offer is refused before the prompt |
+| `ollama` | `invocation_tag` | the local tag passed to `ollama run` |
+| `agy-cli`, `devin-cli` | `self_report` | the `modelIdentity` object the model is asked to emit |
+| `codex-cli`, `gemini-cli` | `none` | — |
+
+The modelcall README lists the limits of each source:
+[What each built-in adapter can establish](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md#what-each-built-in-adapter-can-establish).
+
+## Self-report wrapper
+
+Adapters whose only evidence is a self-report are judged on an object the model is asked to emit. The
+review prompts ask for a wrapper around the result:
+
+```json
+{ "modelIdentity": { "model": "<the model actually running>", "effort": "<actual effort>", "source": "self_report" },
+  "result": { ... } }
+```
+
+A bare object whose only keys are `model`, `effort` and `source` is also read; an answer that merely
+carries a `model` field among others is not a self-report. Every field is model-generated and never
+authoritative; the prompts tell the model to omit `modelIdentity` rather than repeat the requested
+name.
+
+## Where identity is reported
+
+Every surface reports it. The review call-status (`verificationStatus`, `identityEvidence`), the
+model-verification record, the run outcome's identity caveats, the explore envelopes
+(`identityStatus`, `identityEvidence`, `identityCaveat`) and the CLI, ACP and MCP projections all
+carry the per-seat classification. An empty caveat list is the positive statement that every seat
+verified — a different fact from a surface that simply didn't say.
 
 ## Manual identity-capture workflow
 
 > **Opt-in and manual.** This workflow invokes real, authenticated CLIs and **may spend
 > tokens/credits**. Nothing here runs as part of `go test ./...` — it's something you run
-> deliberately, once, to confirm or upgrade an adapter's evidence tier.
+> deliberately, once, to confirm an adapter's evidence.
 
-meshcore never authenticates a CLI, opens a browser/device login, stores secrets, or refreshes a
+aimesh never authenticates a CLI, opens a browser/device login, stores secrets, or refreshes a
 session — native auth, model access, and folder trust stay with each provider's own CLI. Capture is
 purely about confirming *what identity signal that CLI exposes once you're already logged in*.
 
 ### Step 1 — the echo test (do this FIRST)
 
-Before capturing anything, establish that the channel is capable of disagreeing with you. Ask for a
-model that cannot exist and watch what the candidate channel says:
+Before declaring any channel as evidence, establish that it can disagree with you. Ask for a model
+that cannot exist, and for an alias or router that resolves to something else, and watch what the
+channel says:
 
 ```sh
 cd "$(mktemp -d)"
@@ -133,27 +181,24 @@ cd "$(mktemp -d)"
 
 | What it does | What that means |
 |---|---|
-| errors / refuses the model | the channel validates against something real — proceed to capture |
-| reports a *different* model | the value came from the provider — genuine evidence |
+| errors / refuses the model | the channel validates against something real — proceed |
+| reports a *different* model than the alias or router you asked for | the value came from the provider — a candidate for proving evidence |
 | **reports `totally-not-a-real-model-9x` back** | **it is an ECHO of your argument. Declare `EvidenceNone` and stop.** |
 
-Skipping this step is how `codex-cli` came to be declared at the `trace` tier for months while proving
-nothing at all.
+Only a channel that names the model that actually served the call may be declared
+`EvidenceProving`. Claude Code's `modelUsage` passes: a request for a bare alias came back naming the
+model of another family that served it.
 
 ### Step 2 — capture commands
 
-Prefer the strongest evidence the CLI exposes (an envelope/usage field or a trace/status line); use
-a bare self-report prompt only where nothing stronger is available.
-
 ```sh
-# envelope — modelUsage key is the billed/answering model (passes the echo test: a bogus
-# model yields HTTP 404 and an EMPTY modelUsage, and a real call names the model unprompted)
+# envelope — modelUsage keys are the models that produced output
 claude -p 'Output only your model identifier/name' --output-format json
 
 # self_report — no structured signal, so ask the model directly
 agy --model <model> -p 'Output only your model identifier/name'
 
-# invocation_tag — the run tag already IS the identity; a self-report adds little
+# invocation_tag — the run tag is all there is
 ollama run <tag> 'Output only your model identifier/name'
 ```
 
@@ -168,19 +213,20 @@ devin -p 'Output only your model identifier/name' --model <slug>
 
 ### Fixture directory shape
 
-Save a sanitized capture under `testdata/adapters/<adapter>/<case>/`, with:
+Save a sanitized capture as a directory of files:
 
 ```
 argv.txt               # the exact command line run
-stdout.txt              # raw stdout
-stderr.txt              # raw stderr
-exit-code.txt           # process exit code
-expected-identity.json  # the evidence tier + identity the fixture should classify to
-notes.md                # what was captured, when, and any caveats
+stdout.txt             # raw stdout
+stderr.txt             # raw stderr
+exit-code.txt          # process exit code
+expected-identity.json # the evidence and identity the fixture should judge to
+notes.md               # what was captured and any caveats
 ```
 
-`meshcore/verify`'s classifier is exercised deterministically against these fixtures — no real CLI
-is ever invoked by the test suite itself.
+Captures the test suite parses live with the recipe's tests, under
+`shell/testdata/<cli>/<case>/` in the [modelcall](https://github.com/Tim-Butterfield/modelcall) repository (the Claude Code envelopes are read by `shell_test.go`).
+No real CLI is ever invoked by the test suite.
 
 ### Sanitize before saving a fixture
 
@@ -192,10 +238,9 @@ specific case (mismatch, timeout, malformed output, etc.).
 
 ### After capture
 
-Once a CLI's strongest identity signal has **passed the echo test** and been captured, wire its
-extraction into that adapter's recipe (`ParseIdentity`) and set its declared evidence tier
-accordingly, backed by the new sanitized fixture. Until then, an adapter ships with its honest current
-ceiling (often `none` / `self_report`) rather than an unconfirmed guess — the safe default is to
-under-claim, never over-claim, identity strength. Under-claiming costs nothing: a lower tier changes
-the label on the record and nothing else. See [adapters.md](adapters.md) for the per-adapter recipes
-and their current status legend.
+Once a CLI's identity signal has **passed the echo test** and been captured, wire its extraction into
+that adapter's recipe (`ParseIdentity`, returning every served-model candidate) and set the recipe's
+`Evidence` accordingly, backed by the new fixture. Until then, an adapter ships with the evidence it
+can honestly claim (often `none` or `self_report`). Under-claiming costs nothing — a weaker tier only
+changes the label on the record — while over-claiming could fail calls on evidence that proves nothing.
+See [adapters.md](adapters.md) for each adapter's recipe.

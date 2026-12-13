@@ -17,8 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
+
+	"github.com/Tim-Butterfield/aimesh/internal/gitenv"
 )
 
 // ReasonWorkspaceDirty is the reason code for a workspace with uncommitted work.
@@ -45,7 +46,7 @@ type WorkspaceDirtiness struct {
 }
 
 // ProbeWorkspaceDirtiness asks the workspace's version control whether tracked files have uncommitted
-// changes. It uses model.CleanGitEnv so an inherited GIT_DIR or GIT_WORK_TREE cannot point the query at
+// changes. It runs git with gitenv.Clean() so an inherited GIT_DIR or GIT_WORK_TREE cannot point the query at
 // another repository.
 func ProbeWorkspaceDirtiness(ctx context.Context, workspace string) WorkspaceDirtiness {
 	root := strings.TrimSpace(workspace)
@@ -69,7 +70,7 @@ func ProbeWorkspaceDirtiness(ctx context.Context, workspace string) WorkspaceDir
 	} {
 		c := exec.CommandContext(cctx, probe.bin, probe.args...)
 		c.Dir = root
-		c.Env = model.CleanGitEnv()
+		c.Env = gitenv.Clean()
 		out, err := c.Output()
 		if err != nil {
 			continue // not this VCS, or its binary is absent — try the next, then give up
@@ -119,11 +120,24 @@ func (d WorkspaceDirtiness) Summary() string {
 	return s
 }
 
+// UnderVersionControl reports whether a version-control root (`.git` or `.hg`) is found at or above
+// workspace. It answers from the markers alone, so a status query that failed or timed out never makes
+// a repository read as a tree without version control.
+func UnderVersionControl(workspace string) bool {
+	root := strings.TrimSpace(workspace)
+	if root == "" {
+		return false
+	}
+	_, ok := localstate.FindRoot(root)
+	return ok
+}
+
 // EnsureDurableRunDir returns a durable run directory for an apply into a tree without version
 // control, so the run record, which holds that tree's only undo, is not kept in the OS temp directory.
-// aimesh does not normally create state directories unasked, but this run is already writing to the
-// tree. It reports false, changing nothing, for any other tree or when creation fails.
-func EnsureDurableRunDir(ctx context.Context, workspace, mode, artifactDir string) (string, bool) {
+// aimesh does not normally create state directories unasked, but this run is about to write to the
+// tree; callers call it only once the run has passed the checks that could still refuse the workspace.
+// It reports false, changing nothing, for any other tree or when creation fails.
+func EnsureDurableRunDir(workspace, mode, artifactDir string) (string, bool) {
 	if mode != "apply" || strings.TrimSpace(workspace) == "" {
 		return "", false
 	}
@@ -131,14 +145,14 @@ func EnsureDurableRunDir(ctx context.Context, workspace, mode, artifactDir strin
 	if artifactDir != localstate.TempRunDir(reviewComponent) {
 		return "", false
 	}
-	if d := ProbeWorkspaceDirtiness(ctx, workspace); d.Known {
+	if UnderVersionControl(workspace) {
 		return "", false // a VCS is the way back; nothing to arrange
 	}
 	if cdir, ok := localstate.ComponentDirFor(workspace, reviewComponent); ok {
 		return filepath.Join(cdir, localstate.RunsSubdir), true // already initialized: use it
 	}
 	home := filepath.Join(workspace, localstate.HomeDirName, reviewComponent, localstate.RunsSubdir)
-	if err := os.MkdirAll(home, 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		return "", false
 	}
 	return home, true

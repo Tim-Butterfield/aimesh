@@ -2,41 +2,25 @@ package setup
 
 import (
 	"testing"
-
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
 )
 
-// TestAdapterDisplayName_EveryImplementedAdapter checks that every implemented adapter has a readable
-// product name distinct from its key. It enumerates shell.Recipes(), so a new recipe without a product
-// name fails here.
-func TestAdapterDisplayName_EveryImplementedAdapter(t *testing.T) {
-	want := map[string]string{
+// TestAdapterDisplayName checks the product names review shows for a sample of shipped adapters and
+// the fake adapter. Coverage of every shipped recipe is adapterinfo's test, so a recipe added to
+// modelcall needs no change here.
+func TestAdapterDisplayName(t *testing.T) {
+	for key, display := range map[string]string{
 		"codex-cli":   "Codex",
 		"claude-code": "Claude Code",
 		"agy-cli":     "Antigravity",
 		"devin-cli":   "Devin",
 		"gemini-cli":  "Gemini",
-		"cursor-cli":  "Cursor",
+		"grok-cli":    "Grok",
 		"ollama":      "Ollama",
+		"openrouter":  "OpenRouter",
 		"fake":        "Fake",
-	}
-	for key, display := range want {
+	} {
 		if got := AdapterDisplayName(key); got != display {
 			t.Errorf("AdapterDisplayName(%q) = %q, want %q", key, got, display)
-		}
-		if display == key {
-			t.Errorf("display name for %q must differ from the raw key", key)
-		}
-	}
-
-	// Every SHIPPED recipe must have an explicit display name — not the Title-Cased key fallback.
-	for key := range shell.Recipes() {
-		if _, ok := want[key]; !ok {
-			t.Errorf("shell recipe %q is not covered by this test — add its expected display name", key)
-		}
-		if _, ok := adapterDisplayNames[key]; !ok {
-			t.Errorf("shell recipe %q has no entry in adapterDisplayNames: the UI would render the "+
-				"Title-Cased key %q instead of a product name", key, AdapterDisplayName(key))
 		}
 	}
 }

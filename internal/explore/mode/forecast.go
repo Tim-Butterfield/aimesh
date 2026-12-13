@@ -17,6 +17,7 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pool"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/round"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
 
@@ -213,9 +214,8 @@ func (forecastCollator) CollatorPrompt(in FixedSpaceInput, view FixedSpaceView) 
 	s.WriteString("claiming and what would have to be true for it to be right.\n")
 	s.WriteString("- \"keyDrivers\": array of strings — the assumptions the estimate is most sensitive to.\n")
 	s.WriteString("- \"cautions\": array of strings — what a reader should be careful about.\n\n")
-	s.WriteString("host-pooled forecast:\n")
-	s.Write(b)
-	s.WriteString("\n")
+	// The pooled forecast carries explorer-authored text, so it is framed as untrusted data.
+	s.WriteString(round.RenderUntrustedJSON("host-pooled forecast", b))
 	return s.String(), nil
 }
 

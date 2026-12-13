@@ -48,6 +48,7 @@ func TestMapCollatorPrompt_TeachesCitationVocabulary(t *testing.T) {
 	// The labeled wire shape carries the FULL envelope, not a lossy projection.
 	var wire []map[string]any
 	body := p[strings.Index(p, "responses:\n")+len("responses:\n"):]
+	body, _, _ = strings.Cut(body, "----- END UNTRUSTED DATA -----")
 	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &wire); err != nil {
 		t.Fatalf("the responses block must be a JSON array of labeled envelopes: %v", err)
 	}

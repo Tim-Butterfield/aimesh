@@ -3,11 +3,11 @@ package mcp_test
 import (
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 )
 
 // The declared-keyword allowlist, over every schema THIS server publishes. Both servers get the same
-// check for the same reason: meshcore/jsonschema treats a keyword it does not implement as an
+// check for the same reason: internal/jsonschema treats a keyword it does not implement as an
 // annotation, which is correct for an UNKNOWN keyword and wrong for a KNOWN-and-unimplemented one —
 // so a schema that adopted `patternProperties` would pass our own strict check and be rejected by a
 // compliant client, with the build green throughout.
@@ -34,7 +34,7 @@ func TestPublishedToolSchemas_UseOnlyTheValidatorsDeclaredVocabulary(t *testing.
 				continue
 			}
 			if len(unsupported) > 0 {
-				t.Errorf("%s.%s declares %v, which meshcore/jsonschema does not implement — it would be silently ignored by our own strict check and ENFORCED by a compliant client. Implement the keyword in the validator or drop it from the schema.",
+				t.Errorf("%s.%s declares %v, which internal/jsonschema does not implement — it would be silently ignored by our own strict check and ENFORCED by a compliant client. Implement the keyword in the validator or drop it from the schema.",
 					tool.Name, sch.kind, unsupported)
 			}
 		}

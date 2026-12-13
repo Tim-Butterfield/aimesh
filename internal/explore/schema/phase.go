@@ -1,7 +1,7 @@
 package schema
 
-// Phase labels are the model.Call.Phase values sent to an adapter, so a fake or a recording can tell
-// which step of the run a call belongs to. meshcore treats them as opaque strings.
+// Phase labels are attached to each call's context with calllabel.With, so a fake or a recording can
+// tell which step of the run a call belongs to. modelcall's adapters never read them.
 const (
 	PhaseFormulate    = "formulate"    // collator: raw task and minimum schema to explorer payload
 	PhaseExplore      = "explore"      // explorer: shared payload to a schema-valid response

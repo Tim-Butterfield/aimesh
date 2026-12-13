@@ -8,8 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	mcfg "github.com/Tim-Butterfield/aimesh/meshcore/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	mcfg "github.com/Tim-Butterfield/aimesh/internal/config"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
@@ -62,6 +63,9 @@ func ValidateCanonicalizers(cs []Explorer) error {
 		if strings.TrimSpace(c.Adapter) == "" || strings.TrimSpace(c.Model) == "" {
 			return fault.New(fault.Config, fmt.Sprintf("canonicalizers: entry %d needs a non-empty adapter and model", i))
 		}
+		if err := checkSeatModel(fmt.Sprintf("canonicalizer %d", i), c.Adapter, c.Model, c.Effort); err != nil {
+			return err
+		}
 	}
 	if cs[0].Adapter == cs[1].Adapter && cs[0].Model == cs[1].Model {
 		return fault.New(fault.Config, fmt.Sprintf(
@@ -98,7 +102,8 @@ func (r Roster) IsZero() bool {
 }
 
 // Validate checks for at least two explorers, no duplicate identities, a non-empty adapter and model on
-// every seat, and valid canonicalizers.
+// every seat, a runnable devin-cli model on every devin-cli seat (see identity.CheckDevinSeat), and
+// valid canonicalizers.
 func (r Roster) Validate() error {
 	if len(r.Explorers) < 2 {
 		return fault.New(fault.Config, fmt.Sprintf("roster: need at least 2 explorers, have %d", len(r.Explorers)))
@@ -112,12 +117,27 @@ func (r Roster) Validate() error {
 			return fault.New(fault.Config, fmt.Sprintf("roster: duplicate explorer (adapter=%q model=%q effort=%q) — an identical triple adds no independent vantage", e.Adapter, e.Model, e.Effort))
 		}
 		seen[e.triple()] = true
+		if err := checkSeatModel(fmt.Sprintf("explorer %d", i), e.Adapter, e.Model, e.Effort); err != nil {
+			return err
+		}
 	}
 	if strings.TrimSpace(r.Collator.Adapter) == "" || strings.TrimSpace(r.Collator.Model) == "" {
 		return fault.New(fault.Config, "roster: collator needs a non-empty adapter and model")
 	}
-	if err := ValidateCanonicalizers(r.Canonicalizers); err != nil {
+	if err := checkSeatModel("collator", r.Collator.Adapter, r.Collator.Model, r.Collator.Effort); err != nil {
 		return err
+	}
+	return ValidateCanonicalizers(r.Canonicalizers)
+}
+
+// checkSeatModel refuses, before any call, a seat model the adapter cannot run as named: a devin-cli
+// slug with a separate effort, or a devin-cli display name that does not render.
+func checkSeatModel(label, adapter, model, effort string) error {
+	if strings.TrimSpace(adapter) != identity.DevinAdapter {
+		return nil
+	}
+	if err := identity.CheckDevinSeat(model, effort); err != nil {
+		return fault.Wrap(fault.Config, "roster: "+label, err)
 	}
 	return nil
 }

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // Each turn is judged against the paths it declares (its workspace or session cwd, and its

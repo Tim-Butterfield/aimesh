@@ -1,19 +1,19 @@
 {
-  "id": "env-bc204ef9b649b9dc",
+  "id": "env-001a8587845c7175",
   "identity": {
     "adapter": "fake",
     "model": "fake-c",
     "effort": "low"
   },
   "identityStatus": "verified",
-  "identityEvidence": "invocation_tag",
+  "identityEvidence": "envelope",
   "order": 2,
-  "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+  "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
   "response": {
     "candidates": [
       "Postgres",
-      "SQLite"
+      "candidate-C"
     ],
-    "notes": "coverage notes from explorer A"
+    "notes": "coverage notes from explorer C"
   }
 }

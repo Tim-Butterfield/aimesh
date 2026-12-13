@@ -93,7 +93,7 @@ func TestCanonicalizerDerivationSkipsCollatorSharers(t *testing.T) {
 	}
 }
 
-// TestCanonicalizerSharedModelIsRecordedNotRefused pins the decision taken 2026-08-12 for the case the
+// TestCanonicalizerSharedModelIsRecordedNotRefused pins the rule for the case the
 // derivation does NOT skip: a seat that shares the collator's MODEL but reaches it through a DIFFERENT
 // adapter is accepted as canonicalizer-b, and the run records that the pair shares a model.
 //

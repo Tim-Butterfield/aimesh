@@ -15,17 +15,19 @@ package run
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/adjudication"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
+	"github.com/Tim-Butterfield/aimesh/internal/review/engine/locate"
 	"github.com/Tim-Butterfield/aimesh/internal/review/schema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // defaultPanelRoundCeiling caps total blind-primary rounds when config sets no limit, so seats cannot
@@ -141,12 +143,42 @@ type panelResult struct {
 	withheld []review.WithheldFile
 }
 
+// addAnswered merges one answering seat's output: its findings, the files it was shown, its identity
+// caveats and its support for each fingerprint.
+func (r *panelResult) addAnswered(ref review.SeatRef, o seatOutput) {
+	r.completed = append(r.completed, ref)
+	r.findings = append(r.findings, o.findings...)
+	mergeShown(r.shown, o.shown)
+	r.caveats = append(r.caveats, o.caveats...)
+	// The findings are anchored by now (see anchorPanel), so a seat supports the merged location.
+	fps := map[string]bool{}
+	for _, f := range o.findings {
+		fps[schema.Fingerprint(f)] = true
+	}
+	for _, fp := range sortedSet(fps) {
+		r.support[fp] = append(r.support[fp], ref)
+	}
+}
+
+// anchorPanel anchors every answering seat's findings in one batch, before support is counted, so
+// seats that described one place with different location labels support one finding.
+func anchorPanel(g *locate.Groups, outs []seatOutput) {
+	var all []*review.Finding
+	for i := range outs {
+		if outs[i].err != nil && outs[i].status.Rounds == 0 {
+			continue
+		}
+		for j := range outs[i].findings {
+			all = append(all, &outs[i].findings[j])
+		}
+	}
+	g.Assign(all)
+}
+
 // seatOutput is one seat's private result, assembled inside its own goroutine.
 type seatOutput struct {
-	status   review.SeatStatus
-	findings []review.Finding
-	// fingerprints is the set of finding fingerprints this seat reported.
-	fingerprints map[string]bool
+	status       review.SeatStatus
+	findings     []review.Finding
 	shown        map[string]bool
 	caveats      []review.IdentityCaveat
 	withheld     []review.WithheldFile
@@ -170,10 +202,11 @@ func seatCallID(base string, seatIdx, round int) string {
 }
 
 // runPanel runs every seat concurrently, with bounded fan-out, and returns the union of findings, the
-// provenance ledger and the executed roster. A non-capacity seat failure halts the run; when several
+// provenance ledger and the executed roster. A non-capacity seat failure halts the run, as does a cycle
+// in which every seat was lost to capacity before answering (ReasonPanelNoSeatAnswered); when several
 // seats fail, the lowest seat index wins, so the halt record is deterministic. Every seat runs to
 // completion first.
-func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Access, req Request, seats []review.LaneResolution, auth authority.Set, addressedLines []string, baseCallID string, maxInner int, budget *panelBudget, startedAt time.Time, outcome *review.RunOutcome) (panelResult, error) {
+func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Access, req Request, seats []review.LaneResolution, auth authority.Set, addressedLines []string, baseCallID string, cycle, maxInner int, budget *panelBudget, startedAt time.Time, outcome *review.RunOutcome) (panelResult, error) {
 	fanout := seatFanout(len(seats), req.MaxParallel)
 	_ = run.Event(m.now(), "info", "panel_started", "blind reviewer panel dispatched",
 		map[string]any{"seats": len(seats), "fanout": fanout, "roundBudget": budget.total, "maxRoundsPerSeat": maxInner})
@@ -191,6 +224,7 @@ func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Ac
 		}(i)
 	}
 	wg.Wait()
+	anchorPanel(req.anchors, outs)
 
 	// Aggregate single-threaded in seat order, so shared state never races and the winning halt is
 	// decided by index.
@@ -199,6 +233,7 @@ func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Ac
 	var haltFailure *review.LaneFailure
 	haltCallID := ""
 	failedSeats := 0
+	firstLost := -1 // the lowest-index seat lost to capacity before it answered
 	for i := range outs {
 		o := outs[i]
 		// Every failing seat records its own cause. A capacity failure (quota, wall clock) says
@@ -207,17 +242,35 @@ func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Ac
 		if o.err != nil && IsCapacityFailure(o.failure) {
 			entry := withSeatCause(o.status, o.failure, o.err)
 			entry.ReasonCode = ReasonPanelDegraded
+			// A seat that completed at least one round before capacity ran out has answered: like a
+			// budget-capped seat, it keeps the findings from its completed rounds, counts in
+			// `answered`, and its silence counts as dissent. Only its later stabilization was lost.
+			answered := o.status.Rounds > 0
+			if answered {
+				entry.Status = "completed"
+			}
 			res.roster = append(res.roster, entry)
 			res.lost = append(res.lost, LostSeat{
 				SeatID: entry.SeatID, Adapter: entry.Adapter, Model: entry.Model,
-				Signal: o.failure.Signal, Detail: entry.Detail,
+				Signal: o.failure.Signal, Detail: entry.Detail, RoundsCompleted: o.status.Rounds,
+				Cycle: cycle,
 			})
-			_ = run.Event(m.now(), "warn", "seat_capacity_exhausted",
-				"a seat's provider ran out of capacity; the panel continues WITHOUT it rather than discarding the seats that answered",
+			msg := "a seat's provider ran out of capacity; the panel continues WITHOUT it rather than discarding the seats that answered"
+			if answered {
+				msg = "a seat's provider ran out of capacity after it completed a round; its findings from completed rounds are kept and it counts as answered"
+			}
+			_ = run.Event(m.now(), "warn", "seat_capacity_exhausted", msg,
 				map[string]any{
 					"seat": entry.SeatID, "adapter": entry.Adapter, "signal": o.failure.Signal,
-					"reasonCode": ReasonPanelDegraded,
+					"reasonCode": ReasonPanelDegraded, "roundsCompleted": o.status.Rounds,
 				})
+			// The lost seat's prompt was already sent, so what containment kept out of it counts.
+			res.withheld = appendWithheld(res.withheld, o.withheld...)
+			if answered {
+				res.addAnswered(seatRef(seats[i], o.status.IdentityTier), o)
+			} else if firstLost < 0 {
+				firstLost = i
+			}
 			continue
 		}
 		if o.err != nil {
@@ -229,19 +282,14 @@ func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Ac
 		// Collect withheld files from every seat, including one that halted.
 		res.withheld = appendWithheld(res.withheld, o.withheld...)
 		if o.err != nil {
-			if haltErr == nil {
+			// A proven identity mismatch outranks any other seat failure: the run must report the
+			// substitution (Class E, exit 5), not an unrelated seat's adapter fault ahead of it.
+			if haltErr == nil || (isIdentityHalt(o.failure) && !isIdentityHalt(haltFailure)) {
 				haltErr, haltFailure, haltCallID = o.err, o.failure, o.failedCallID
 			}
 			continue
 		}
-		ref := seatRef(seats[i], o.status.IdentityTier)
-		res.completed = append(res.completed, ref)
-		res.findings = append(res.findings, o.findings...)
-		mergeShown(res.shown, o.shown)
-		res.caveats = append(res.caveats, o.caveats...)
-		for _, fp := range sortedSet(o.fingerprints) {
-			res.support[fp] = append(res.support[fp], ref)
-		}
+		res.addAnswered(seatRef(seats[i], o.status.IdentityTier), o)
 	}
 	outcome.Withheld = appendWithheld(outcome.Withheld, res.withheld...)
 	if haltErr != nil {
@@ -259,27 +307,60 @@ func (m *Manager) runPanel(ctx context.Context, run *audit.Run, ws *workspace.Ac
 		_, e := m.halt(run, outcome, startedAt, haltCallID, haltErr)
 		return panelResult{}, e
 	}
+	// Capacity loses a seat without halting, but a cycle no seat answered reviewed nothing: it halts
+	// rather than adjudicating an empty panel as a clean result.
+	if len(res.completed) == 0 && firstLost >= 0 {
+		lostOut := outs[firstLost]
+		haltErr = noSeatAnswered(cycle, res.lost, lostOut)
+		_ = run.WriteJSON("panel/roster.json", rosterRecord(run, res.roster))
+		_ = run.Event(m.now(), "error", "panel_halted", "no reviewer seat answered this cycle; every seat was lost to capacity",
+			map[string]any{
+				"seats": len(seats), "reasonCode": ReasonPanelNoSeatAnswered, "cycle": cycle,
+				"lost": len(res.lost), "causes": seatCauses(res.roster),
+			})
+		outcome.Failure = lostOut.failure
+		outcome.Panel = mergePanelStatus(outcome.Panel, res.roster)
+		outcome.PartialPanel = accumulatePartialPanel(outcome.PartialPanel, len(seats), 0, res.lost)
+		_, e := m.halt(run, outcome, startedAt, lostOut.failedCallID, haltErr)
+		return panelResult{}, e
+	}
 	for _, c := range res.caveats {
 		outcome.IdentityCaveats = appendIdentityCaveat(outcome.IdentityCaveats, c)
 	}
 	outcome.Panel = mergePanelStatus(outcome.Panel, res.roster)
 	// Report a partial panel explicitly, so a consumer need not compare counts to notice lost seats.
-	if len(res.lost) > 0 {
-		partial := &PartialPanel{
-			Configured: len(seats), Answered: len(res.completed),
-			Lost: res.lost, Note: PartialPanelNote,
-		}
+	// Lost seats accumulate across cycles, each naming the cycle that lost it, because an earlier
+	// cycle's panel decided what was applied even when a later cycle ran in full. Answered is this
+	// cycle's count, the denominator of the agreement counts reported from here on.
+	if partial := accumulatePartialPanel(outcome.PartialPanel, len(seats), len(res.completed), res.lost); partial != nil {
 		outcome.PartialPanel = partial
-		_ = run.Event(m.now(), "warn", "panel_degraded", partial.Summary(),
-			map[string]any{
-				"configured": len(seats), "answered": len(res.completed),
-				"lost": len(res.lost), "reasonCode": ReasonPanelDegraded,
-			})
+		if len(res.lost) > 0 {
+			_ = run.Event(m.now(), "warn", "panel_degraded", partial.Summary(),
+				map[string]any{
+					"configured": len(seats), "answered": len(res.completed), "cycle": cycle,
+					"lost": len(res.lost), "reasonCode": ReasonPanelDegraded,
+				})
+		}
 	}
 	_ = run.WriteJSON("panel/roster.json", rosterRecord(run, outcome.Panel))
 	_ = run.Event(m.now(), "info", "panel_completed", "blind reviewer panel complete",
 		map[string]any{"seats": len(seats), "answered": len(res.completed), "findings": len(res.findings), "distinct": len(res.support)})
 	return res, nil
+}
+
+// accumulatePartialPanel returns the partial-panel disclosure after a cycle that lost the seats in lost:
+// every earlier cycle's lost seats, then this cycle's, with this cycle's configured and answered counts.
+// It returns nil when no cycle has lost a seat.
+func accumulatePartialPanel(prev any, configured, answered int, lost []LostSeat) *PartialPanel {
+	var all []LostSeat
+	if p, ok := prev.(*PartialPanel); ok && p != nil {
+		all = append(all, p.Lost...)
+	}
+	all = append(all, lost...)
+	if len(all) == 0 {
+		return nil
+	}
+	return &PartialPanel{Configured: configured, Answered: answered, Lost: all, Note: PartialPanelNote}
 }
 
 // runSeat runs one seat's private stabilization loop. reported holds only this seat's own findings
@@ -291,8 +372,7 @@ func (m *Manager) runSeat(ctx context.Context, run *audit.Run, ws *workspace.Acc
 			SeatID: seat.SeatID, Index: seatIdx + 1, Adapter: seat.Adapter,
 			Model: seat.Model, Effort: seat.Effort, Status: "not_started",
 		},
-		fingerprints: map[string]bool{},
-		shown:        map[string]bool{},
+		shown: map[string]bool{},
 	}
 	adapter, aerr := m.laneAdapter(seat)
 	if aerr != nil {
@@ -305,6 +385,9 @@ func (m *Manager) runSeat(ctx context.Context, run *audit.Run, ws *workspace.Acc
 
 	var reported []string // this seat's own prior findings only
 	seen := map[string]bool{}
+	// The seat's own location groups tell a restated finding from a new one across its rounds; the
+	// cycle's groups are assigned once every seat has finished.
+	seatGroups := req.anchors.Seat()
 	for round := 1; round <= maxInner; round++ {
 		if round > 1 && !budget.take() {
 			out.status.Status = "budget_capped"
@@ -334,12 +417,13 @@ func (m *Manager) runSeat(ctx context.Context, run *audit.Run, ws *workspace.Acc
 		mergeShown(out.shown, po.shown)
 
 		newCount := 0
-		for _, f := range po.result.Findings {
+		keyed := slices.Clone(po.result.Findings)
+		seatGroups.AssignAll(keyed)
+		for i, f := range po.result.Findings {
 			out.findings = append(out.findings, f) // keep all; the Judge dedups
-			out.fingerprints[schema.Fingerprint(f)] = true
 			// Stability is keyed without kind, so a drifting kind for the same file and location is
 			// not a new finding.
-			sk := schema.StabilityKey(f)
+			sk := schema.StabilityKey(keyed[i])
 			if !seen[sk] {
 				seen[sk] = true
 				reported = append(reported, findingDesc(f))
@@ -404,10 +488,25 @@ func seatRef(seat review.LaneResolution, tier string) review.SeatRef {
 	return review.SeatRef{SeatID: seat.SeatID, Adapter: seat.Adapter, Model: seat.Model, IdentityTier: tier}
 }
 
+// tierRank orders identity statuses from strongest to weakest: verified > observed > reported =
+// accepted = self_reported > ambiguous > unknown (and unverified) > mismatch. An unrecognized status
+// ranks weakest.
+var tierRank = map[string]int{
+	review.VerifVerified:     7,
+	review.VerifObserved:     6,
+	review.VerifReported:     5,
+	review.VerifAccepted:     5,
+	review.VerifSelfReported: 5,
+	review.VerifAmbiguous:    4,
+	review.VerifUnknown:      3,
+	review.VerifUnverified:   3,
+	review.VerifMismatch:     2,
+}
+
 // weakestTier returns the weaker of two identity tiers, so a seat is recorded at its weakest tier
-// across rounds.
+// across rounds. Of two equally ranked tiers the earlier one is kept.
 func weakestTier(a, b string) string {
-	rank := map[string]int{review.SeatIdentityVerified: 2, review.SeatIdentitySelfReported: 1}
+	rank := tierRank
 	if a == "" {
 		return b
 	}

@@ -7,16 +7,16 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/mcpflags"
-	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
 	"github.com/Tim-Butterfield/aimesh/internal/review/app"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/setup"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/acp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
 )
 
 // runMCP runs reviewmesh as a local MCP stdio server, configured only from its launch arguments:
@@ -33,8 +33,8 @@ func runMCP(args []string, stdout, errw io.Writer) int {
 	adapters := launchflags.RegisterAdapters(fs)
 	writes := launchflags.RegisterWrites(fs)
 	build := RegisterMCPFlags(fs, sh, adapters, writes)
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 	srv, code := build(errw)
 	if srv == nil {
@@ -67,14 +67,10 @@ func RegisterMCPFlags(fs *flag.FlagSet, sh *mcpflags.Shared, adapters *launchfla
 // buildMCPServer resolves the launch configuration and returns the server. When the server is nil, the
 // int is the exit code.
 func buildMCPServer(sh *mcpflags.Shared, adapters *launchflags.Adapters, writes *launchflags.Writes, roots []string,
-	allowBroadRoot bool, resolveWritePolicy func(io.Writer) (writePolicy, bool), errw io.Writer) (*mcp.Server, int) {
+	allowBroadRoot bool, resolveWritePolicy func(io.Writer, []string) (writePolicy, bool), errw io.Writer) (*mcp.Server, int) {
 
-	era, ok := sh.Era(errw, "reviewmesh mcp")
-	if !ok {
-		return nil, int(fault.Usage)
-	}
-	policy, pok := resolveWritePolicy(errw)
-	if !pok {
+	era, ok := sh.Era(errw, "aimesh review mcp")
+	if !ok || !sh.ValidFraming(errw, "aimesh review mcp") {
 		return nil, int(fault.Usage)
 	}
 	set, err := adapters.Resolve(pathexpand.OS())
@@ -92,6 +88,11 @@ func buildMCPServer(sh *mcpflags.Shared, adapters *launchflags.Adapters, writes 
 		fmt.Fprintln(errw, "aimesh review mcp:", err)
 		return nil, int(fault.CodeOf(err))
 	}
+	// The waivers are judged against the ceiling, so the policy resolves after it.
+	policy, pok := resolveWritePolicy(errw, ceiling)
+	if !pok {
+		return nil, int(fault.Usage)
+	}
 	a, err := app.New(app.Options{Launch: &app.LaunchConfig{Adapters: set}})
 	if err != nil {
 		fmt.Fprintln(errw, "aimesh review mcp:", err)
@@ -105,23 +106,23 @@ func buildMCPServer(sh *mcpflags.Shared, adapters *launchflags.Adapters, writes 
 		fmt.Fprintln(errw, "aimesh review mcp: --allow-writes: review_remediate can apply accepted findings to a workspace; each apply is still confirmed per call.")
 	}
 	srv := &mcp.Server{
-		Manager:             a.Manager(),
-		Config:              launchView{set: set},
-		Adapters:            set,
-		Ceiling:             ceiling,
-		AllowWrites:         writes.Allowed(),
-		VerifyCommands:      policy.VerifyCommands,
-		VerifyTimeout:       policy.VerifyTimeout,
-		VerifyBaseline:      policy.VerifyBaseline,
-		AllowProtectedPaths: policy.AllowProtectedPaths,
-		WaitSeconds:         *sh.WaitSeconds,
-		TurnTimeout:         *sh.TurnTimeout,
-		StrictSchema:        sh.Strict(),
-		Framing:             *sh.Framing,
-		Protocol:            era,
-		Diagnostics:         errw,
+		Manager:          a.Manager(),
+		Config:           launchView{set: set},
+		Adapters:         set,
+		Ceiling:          ceiling,
+		AllowWrites:      writes.Allowed(),
+		VerifyCommands:   policy.VerifyCommands,
+		VerifyTimeout:    policy.VerifyTimeout,
+		VerifyBaseline:   policy.VerifyBaseline,
+		ProtectedWaivers: policy.ProtectedWaivers,
+		WaitSeconds:      *sh.WaitSeconds,
+		TurnTimeout:      *sh.TurnTimeout,
+		StrictSchema:     sh.Strict(),
+		Framing:          *sh.Framing,
+		Protocol:         era,
+		Diagnostics:      errw,
 	}
-	sh.AnnounceStrict(errw, "reviewmesh mcp")
+	sh.AnnounceStrict(errw, "aimesh review mcp")
 	return srv, int(fault.OK)
 }
 
@@ -132,18 +133,15 @@ type launchView struct {
 }
 
 func (v launchView) Adapters() []mcp.AdapterFact {
-	defaults := config.Default().Adapters
 	out := make([]mcp.AdapterFact, 0, len(v.set.Names()))
 	for _, ad := range v.set.Adapters() {
 		ok, why := v.set.Available(ad.Name)
-		kind := "shell"
-		if ad.Name == launchflags.FakeAdapter {
-			kind = "fake"
-		}
 		fact := mcp.AdapterFact{
-			Name: ad.Name, DisplayName: setup.AdapterDisplayName(ad.Name), Kind: kind,
+			Name: ad.Name, DisplayName: setup.AdapterDisplayName(ad.Name), Kind: launchflags.Kind(ad.Name),
 			Available: ok, Source: string(ad.Source),
-			IdentityEvidenceCapability: defaults[ad.Name].ModelIdentity,
+		}
+		if tier, known := identity.AdapterTier(ad.Name); known {
+			fact.IdentityEvidenceCapability = string(tier)
 		}
 		if !ok {
 			fact.Reason = why

@@ -3,14 +3,18 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/model/fake"
@@ -46,13 +50,15 @@ func run(t *testing.T, reg Registry, plan roster.Plan) (Result, error) {
 
 func TestRun_HappyPath_SynthesisAndDisagreement(t *testing.T) {
 	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	seenA, seenB := &promptLog{Adapter: reg["explorer-A"]}, &promptLog{Adapter: reg["explorer-B"]}
+	reg["explorer-A"], reg["explorer-B"] = seenA, seenB
 	res, err := run(t, reg, plan)
 	if err != nil {
 		t.Fatalf("expected success, got halt: %v", err)
 	}
 	// Map is FORMULATION-FREE: the collator's formulate step is skipped, so the payload is the
 	// mode's app-owned prompt + fixed schema and the source records the formulation-free provenance.
-	if res.Formulation.Source != schema.FormulationFreeMap {
+	if res.Formulation.Source != schema.FormulationFreeSource {
 		t.Errorf("expected formulation-free map source, got %q", res.Formulation.Source)
 	}
 	if res.Formulation.CollatorAttempted {
@@ -80,6 +86,34 @@ func TestRun_HappyPath_SynthesisAndDisagreement(t *testing.T) {
 	if res.Envelopes[0].PayloadHash == "" || res.Envelopes[0].PayloadHash != res.Envelopes[1].PayloadHash {
 		t.Errorf("explorers did not share one payload hash: %q vs %q", res.Envelopes[0].PayloadHash, res.Envelopes[1].PayloadHash)
 	}
+	// And the bytes each explorer actually received are that payload's prompt.
+	pa, pb := seenA.explore(), seenB.explore()
+	if pa == "" || pa != pb || pa != res.Formulation.Payload.FinalPrompt {
+		t.Errorf("explorers did not receive the byte-identical recorded prompt (%d vs %d bytes, recorded %d)",
+			len(pa), len(pb), len(res.Formulation.Payload.FinalPrompt))
+	}
+}
+
+// promptLog records the prompt of an adapter's explore call.
+type promptLog struct {
+	modelcall.Adapter
+	mu     sync.Mutex
+	prompt string
+}
+
+func (p *promptLog) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if calllabel.Phase(ctx) == schema.PhaseExplore {
+		p.mu.Lock()
+		p.prompt = c.Prompt
+		p.mu.Unlock()
+	}
+	return p.Adapter.Invoke(ctx, c)
+}
+
+func (p *promptLog) explore() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.prompt
 }
 
 func TestRun_ExplorerDropped_StillTwoVerified(t *testing.T) {
@@ -145,11 +179,17 @@ func TestRun_BelowTwoVerified_Halts(t *testing.T) {
 // all). The run succeeds with the formulation-free source recorded.
 func TestRun_MapMakesNoCollatorFormulateCall(t *testing.T) {
 	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.BadFormulate)
+	coll := counted(reg["collator"])
+	reg["collator"] = coll
 	res, err := run(t, reg, plan)
 	if err != nil {
 		t.Fatalf("there is no formulate call — a bad formulate output must be irrelevant, got halt: %v", err)
 	}
-	if res.Formulation.Source != schema.FormulationFreeMap {
+	// The collator is called for the pre-flight probe and the synthesis, and for nothing else.
+	if pre, syn, total := coll.count(schema.PhasePreflight), coll.count(schema.PhaseSynthesize), coll.total(); pre != 1 || syn != 1 || total != 2 {
+		t.Errorf("collator calls: preflight=%d synthesize=%d total=%d, want 1, 1 and 2", pre, syn, total)
+	}
+	if res.Formulation.Source != schema.FormulationFreeSource {
 		t.Errorf("expected formulation-free map source, got %q", res.Formulation.Source)
 	}
 	if res.Formulation.CollatorAttempted {
@@ -202,19 +242,16 @@ func TestRun_ExplicitMapMode_SameAsDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("explicit map mode should run: %v", err)
 	}
-	if res.Formulation.Source != schema.FormulationFreeMap {
+	if res.Formulation.Source != schema.FormulationFreeSource {
 		t.Errorf("explicit map must be formulation-free, got %q", res.Formulation.Source)
 	}
 }
 
-// --- Identity is recorded, never acted on (docs/model-identity.md) ---
+// --- Identity: weak evidence is recorded, a proven mismatch halts (docs/model-identity.md) ---
 //
-// These four tests are the executable form of the rule. Each drives an identity outcome that could
-// look like a reason to stop the run — a weak collator, a proven collator mismatch, a proven explorer mismatch, a weak
-// explorer — and asserts the run completes with the response used and the identity recorded as a
-// caveat. Whether a finding is worth anything is decided by its content; a label about which model
-// produced it cannot make a real finding false, and (per the codex echo test) that label cannot be
-// trusted to be true in the first place.
+// A weak collator or a weak explorer completes the run with the response used and the identity recorded
+// as a caveat: a label about which model produced a finding cannot make a real finding false. Proving
+// evidence that a different model served a call is different — it is a model fault, and the run halts.
 
 func TestRun_CollatorSelfReported_ProceedsWithCaveat(t *testing.T) {
 	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.SelfReported)
@@ -233,47 +270,86 @@ func TestRun_CollatorSelfReported_ProceedsWithCaveat(t *testing.T) {
 	}
 }
 
-func TestRun_CollatorMismatch_ProceedsWithCaveat(t *testing.T) {
+// A proven mismatch is the one identity outcome that stops a run: proving evidence that a different
+// model served the call is a model fault, raised at the call that proved it.
+func TestRun_CollatorMismatch_Halts(t *testing.T) {
 	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.IdentityMismatch)
 	res, err := run(t, reg, plan)
-	if err != nil {
-		t.Fatalf("a proven collator mismatch must not stop the run: %v", err)
+	assertMismatchHalt(t, err)
+	if res.Output != nil {
+		t.Error("a proven collator mismatch must not produce a synthesis")
 	}
-	if res.Output == nil {
-		t.Fatal("expected a synthesis despite the collator mismatch")
+	if len(res.Preflight) == 0 || res.Preflight[0].Status != schema.IdentityMismatch {
+		t.Errorf("the collator's pre-flight must record the mismatch, got %+v", res.Preflight)
 	}
-	if res.CollatorStatus != schema.IdentityMismatch {
-		t.Errorf("collator status = %q, want mismatch RECORDED on the result", res.CollatorStatus)
-	}
-	if !strings.Contains(res.CollatorCaveat, "MISMATCH") {
-		t.Errorf("a mismatched collator needs a prominent caveat, got %q", res.CollatorCaveat)
+	if len(res.Envelopes) != 0 {
+		t.Error("the collator is probed before the fan-out, so no explorer may have been paid for")
 	}
 }
 
-func TestRun_ExplorerMismatch_ProceedsAndIsCounted(t *testing.T) {
+func TestRun_ExplorerMismatch_Halts(t *testing.T) {
 	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.IdentityMismatch}, fake.Valid)
 	res, err := run(t, reg, plan)
-	if err != nil {
-		t.Fatalf("a proven explorer mismatch must not stop the run: %v", err)
+	assertMismatchHalt(t, err)
+	// The explorer halts the run (never a silent drop) and its judged identity is recorded.
+	if len(res.Dropped) != 1 {
+		t.Fatalf("the mismatching explorer's identity must be recorded once, got %+v", res.Dropped)
 	}
-	if len(res.Envelopes) != 2 {
-		t.Fatalf("expected both explorers to produce envelopes, got %d", len(res.Envelopes))
+	d := res.Dropped[0]
+	if d.IdentityStatus != schema.IdentityMismatch || d.ServedModel == "" || d.IdentityEvidence != schema.IdentityEvidence(identity.TierEnvelope) {
+		t.Errorf("mismatch record = status %q served %q evidence %q", d.IdentityStatus, d.ServedModel, d.IdentityEvidence)
 	}
-	var mismatched *schema.Envelope
-	for i := range res.Envelopes {
-		if res.Envelopes[i].IdentityStatus == schema.IdentityMismatch {
-			mismatched = &res.Envelopes[i]
+	if res.Output != nil {
+		t.Error("a halted run must not produce a synthesis")
+	}
+}
+
+// unavailableAdapter refuses every call as an executor that does not offer the requested model.
+type unavailableAdapter struct{}
+
+func (unavailableAdapter) Name() string              { return "unavailable" }
+func (unavailableAdapter) Available() (bool, string) { return true, "" }
+func (unavailableAdapter) Invoke(_ context.Context, c modelcall.Call) (modelcall.Result, error) {
+	err := fmt.Errorf("model %q is not offered: %w", c.Model, modelcall.ErrModelUnavailable)
+	return modelcall.Result{ExitCode: 2, Stderr: []byte(err.Error())}, err
+}
+
+// An executor that does not offer the requested model halts the run as a model fault with reason
+// model_unavailable, for an explorer and for the collator alike; the panel never shrinks around it.
+func TestRun_ModelUnavailable_Halts(t *testing.T) {
+	assertUnavailable := func(t *testing.T, err error) {
+		t.Helper()
+		f, ok := errors.AsType[*fault.Fault](err)
+		if !ok || f.Code != fault.Model || fault.ReasonOf(err) != "model_unavailable" || haltClassOf(err) != "model" {
+			t.Fatalf("want a model fault with reason model_unavailable, got %#v", err)
 		}
 	}
-	if mismatched == nil {
-		t.Fatal("the mismatching explorer's envelope is missing — it must be kept, labeled")
+	reg, plan := env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg[plan.Explorers[1].Adapter] = unavailableAdapter{}
+	res, err := run(t, reg, plan)
+	assertUnavailable(t, err)
+	if res.Output != nil {
+		t.Error("a halted run must not produce a synthesis")
 	}
-	if mismatched.IdentityCaveat == "" {
-		t.Error("a mismatched explorer must carry an identity caveat")
+	// The degraded artifact names the refusal, not an identity halt.
+	if res.Degraded == nil || res.Degraded.Reason != schema.DegradedModelUnavailable {
+		t.Errorf("degraded reason = %+v, want model_unavailable", res.Degraded)
 	}
-	// It counts as a respondent: identity is not a category of non-response.
-	if got := res.Panel.Respondents(); got != 2 {
-		t.Errorf("respondents = %d, want 2 — identity must not shrink the denominator", got)
+	reg, plan = env(t, []fake.Scenario{fake.Valid, fake.Valid}, fake.Valid)
+	reg["collator"] = unavailableAdapter{}
+	_, err = run(t, reg, plan)
+	assertUnavailable(t, err)
+}
+
+// assertMismatchHalt checks err is the model fault a proven mismatch raises.
+func assertMismatchHalt(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, modelcall.ErrMismatch) {
+		t.Fatalf("want a proven-mismatch halt, got %v", err)
+	}
+	f, ok := errors.AsType[*fault.Fault](err)
+	if !ok || f.Code != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" || haltClassOf(err) != "model" {
+		t.Fatalf("a proven mismatch must be a model fault with reason model_identity_mismatch, got %#v", err)
 	}
 }
 
@@ -300,17 +376,18 @@ func TestRun_WeakExplorer_IsPrimaryLikeAnyOther(t *testing.T) {
 // limit must still come back with every explorer's envelope, because bounding how many CLIs run at
 // once must never change who answered.
 //
-// It runs the same panel twice — throttled and unthrottled — because "every envelope arrived" is
-// only evidence about the semaphore if the semaphore actually blocked. n is comfortably larger than
-// the limit so it does.
+// It runs the same panel twice — throttled and unthrottled — and measures how many explore calls are in
+// flight at once: each call holds its slot until the expected number has entered (or a short wait
+// passes), so a dispatcher that ignored the limit would show more, and one that serialized the
+// unthrottled panel would show fewer.
 func TestRun_MaxParallel_BoundsParallelismWithoutDroppingWork(t *testing.T) {
 	const n = 12
-	build := func() (Registry, roster.Plan) {
+	build := func(g *inflightGate) (Registry, roster.Plan) {
 		reg := Registry{}
 		var exs []roster.Explorer
 		for i := range n {
 			name := fmt.Sprintf("explorer-%d", i)
-			reg[name] = fake.New(name, fmt.Sprintf("t%d", i), fake.Valid)
+			reg[name] = gatedAdapter{Adapter: fake.New(name, fmt.Sprintf("t%d", i), fake.Valid), g: g}
 			exs = append(exs, roster.Explorer{Adapter: name, Model: fmt.Sprintf("model-%d", i), Effort: "high"})
 		}
 		reg["collator"] = fake.New("collator", "C", fake.Valid)
@@ -324,17 +401,24 @@ func TestRun_MaxParallel_BoundsParallelismWithoutDroppingWork(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		maxParallel int
+		want        int // the most explore calls that may be, and must be, in flight at once
 	}{
-		{"throttled to 3 at a time", 3},
-		{"unset runs the whole panel at once", 0},
+		{"throttled to 3 at a time", 3, 3},
+		{"unset runs the whole panel at once", 0, n},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reg, plan := build()
-			res, err := Run(context.Background(), reg, plan,
+			g := &inflightGate{want: tc.want}
+			reg, plan := build(g)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			res, err := Run(ctx, reg, plan,
 				schema.RawTask{Purpose: "explore X", Criteria: []string{"c1"}},
 				Options{MaxParallel: tc.maxParallel}, nil)
 			if err != nil {
 				t.Fatalf("run: %v", err)
+			}
+			if got := g.peak(); got != tc.want {
+				t.Errorf("peak concurrent explore calls = %d, want %d", got, tc.want)
 			}
 			if len(res.Envelopes) != n {
 				t.Errorf("maxParallel dropped work: expected %d envelopes, got %d", n, len(res.Envelopes))
@@ -343,6 +427,70 @@ func TestRun_MaxParallel_BoundsParallelismWithoutDroppingWork(t *testing.T) {
 				t.Error("expected synthesis over the whole panel")
 			}
 		})
+	}
+}
+
+// inflightGate measures concurrent explore calls. Each call waits until want calls have been in flight at
+// once, then holds briefly so any call the dispatcher let through beyond the limit is counted.
+type inflightGate struct {
+	mu             sync.Mutex
+	inflight, high int
+	want           int
+}
+
+func (g *inflightGate) enter() {
+	g.mu.Lock()
+	g.inflight++
+	g.high = max(g.high, g.inflight)
+	g.mu.Unlock()
+}
+
+func (g *inflightGate) leave() {
+	g.mu.Lock()
+	g.inflight--
+	g.mu.Unlock()
+}
+
+func (g *inflightGate) peak() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.high
+}
+
+// gatedAdapter runs its explore calls through an inflightGate.
+type gatedAdapter struct {
+	modelcall.Adapter
+	g *inflightGate
+}
+
+func (a gatedAdapter) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if calllabel.Phase(ctx) != schema.PhaseExplore {
+		return a.Adapter.Invoke(ctx, c)
+	}
+	a.g.enter()
+	defer a.g.leave()
+	// A barrier, not a deadline: no call leaves until want calls have been in flight together, so a slow
+	// scheduler cannot lower the peak. A dispatcher that never admits want calls is caught by the run's
+	// context timeout instead of hanging the test.
+	for a.g.peak() < a.g.want && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	return a.Adapter.Invoke(ctx, c)
+}
+
+// A proven mismatch decides a round's halt even when an earlier seat in panel order was refused its model.
+func TestStrongestHalt_ProvenMismatchOutranksUnavailability(t *testing.T) {
+	unavailable := unavailableFault("explorer a", modelcall.ErrModelUnavailable)
+	mismatch := mismatchFault("explorer b", modelcall.ErrMismatch)
+	if got := strongestHalt([]error{nil, unavailable, mismatch}); got != mismatch {
+		t.Errorf("strongestHalt = %v, want the proven mismatch", got)
+	}
+	if got := strongestHalt([]error{nil, unavailable}); got != unavailable {
+		t.Errorf("strongestHalt = %v, want the only halt", got)
+	}
+	if got := strongestHalt([]error{nil, nil}); got != nil {
+		t.Errorf("strongestHalt = %v, want nil", got)
 	}
 }
 
@@ -406,11 +554,10 @@ func TestEnvelopeID_DeterministicUnique(t *testing.T) {
 // an unsupported model: `{"status":400,"message":"The 'gpt-5-codex' model is not supported …"}`.
 type refusingAdapter struct{}
 
-func (refusingAdapter) Name() string                    { return "refuser" }
-func (refusingAdapter) Available() (bool, string)       { return true, "found" }
-func (refusingAdapter) Evidence() core.IdentityEvidence { return core.EvidenceCLIStatus }
-func (refusingAdapter) Invoke(context.Context, model.Call) (model.Result, error) {
-	return model.Result{
+func (refusingAdapter) Name() string              { return "refuser" }
+func (refusingAdapter) Available() (bool, string) { return true, "found" }
+func (refusingAdapter) Invoke(context.Context, modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{
 		ExitCode: 1,
 		Stderr: []byte("OpenAI Codex v0.145.0\n--------\nmodel: gpt-5-codex\n--------\n" +
 			`ERROR: {"status":400,"error":{"message":"The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}}` + "\n"),
@@ -477,34 +624,40 @@ func TestStderrExcerpt_TailWeightedAndBounded(t *testing.T) {
 	if strings.Contains(got, "\n") {
 		t.Errorf("excerpt must be a single line, got %q", got)
 	}
+	const marker = "…(clipped)"
 	long := stderrExcerpt([]byte(strings.Repeat("x", maxStderrExcerpt*2)))
-	if len(long) <= maxStderrExcerpt || !strings.HasSuffix(long, "(clipped)") {
-		t.Errorf("a runaway stream must be clipped + marked, got %d bytes", len(long))
+	if !strings.HasSuffix(long, marker) {
+		t.Errorf("a runaway stream must be marked as clipped, got %q…", long[:min(len(long), 40)])
+	}
+	if want := maxStderrExcerpt + len(marker); len(long) != want {
+		t.Errorf("a runaway stream must be clipped to %d bytes of stderr plus the marker (%d), got %d", maxStderrExcerpt, want, len(long))
 	}
 }
 
-// capAdapter returns a chosen evidence tier and declares a chosen ceiling — to prove classify caps.
-type capAdapter struct{ ceiling core.IdentityEvidence }
-
-func (c capAdapter) Name() string                    { return "cap" }
-func (c capAdapter) Available() (bool, string)       { return true, "" }
-func (c capAdapter) Evidence() core.IdentityEvidence { return c.ceiling }
-func (c capAdapter) Invoke(context.Context, model.Call) (model.Result, error) {
-	return model.Result{}, nil
-}
-
-// TestClassify_CapsEvidence: an adapter claiming a STRONG tier but declaring a self_report ceiling must
-// be capped → self_reported, NOT verified (the exploremesh evidence-ceiling fix; uncapped it would
-// inflate to verified).
-func TestClassify_CapsEvidence(t *testing.T) {
-	a := capAdapter{ceiling: core.EvidenceSelfReport}
-	r := model.Result{ActualModel: "m", Evidence: core.EvidenceEnvelope} // claims the strongest tier
-	status, capped := classify(a, r, "m", "cap")
-	if capped != core.EvidenceSelfReport {
-		t.Errorf("evidence not capped to the ceiling: got %q, want self_report", capped)
+// TestClassify_ReadsTheJudgedIdentity: the recorded status and tier come from the identity
+// modelcall.Finish judged, so a self-report is never recorded as verified however it is labelled.
+func TestClassify_ReadsTheJudgedIdentity(t *testing.T) {
+	c := identity.Call("", "m-1", "", "", "p")
+	judge := func(ev modelcall.Evidence, served string) modelcall.Result {
+		r, _ := modelcall.Finish(c, modelcall.Result{}, modelcall.Observation{Evidence: ev, Candidates: []modelcall.Candidate{{Model: served}}})
+		return r
 	}
-	if status != schema.IdentitySelfReported {
-		t.Errorf("capped self_report + model match must be self_reported, got %q (uncapped would be verified)", status)
+	for _, tc := range []struct {
+		ev     modelcall.Evidence
+		served string
+		status schema.IdentityStatus
+		tier   identity.Tier
+	}{
+		{modelcall.EvidenceSelfReport, "m-1", schema.IdentitySelfReported, identity.TierSelfReport},
+		{modelcall.EvidenceProving, "m-1", schema.IdentityVerified, identity.TierEnvelope},
+		{modelcall.EvidenceAccepted, "", schema.IdentityAccepted, identity.TierInvocationTag},
+		{modelcall.EvidenceReported, "x", schema.IdentityReported, identity.TierCLIStatus},
+		{modelcall.EvidenceNone, "m-1", schema.IdentityUnknown, identity.TierNone},
+	} {
+		status, tier := classify(c, judge(tc.ev, tc.served), "cap")
+		if status != tc.status || tier != tc.tier {
+			t.Errorf("%s/%q: classify = %s/%s, want %s/%s", tc.ev, tc.served, status, tier, tc.status, tc.tier)
+		}
 	}
 }
 
@@ -594,7 +747,7 @@ func TestRun_MapMode_ProducesCollatorOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("map run: %v", err)
 	}
-	if res.Formulation.Source != schema.FormulationFreeMap {
+	if res.Formulation.Source != schema.FormulationFreeSource {
 		t.Errorf("map must stay formulation-free, got %q", res.Formulation.Source)
 	}
 	out := mapOutput(t, res) // must be a CollatorOutput, not any other mode's type
@@ -613,8 +766,8 @@ func TestRun_SynthesizeMode_ProducesSynthesizeOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("synthesize run: %v", err)
 	}
-	if res.Formulation.Source != schema.FormulationFreeMap {
-		// FormulationFreeMap is the shared formulation-free source label; synthesize reuses the
+	if res.Formulation.Source != schema.FormulationFreeSource {
+		// FormulationFreeSource is the one formulation-free source label; synthesize uses the
 		// formulation-free path, so no collator formulate call was made.
 		t.Errorf("synthesize must be formulation-free, got %q", res.Formulation.Source)
 	}
@@ -657,7 +810,7 @@ func TestRun_CatalogMode_ProducesCatalogOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("catalog run: %v", err)
 	}
-	if res.Formulation.Source != schema.FormulationFreeMap {
+	if res.Formulation.Source != schema.FormulationFreeSource {
 		t.Errorf("catalog must be formulation-free, got %q", res.Formulation.Source)
 	}
 	if res.Formulation.CollatorAttempted {
@@ -765,9 +918,9 @@ func TestRun_CatalogMode_SurjectivityGate_Halts(t *testing.T) {
 // surjectivity-gate halt. All other phases delegate to the wrapped fake.
 type droppingCanonicalizer struct{ *fake.Adapter }
 
-func (d droppingCanonicalizer) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (d droppingCanonicalizer) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	r, err := d.Adapter.Invoke(ctx, c)
-	if err != nil || c.Phase != schema.PhaseCanonicalize {
+	if err != nil || calllabel.Phase(ctx) != schema.PhaseCanonicalize {
 		return r, err
 	}
 	// Parse the fake's own valid proposal, then drop the highest member index across all clusters.
@@ -780,7 +933,11 @@ func (d droppingCanonicalizer) Invoke(ctx context.Context, c model.Call) (model.
 		ProposedDimensions []string `json:"proposedDimensions"`
 		CoverageNotes      string   `json:"coverageNotes"`
 	}
-	_ = json.Unmarshal(r.Stdout, &prop)
+	// A proposal this wrapper cannot read would drop every nomination and still trip the gate, so the test
+	// would pass without exercising a single drop: fail the call instead, which fails the test.
+	if uerr := json.Unmarshal(r.Stdout, &prop); uerr != nil {
+		return modelcall.Result{}, fmt.Errorf("droppingCanonicalizer: the fake's proposal no longer parses: %w", uerr)
+	}
 	maxIdx := -1
 	for _, cl := range prop.Clusters {
 		for _, idx := range cl.MemberIndices {
@@ -788,6 +945,9 @@ func (d droppingCanonicalizer) Invoke(ctx context.Context, c model.Call) (model.
 				maxIdx = idx
 			}
 		}
+	}
+	if len(prop.Clusters) == 0 || maxIdx < 0 {
+		return modelcall.Result{}, fmt.Errorf("droppingCanonicalizer: the fake's proposal has no member to drop (%d cluster(s))", len(prop.Clusters))
 	}
 	for i := range prop.Clusters {
 		var kept []int
@@ -813,5 +973,5 @@ func fieldNamed(s schema.Schema, name string) (schema.Field, bool) {
 	return schema.Field{}, false
 }
 
-// guard: the fake satisfies the meshcore adapter interface.
-var _ model.Adapter = (*fake.Adapter)(nil)
+// guard: the fake satisfies the modelcall.Adapter interface.
+var _ modelcall.Adapter = (*fake.Adapter)(nil)

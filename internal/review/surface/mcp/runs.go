@@ -1,12 +1,18 @@
 package mcp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // This file implements the run registry, shared in shape with exploremesh's. An entry also holds the
@@ -57,16 +63,21 @@ type decisionSet struct {
 	BaseHashes map[string]string
 	// Accepted is the number of findings in the accepted set.
 	Accepted int
+	// Exclusions are the workspace overrides the run reviewed under. This server reads no
+	// configuration, so they are the call's own, normalized.
+	Exclusions workspace.Overrides
 }
 
 // record is one run's lifetime state.
 type record struct {
-	ID    string
-	Tool  string
-	Mode  string
-	Key   string // caller idempotency key ("" when none)
-	Start time.Time
-	End   time.Time
+	ID   string
+	Tool string
+	Mode string
+	Key  string // caller idempotency key ("" when none)
+	// Digest identifies the run-forming arguments the key was first used with (see argsDigest).
+	Digest string
+	Start  time.Time
+	End    time.Time
 
 	// SourceRunID, on a remediation record, is the report run whose set it applied. It prevents applying a
 	// decision set twice without an idempotency key.
@@ -163,6 +174,8 @@ type registry struct {
 	// onEvict is called with the id of every evicted record, so a run's published resources do not
 	// outlive it.
 	onEvict func(runID string)
+	// wg tracks every run goroutine (see spawn and drain).
+	wg sync.WaitGroup
 }
 
 func newRegistry() *registry {
@@ -171,57 +184,129 @@ func newRegistry() *registry {
 	}
 }
 
+// ReasonSourceRunBusy refuses a remediation while another remediation of the same source run, in a
+// different output mode, is still running.
+const ReasonSourceRunBusy = "source_run_remediation_in_flight"
+
 // existing returns the run registered under an idempotency key. A duplicate key never starts a second
-// run or, for a remediation, a second write.
-func (rg *registry) existing(key string) *record {
+// run or, for a remediation, a second write. A key reused by a different tool or with different
+// run-forming arguments is refused rather than answered with another call's result.
+func (rg *registry) existing(key, tool, digest string) (*record, error) {
 	if key == "" {
-		return nil
+		return nil, nil
 	}
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
-	if id, ok := rg.byKey[key]; ok {
-		return rg.byID[id]
-	}
-	return nil
+	return rg.byKeyLocked(key, tool, digest)
 }
 
-// existingForSource returns the remediation that already applied sourceRunID. It catches retries
-// without a key or with a new one, which an idempotency key cannot.
-func (rg *registry) existingForSource(sourceRunID string) *record {
+func (rg *registry) byKeyLocked(key, tool, digest string) (*record, error) {
+	id, ok := rg.byKey[key]
+	if !ok {
+		return nil, nil
+	}
+	p := rg.byID[id]
+	if p == nil {
+		return nil, nil
+	}
+	if p.Tool != tool || p.Digest != digest {
+		return nil, proto.InvalidParams(
+			"invalid params: idempotencyKey %q already names run %s, started by %s with different arguments. A key identifies ONE request: re-send that request unchanged to get its result, or use a new key for a different request.",
+			key, p.ID, p.Tool)
+	}
+	return p, nil
+}
+
+// existingForSource returns the remediation that holds sourceRunID for a request in mode (see
+// sourceHolderLocked). It catches retries without a key or with a new one, which an idempotency key
+// cannot.
+func (rg *registry) existingForSource(sourceRunID, mode string) (*record, error) {
 	if sourceRunID == "" {
-		return nil
+		return nil, nil
 	}
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
-	if id, ok := rg.bySource[sourceRunID]; ok {
-		return rg.byID[id]
+	return rg.sourceHolderLocked(sourceRunID, mode)
+}
+
+// sourceHolderLocked decides whether an earlier remediation of sourceRunID answers a request in mode.
+// A running one of the same mode, a completed one of the same mode, or one that committed a write
+// does: the caller gets its receipt. A running one of another mode refuses the request. A halted or
+// cancelled remediation that committed nothing, or a finished one of another mode, holds nothing, so
+// a patch can be followed by an apply and a halted remediation can be retried; the base-hash pins
+// still refuse any second write to changed files.
+func (rg *registry) sourceHolderLocked(sourceRunID, mode string) (*record, error) {
+	id, ok := rg.bySource[sourceRunID]
+	if !ok {
+		return nil, nil
 	}
-	return nil
+	p := rg.byID[id]
+	if p == nil {
+		return nil, nil
+	}
+	state, _, _, _ := p.snapshot()
+	switch {
+	case state == StateRunning && p.Mode == mode:
+		return p, nil
+	case state == StateRunning:
+		return nil, fault.New(fault.Policy, fmt.Sprintf(
+			"a %s remediation of run %q (run %s) is still running; poll review_run_status until it finishes, then send this %s request again",
+			p.Mode, sourceRunID, p.ID, mode)).WithReason(ReasonSourceRunBusy)
+	case p.Mode == mode && (state == StateComplete || p.committed()):
+		return p, nil
+	case p.Mode == string(review.ModeApply) && p.committed():
+		return p, nil
+	}
+	return nil, nil
+}
+
+// argsDigest identifies a call's run-forming arguments, so an idempotency key is bound to one request.
+// The caller clears the fields that do not form the run (the key itself and the inline wait) first.
+// encoding/json sorts map keys, so equal arguments digest equally.
+func argsDigest(args any) string {
+	b, err := json.Marshal(args)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// committed reports whether a finished remediation's receipt says it committed a write.
+func (r *record) committed() bool {
+	_, structured, _, _ := r.snapshot()
+	receipt, _ := structured["receipt"].(map[string]any)
+	c, _ := receipt["committed"].(bool)
+	return c
 }
 
 // reserve atomically checks for an existing run and admits a new one. Separate existing and admit
 // calls would let two calls for the same source run both proceed and apply the set twice.
 //
-// The first caller is admitted; later callers with the same key or source run receive the winner's
-// record as prior. rec and prior are never both non-nil.
-func (rg *registry) reserve(id, tool, mode, key, sourceRunID string, cancel func()) (rec, prior *record, err error) {
+// The first caller is admitted; later callers with the same key or a holding source run receive the
+// winner's record as prior. rec and prior are never both non-nil.
+func (rg *registry) reserve(id, tool, mode, key, digest, sourceRunID string, cancel func()) (rec, prior *record, err error) {
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
 	if key != "" {
-		if pid, ok := rg.byKey[key]; ok {
-			if p := rg.byID[pid]; p != nil {
-				return nil, p, nil
-			}
+		p, kerr := rg.byKeyLocked(key, tool, digest)
+		if kerr != nil {
+			return nil, nil, kerr
+		}
+		if p != nil {
+			return nil, p, nil
 		}
 	}
 	if sourceRunID != "" {
-		if pid, ok := rg.bySource[sourceRunID]; ok {
-			if p := rg.byID[pid]; p != nil {
-				return nil, p, nil
-			}
+		p, serr := rg.sourceHolderLocked(sourceRunID, mode)
+		if serr != nil {
+			return nil, nil, serr
+		}
+		if p != nil {
+			return nil, p, nil
 		}
 	}
-	r, aerr := rg.admitLocked(id, tool, mode, key, sourceRunID, cancel)
+	r, aerr := rg.admitLocked(id, tool, mode, key, digest, sourceRunID, cancel)
 	if aerr != nil {
 		return nil, nil, aerr
 	}
@@ -229,15 +314,15 @@ func (rg *registry) reserve(id, tool, mode, key, sourceRunID string, cancel func
 }
 
 // admit registers a new run. There is no admission limit, so it does not currently fail.
-func (rg *registry) admit(id, tool, mode, key, sourceRunID string, cancel func()) (*record, error) {
+func (rg *registry) admit(id, tool, mode, key, digest, sourceRunID string, cancel func()) (*record, error) {
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
-	return rg.admitLocked(id, tool, mode, key, sourceRunID, cancel)
+	return rg.admitLocked(id, tool, mode, key, digest, sourceRunID, cancel)
 }
 
-func (rg *registry) admitLocked(id, tool, mode, key, sourceRunID string, cancel func()) (*record, error) {
+func (rg *registry) admitLocked(id, tool, mode, key, digest, sourceRunID string, cancel func()) (*record, error) {
 	rec := &record{
-		ID: id, Tool: tool, Mode: mode, Key: key, SourceRunID: sourceRunID,
+		ID: id, Tool: tool, Mode: mode, Key: key, Digest: digest, SourceRunID: sourceRunID,
 		Start: time.Now(), done: make(chan struct{}), cancel: cancel, state: StateRunning,
 	}
 	rg.byID[id] = rec
@@ -322,6 +407,19 @@ func (rg *registry) get(id string) *record {
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
 	return rg.byID[id]
+}
+
+// spawn runs one admitted run's body on its own goroutine, tracked so drain can wait for it.
+func (rg *registry) spawn(body func()) {
+	rg.wg.Go(body)
+}
+
+// drain cancels every in-flight run and waits for each to finish its teardown: subprocesses reaped,
+// receipts persisted, and any write window already entered closed. A disconnect therefore leaves no
+// model CLI running and no run half-recorded.
+func (rg *registry) drain() {
+	rg.cancelAll()
+	rg.wg.Wait()
 }
 
 // cancelAll cancels every in-flight run, so a disconnect leaves no model CLIs running.

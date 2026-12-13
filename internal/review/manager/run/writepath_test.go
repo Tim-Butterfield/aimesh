@@ -1,10 +1,8 @@
 package run
 
 // These tests are about the FULL-CYCLE write path — the one `review --apply` on the CLI and an ACP
-// `apply` prompt reach through Manager.RunContext. Until this convergence it was a second,
-// unguarded implementation: it built its own remediation copy and committed with a plain, unpinned
-// `ws.Commit`, so none of the guarantees the MCP remediation path advertises were true here. Every
-// test in this file fails against that code, and each one says how in its own comment.
+// `apply` prompt reach through Manager.RunContext. It must give every guarantee the MCP remediation
+// path advertises, and each test says which one it pins in its own comment.
 //
 // The Manager is exercised with `Surface: "cli"` because that is literally what
 // `internal/surface/cli` passes: the CLI parses flags and calls RunContext. The ACP half of the
@@ -22,10 +20,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // readReceiptAt reads a write window's receipt from a run directory.
@@ -253,7 +251,7 @@ func TestFullCycleApply_WorkspaceIdentityIsVerifiedBeforeTheWrite(t *testing.T) 
 		// A real directory moved into place, not a symlink to one. Creating a symlink on Windows
 		// needs SeCreateSymbolicLinkPrivilege, so a symlink vector would make this test unrunnable
 		// on a supported platform; a rename needs no privilege anywhere. It is also the harder
-		// vector, because a symlinked root can be refused by meshcore's reparse rule — which would
+		// vector, because a symlinked root can be refused by internal/workspace's reparse rule — which would
 		// let this pass without the identity check ever running.
 		if err := os.Rename(substitute, ws); err != nil {
 			t.Errorf("substitute reviewed root: %v", err)
@@ -297,53 +295,74 @@ func TestOneGovernedWritePath(t *testing.T) {
 		t.Fatal("package run not found")
 	}
 
-	// commitSites maps "file:function" to the commit selector it calls.
-	commitSites := map[string]string{}
-	// calls maps a function name to the set of functions it calls.
+	// commitSite is one commit call: where it is and which selector it uses. Every call is recorded,
+	// so two in one function stay two.
+	type commitSite struct {
+		file, fn, sel string
+		pos           token.Position
+	}
+	var commitSites []commitSite
+	// calls maps a function (receiver-qualified for a method) to the set of names it calls.
 	calls := map[string]map[string]bool{}
-	for name, f := range files {
-		file := filepath.Base(name)
-		ast.Inspect(f, func(n ast.Node) bool {
-			fn, isFn := n.(*ast.FuncDecl)
-			if !isFn {
+	// record walks one body, attributing every call in it (closures included) to fn.
+	record := func(file, fn string, body ast.Node) {
+		if calls[fn] == nil {
+			calls[fn] = map[string]bool{}
+		}
+		ast.Inspect(body, func(in ast.Node) bool {
+			call, isCall := in.(*ast.CallExpr)
+			if !isCall {
 				return true
 			}
-			calls[fn.Name.Name] = map[string]bool{}
-			ast.Inspect(fn.Body, func(in ast.Node) bool {
-				call, isCall := in.(*ast.CallExpr)
-				if !isCall {
-					return true
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				switch fun.Sel.Name {
+				case "Commit", "CommitExpecting":
+					commitSites = append(commitSites, commitSite{file, fn, fun.Sel.Name, fset.Position(call.Pos())})
 				}
-				switch fun := call.Fun.(type) {
-				case *ast.SelectorExpr:
-					switch fun.Sel.Name {
-					case "Commit", "CommitExpecting":
-						commitSites[file+":"+fn.Name.Name] = fun.Sel.Name
-					}
-					calls[fn.Name.Name][fun.Sel.Name] = true
-				case *ast.Ident:
-					calls[fn.Name.Name][fun.Name] = true
-				}
-				return true
-			})
-			return false
+				calls[fn][fun.Sel.Name] = true
+			case *ast.Ident:
+				calls[fn][fun.Name] = true
+			}
+			return true
 		})
+	}
+	for name, f := range files {
+		file := filepath.Base(name)
+		for _, decl := range f.Decls {
+			fd, isFn := decl.(*ast.FuncDecl)
+			if !isFn {
+				// Package-level declarations can hold function literals too.
+				record(file, "<package>", decl)
+				continue
+			}
+			if fd.Body == nil {
+				continue
+			}
+			key := fd.Name.Name
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				recv := fd.Recv.List[0].Type
+				if star, ok := recv.(*ast.StarExpr); ok {
+					recv = star.X
+				}
+				if id, ok := recv.(*ast.Ident); ok {
+					key = id.Name + "." + key
+				}
+			}
+			record(file, key, fd.Body)
+		}
 	}
 
 	if len(commitSites) != 1 {
-		t.Fatalf("there must be exactly ONE live-workspace commit call site in this package; found %v", commitSites)
+		t.Fatalf("there must be exactly ONE live-workspace commit call site in this package; found %+v", commitSites)
 	}
-	for site, sel := range commitSites {
-		if site != "writepath.go:governedWrite" {
-			t.Errorf("the commit call site is %q; it must be writepath.go:governedWrite", site)
-		}
-		if sel != "CommitExpecting" {
-			t.Errorf("the commit is %q; an unpinned Commit is exactly the defect this converged away", sel)
-		}
+	if s := commitSites[0]; s.file != "writepath.go" || s.fn != "Manager.governedWrite" || s.sel != "CommitExpecting" {
+		t.Errorf("the commit call site is %s:%s calling %s (%s); it must be writepath.go:Manager.governedWrite calling CommitExpecting — an unpinned Commit is exactly the defect this converged away",
+			s.file, s.fn, s.sel, s.pos)
 	}
 	// Both writing entry points delegate. `handleMode` is the CLI and ACP path; `Remediate` is the
 	// MCP path. Neither may grow its own copy of the write window again.
-	for _, entry := range []string{"handleMode", "Remediate"} {
+	for _, entry := range []string{"Manager.handleMode", "Manager.Remediate"} {
 		if !calls[entry]["governedWrite"] {
 			t.Errorf("%s must delegate to governedWrite — a surface with its own write path is the defect", entry)
 		}
@@ -399,5 +418,133 @@ func TestUniqueFindingIDs_LeavesUniqueIdsAlone(t *testing.T) {
 	}
 	if dup[0].ID != "F-001" {
 		t.Fatalf("the FIRST holder of an id keeps it, got %q", dup[0].ID)
+	}
+}
+
+// TestWritePath_FileMissingFromCopyHalts deletes a file from the isolated copy after the findings are
+// staged. In both write modes the window halts with a named reason before any patch is published, the
+// live tree is unchanged, and every finding is recorded as not applied with that reason.
+func TestWritePath_FileMissingFromCopyHalts(t *testing.T) {
+	for _, mode := range []review.Mode{review.ModePatch, review.ModeApply} {
+		t.Run(string(mode), func(t *testing.T) {
+			m := newManager(t, fake.Valid)
+			ws, file := makeWorkspace(t)
+			other := filepath.Join(ws, "other.go")
+			if err := os.WriteFile(other, []byte("package main\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := read(t, file)
+			testHookBeforeDiff = func(copyRoot string) {
+				if err := os.Remove(filepath.Join(copyRoot, "other.go")); err != nil {
+					t.Errorf("remove from copy: %v", err)
+				}
+			}
+			t.Cleanup(func() { testHookBeforeDiff = nil })
+
+			out, err := m.Run(Request{Workspace: ws, Mode: mode, Surface: "cli"})
+			if got := fault.ReasonOf(err); got != ReasonCopyFileMissing {
+				t.Fatalf("reasonCode = %q, want %q (err=%v)", got, ReasonCopyFileMissing, err)
+			}
+			if !strings.Contains(err.Error(), "other.go") {
+				t.Errorf("the halt must name the missing file: %v", err)
+			}
+			if read(t, file) != before || read(t, other) != "package main\n" {
+				t.Error("the live workspace changed")
+			}
+			if _, serr := os.Stat(filepath.Join(out.RunDir, "patches", "changes.patch")); !os.IsNotExist(serr) {
+				t.Errorf("a patch was published (stat err %v)", serr)
+			}
+			r := readReceiptAt(t, out.RunDir, "remediation/receipt.json")
+			if r.Status != "halted" || r.ReasonCode != ReasonCopyFileMissing || r.Committed || len(r.Applied) != 0 {
+				t.Fatalf("receipt = %+v, want halted with %s and nothing applied", r, ReasonCopyFileMissing)
+			}
+			if len(r.NotApplied) == 0 {
+				t.Fatal("receipt.notApplied is empty; every finding must be recorded")
+			}
+			for _, row := range r.NotApplied {
+				if row.Reason != ReasonCopyFileMissing {
+					t.Errorf("notApplied %s reason = %q, want %q", row.FindingID, row.Reason, ReasonCopyFileMissing)
+				}
+			}
+		})
+	}
+}
+
+// TestWritePath_WithheldFileAtTheDiffHalts stages a file in the copy whose live destination appeared
+// after the copy was made. In both write modes the diff refuses it, and the window halts as a policy
+// refusal naming the file, with no patch published and the live tree unchanged.
+func TestWritePath_WithheldFileAtTheDiffHalts(t *testing.T) {
+	for _, mode := range []review.Mode{review.ModePatch, review.ModeApply} {
+		t.Run(string(mode), func(t *testing.T) {
+			m := newManager(t, fake.Valid)
+			ws, file := makeWorkspace(t)
+			before := read(t, file)
+			late := filepath.Join(ws, "late.go")
+			testHookBeforeDiff = func(copyRoot string) {
+				if err := os.WriteFile(filepath.Join(copyRoot, "late.go"), []byte("package copy\n"), 0o644); err != nil {
+					t.Errorf("write copy: %v", err)
+				}
+				if err := os.WriteFile(late, []byte("package live\n"), 0o644); err != nil {
+					t.Errorf("write live: %v", err)
+				}
+			}
+			t.Cleanup(func() { testHookBeforeDiff = nil })
+
+			out, err := m.Run(Request{Workspace: ws, Mode: mode, Surface: "cli"})
+			assertWithheldHalt(t, out, err, "late.go")
+			if read(t, file) != before || read(t, late) != "package live\n" {
+				t.Error("the live workspace changed")
+			}
+			if _, serr := os.Stat(filepath.Join(out.RunDir, "patches", "changes.patch")); !os.IsNotExist(serr) {
+				t.Errorf("a patch was published (stat err %v)", serr)
+			}
+		})
+	}
+}
+
+// TestWritePath_WithheldFileAtTheCommitHalts stages a new file the diff accepts, then creates its live
+// destination inside the write window. The commit refuses it, and the halt is the same policy
+// refusal naming the file, with nothing written.
+func TestWritePath_WithheldFileAtTheCommitHalts(t *testing.T) {
+	m := newManager(t, fake.Valid)
+	ws, file := makeWorkspace(t)
+	before := read(t, file)
+	late := filepath.Join(ws, "late.go")
+	testHookBeforeDiff = func(copyRoot string) {
+		if err := os.WriteFile(filepath.Join(copyRoot, "late.go"), []byte("package copy\n"), 0o644); err != nil {
+			t.Errorf("write copy: %v", err)
+		}
+	}
+	testHookInsideWriteWindow = func() {
+		if err := os.WriteFile(late, []byte("package live\n"), 0o644); err != nil {
+			t.Errorf("write live: %v", err)
+		}
+	}
+	t.Cleanup(func() { testHookBeforeDiff, testHookInsideWriteWindow = nil, nil })
+
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli"})
+	assertWithheldHalt(t, out, err, "late.go")
+	if !strings.Contains(err.Error(), "commit boundary") {
+		t.Errorf("the halt must come from the commit: %v", err)
+	}
+	if read(t, file) != before || read(t, late) != "package live\n" {
+		t.Error("the live workspace changed")
+	}
+}
+
+func assertWithheldHalt(t *testing.T, out review.RunOutcome, err error, name string) {
+	t.Helper()
+	if got := fault.ReasonOf(err); got != ReasonCopyFileWithheld {
+		t.Fatalf("reasonCode = %q, want %q (err=%v)", got, ReasonCopyFileWithheld, err)
+	}
+	if fault.CodeOf(err) != fault.Policy {
+		t.Errorf("code = %v, want a policy refusal", fault.CodeOf(err))
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("the halt must name %s: %v", name, err)
+	}
+	r := readReceiptAt(t, out.RunDir, "remediation/receipt.json")
+	if r.Status != "halted" || r.ReasonCode != ReasonCopyFileWithheld || r.Committed || len(r.Applied) != 0 {
+		t.Fatalf("receipt = %+v, want halted with %s and nothing applied", r, ReasonCopyFileWithheld)
 	}
 }

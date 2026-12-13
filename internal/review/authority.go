@@ -33,7 +33,7 @@ type AuthorityRange struct {
 
 // AuthorityDoc is one declared authority document as a caller supplies it (CLI `--authority`, an
 // MCP or ACP `authority` list). Exactly one of Path or Content must be set: Path is read through
-// meshcore/scope and its read denylist; Content is report-mode only.
+// internal/scope and its read denylist; Content is report-mode only.
 type AuthorityDoc struct {
 	// Name labels the document in the prompt, the manifest and `--authority-hash <name>=…`. It is
 	// required and unique within a request.

@@ -271,8 +271,9 @@ func TestExplore_ShortlistMode_DumpRunCapturesTheDecision(t *testing.T) {
 		t.Fatalf("decision.json must carry the frozen inputs hash: %+v", decision)
 	}
 	// Every candidate in the confirmed universe is in the record — the shortlisted ones AND the rejects (the
-	// built-in demo roster's two fake explorers nominate the same two candidates).
-	if entries, _ := decision["entries"].([]any); len(entries) != 2 {
+	// built-in demo roster's two fake explorers, fake-a and fake-b, nominate one shared candidate and one
+	// of their own each).
+	if entries, _ := decision["entries"].([]any); len(entries) != 3 {
 		t.Errorf("decision.json must carry every tallied candidate: %+v", decision["entries"])
 	}
 	if ballots, _ := decision["ballots"].([]any); len(ballots) == 0 {

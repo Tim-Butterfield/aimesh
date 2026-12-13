@@ -296,6 +296,52 @@ func TestModelKeyCleanup_SkipsKeyReferencedByProjectLayer(t *testing.T) {
 	}
 }
 
+// Profile and role names are free map keys: a dotted profile name repoints its own lane, not a lane
+// of a profile named by its first segment.
+func TestModelKeyCleanup_DottedProfileNameRepointsItsOwnLane(t *testing.T) {
+	m := mutMgr(t)
+	const oldKey = "codex-cli-gpt-5.5-high"
+	m.Cfg.ModelCatalog[oldKey] = genEntry()
+	m.Cfg.Profiles["team.backend"] = config.Profile{Lanes: map[string]config.Lane{
+		"reviewer": {Execution: "adapter", Adapter: "codex-cli", Model: oldKey},
+	}}
+	path := writeRawUserConfig(t, m, map[string]any{
+		"schemaVersion": 1,
+		"modelCatalog": map[string]any{oldKey: map[string]any{
+			"provider": "openai", "canonicalModel": "gpt-5.5", "effort": "high",
+			"adapters": map[string]any{"codex-cli": map[string]any{"modelArg": "gpt-5.5"}},
+		}},
+		"profiles": map[string]any{"team.backend": map[string]any{"lanes": map[string]any{
+			"reviewer": map[string]any{"execution": "adapter", "adapter": "codex-cli", "model": oldKey},
+		}}},
+	})
+	if _, err := m.ApplyModelKeyCleanup(ModelKeyCleanupConfirm()); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	raw, err := config.LoadRawMap(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, _ := raw["profiles"].(map[string]any)
+	if _, ok := pm["team"]; ok {
+		t.Errorf("the cleanup wrote a bogus profile from a split name: %v", pm)
+	}
+	lane := pm["team.backend"].(map[string]any)["lanes"].(map[string]any)["reviewer"].(map[string]any)
+	if lane["model"] != "gpt-5.5-high" {
+		t.Errorf("the dotted profile's lane was not repointed: model = %v", lane["model"])
+	}
+}
+
+// A higher layer's reviewers seat that names the key keeps it, even when an explicit layer's panel
+// shadows that seat in the merged view.
+func TestNonUserLayerModelKeys_ReadsReviewerSeats(t *testing.T) {
+	m := mutMgr(t)
+	seedProject(t, m, "schemaVersion: 1\nprofiles:\n  team:\n    reviewers:\n      - adapter: codex-cli\n        model: codex-cli-gpt-5.5-high\n")
+	if !m.nonUserLayerModelKeys()["codex-cli-gpt-5.5-high"] {
+		t.Error("a project-layer reviewers seat must keep its key out of the user-layer cleanup")
+	}
+}
+
 func TestModelKeyCleanup_LeavesAdapterDefaultsAlone(t *testing.T) {
 	m := mutMgr(t) // the seed's *-default entries are adapterDefault/authoritative
 	writeRawUserConfig(t, m, map[string]any{"schemaVersion": 1})

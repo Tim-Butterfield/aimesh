@@ -16,10 +16,12 @@ package mode
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/round"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
 
@@ -170,14 +172,13 @@ func (compareCollator) CollatorPrompt(in FixedSpaceInput, view FixedSpaceView) (
 	s.WriteString("the evaluators disagree about and why it matters.\n")
 	s.WriteString("- \"evidenceGaps\": array of strings — what is missing and what it would take to fill it.\n")
 	s.WriteString("- \"cautions\": array of strings — what a reader should be careful about.\n\n")
-	s.WriteString("host-computed comparison:\n")
-	s.Write(b)
-	s.WriteString("\n")
+	// The matrix carries explorer-authored rationales, so it is framed as untrusted data.
+	s.WriteString(round.RenderUntrustedJSON("host-computed comparison", b))
 	return s.String(), nil
 }
 
-// ParseNarrative converts the collator's output into narrative. Unusable output yields a host note rather
-// than an error, since the result is already computed.
+// ParseNarrative converts the collator's output into narrative. Unusable output is an error; the result is
+// already computed, so the pipeline completes the run with the narrative marked unavailable.
 func (compareCollator) ParseNarrative(raw []byte, by schema.ExplorerIdentity) ([]govern.Narrative, error) {
 	return fixedSpaceNarrative(raw, by, func(obj []byte) ([]string, error) {
 		var w compareNarrativeWire
@@ -247,24 +248,18 @@ func (compareCollator) Collate(in FixedSpaceInput, view FixedSpaceView, narrativ
 }
 
 // fixedSpaceNarrative extracts the collator's JSON object, reads its prose lines with read, and attributes
-// them to by. Any failure yields a single host note instead of an error.
+// them to by. Output it cannot read is an error.
 func fixedSpaceNarrative(raw []byte, by schema.ExplorerIdentity, read func([]byte) ([]string, error)) ([]govern.Narrative, error) {
-	fail := func(reason string) []govern.Narrative {
-		return []govern.Narrative{{
-			Source: by, Phase: schema.PhaseSynthesize,
-			Prose: "[host note] the collator's narrative was unusable (" + reason + "). Every value in this result was computed by the host before the collator was called, so the RESULT is unaffected — only its explanation is missing.",
-		}}
-	}
 	obj, _, xerr := schema.ExtractJSONObject(raw)
 	if xerr != nil {
-		return fail(xerr.Error()), nil
+		return nil, xerr
 	}
 	lines, err := read(obj)
 	if err != nil {
-		return fail(err.Error()), nil
+		return nil, err
 	}
 	if len(lines) == 0 {
-		return fail("it contained no narrative"), nil
+		return nil, errors.New("it contained no narrative")
 	}
 	out := make([]govern.Narrative, 0, len(lines))
 	for _, l := range lines {

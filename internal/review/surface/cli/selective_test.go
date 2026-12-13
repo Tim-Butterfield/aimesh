@@ -2,13 +2,14 @@ package cli
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // These tests exercise --select through run, as a user meets it.
@@ -74,8 +75,24 @@ func TestSelect_CLI_UnmatchedSelectorRefusesAndNamesIt(t *testing.T) {
 	if code == int(fault.OK) {
 		t.Fatalf("a selection that matched nothing exited 0 — nothing was written, and a clean exit says otherwise\nstdout:\n%s", out)
 	}
+	if code != int(fault.Usage) {
+		t.Errorf("exit = %d, want %d (usage)\nstderr:\n%s", code, fault.Usage, errs)
+	}
 	if !strings.Contains(errs, "apply_selection_matched_nothing") && !strings.Contains(out, "apply_selection_matched_nothing") {
 		t.Errorf("the machine reason code must be reported\nstderr:\n%s\nstdout:\n%s", errs, out)
+	}
+	var view runview.View
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("stdout is not the projection: %v\n%s", err, out)
+	}
+	if view.Selection == nil {
+		t.Fatalf("the projection carries no `selection`:\n%s", out)
+	}
+	if len(view.Selection.Unmatched) != 1 || view.Selection.Unmatched[0] != "sha1:names-no-finding" {
+		t.Errorf("selection.unmatched = %v, want the one selector", view.Selection.Unmatched)
+	}
+	if len(view.Selection.Matched) != 0 {
+		t.Errorf("selection.matched = %v, want none", view.Selection.Matched)
 	}
 }
 
@@ -93,7 +110,13 @@ func TestSelect_CLI_SelectedApplyWritesAndReportsTheSelection(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &view); err != nil {
 		t.Fatalf("projection: %v", err)
 	}
+	if len(view.Findings) == 0 {
+		t.Fatalf("the report has no findings to select:\n%s", out)
+	}
 	fp := view.Findings[0].Fingerprint
+	if before := readFile(t, filepath.Join(ws, "main.go")); before != "package main\n" {
+		t.Fatalf("a report run wrote the workspace: %q", before)
+	}
 
 	// Turn 2: apply exactly that finding.
 	code, out, errs = run(t, "review", "--apply", "--json", "--profile", "fake-smoke", "--select", fp, ws)
@@ -118,6 +141,9 @@ func TestSelect_CLI_SelectedApplyWritesAndReportsTheSelection(t *testing.T) {
 	}
 	if applied.Outcome != review.OutcomeApplied {
 		t.Errorf("outcome = %q, want %q", applied.Outcome, review.OutcomeApplied)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(ws, "main.go")), "reviewmesh[") {
+		t.Error("the selected finding was reported applied but main.go was not written")
 	}
 	// The human summary of the selection goes to stderr under --json.
 	if !strings.Contains(errs, "selective apply") {

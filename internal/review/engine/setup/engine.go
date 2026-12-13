@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // Engine is the stateless setup and repair planner.
@@ -66,6 +66,8 @@ type RepairIssue struct {
 	Name    string // e.g. "adapter: claude-code"
 	Detail  string
 	BinHint string // the adapter's binary name (e.g. "claude" for "claude-code"); "" otherwise
+	// KeyEnv is a hosted-API adapter's key variable (e.g. "OPENROUTER_API_KEY"); "" for a CLI adapter.
+	KeyEnv string
 }
 
 // RepairGuidance is the message, and optional exact command, printed for a doctor issue.
@@ -80,16 +82,23 @@ type RepairGuidance struct {
 // an adapter issue, otherwise a pointer to the docs.
 func (e *Engine) RepairGuidance(issue RepairIssue) RepairGuidance {
 	if name, ok := strings.CutPrefix(issue.Name, "adapter: "); ok {
+		if issue.KeyEnv != "" {
+			// A hosted API has no binary to point at; it needs its key in the environment. Setting a secret
+			// is not a command aimesh can name exactly, so the instruction is guidance and Command stays empty.
+			return RepairGuidance{
+				Message: fmt.Sprintf("Issue: %s — %s. Guidance: set %s to your %s API key in the environment aimesh runs in.", issue.Name, issue.Detail, issue.KeyEnv, name),
+			}
+		}
 		hint := issue.BinHint
 		if hint == "" {
 			hint = name
 		}
 		return RepairGuidance{
 			Message: fmt.Sprintf("Issue: %s — %s.", issue.Name, issue.Detail),
-			Command: fmt.Sprintf("reviewmesh setup --adapter %s --path /full/path/to/%s", name, hint),
+			Command: fmt.Sprintf("aimesh review setup --adapter %s --path /full/path/to/%s", name, hint),
 		}
 	}
 	return RepairGuidance{
-		Message: fmt.Sprintf("Issue: %s — %s. Guidance: see docs/adapters.md / docs/configuration.md; run `reviewmesh setup` to (re)write config.", issue.Name, issue.Detail),
+		Message: fmt.Sprintf("Issue: %s — %s. Guidance: see docs/adapters.md / docs/configuration.md; run `aimesh review setup` to (re)write config.", issue.Name, issue.Detail),
 	}
 }

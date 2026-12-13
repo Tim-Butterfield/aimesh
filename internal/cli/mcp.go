@@ -3,7 +3,7 @@ package cli
 // `aimesh mcp` serves both domains' tools from one MCP server, so a host needs one config entry.
 //
 // Every flag is launch-time. The grants (--adapter, --allow-writes, --verify-cmd,
-// --allow-protected-paths) and the --root ceiling cannot be tool parameters, because the caller is a
+// --allow-protected-path) and the --root ceiling cannot be tool parameters, because the caller is a
 // model and must not extend its own access. What a caller may vary per run (workspace, roots, panel,
 // waitSeconds, maxParallel) is a tool parameter.
 
@@ -14,29 +14,29 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
 	explorecli "github.com/Tim-Butterfield/aimesh/internal/explore/surface/cli"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/mcpflags"
 	"github.com/Tim-Butterfield/aimesh/internal/mcpserve"
 	reviewcli "github.com/Tim-Butterfield/aimesh/internal/review/surface/cli"
 	reviewmcp "github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/version"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // domainFlags maps each domain-specific flag to its domain, so a flag set for a domain that is not
 // served is refused rather than ignored: `--only explore --allow-writes` must not look like a grant.
 // Flags both domains use, such as --adapter and --framing, are absent.
 var domainFlags = map[string]mcpserve.Domain{
-	"root":                  mcpserve.DomainReview,
-	"allow-broad-root":      mcpserve.DomainReview,
-	"allow-writes":          mcpserve.DomainReview,
-	"verify-cmd":            mcpserve.DomainReview,
-	"verify-timeout":        mcpserve.DomainReview,
-	"verify-baseline":       mcpserve.DomainReview,
-	"allow-protected-paths": mcpserve.DomainReview,
-	"no-capture":            mcpserve.DomainExplore,
+	"root":                 mcpserve.DomainReview,
+	"allow-broad-root":     mcpserve.DomainReview,
+	"allow-writes":         mcpserve.DomainReview,
+	"verify-cmd":           mcpserve.DomainReview,
+	"verify-timeout":       mcpserve.DomainReview,
+	"verify-baseline":      mcpserve.DomainReview,
+	"allow-protected-path": mcpserve.DomainReview,
+	"no-capture":           mcpserve.DomainExplore,
 }
 
 // runMCP runs the composed MCP server over stdio.
@@ -52,8 +52,8 @@ func runMCP(args []string, stdout, errw io.Writer) int {
 	writes := launchflags.RegisterWrites(fs)
 	buildReview := reviewcli.RegisterMCPFlags(fs, sh, adapters, writes)
 	buildExplore := explorecli.RegisterMCPFlags(fs, sh, adapters)
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.ParseNoOperands(fs, args, stdout, "aimesh mcp"); stop {
+		return exit
 	}
 
 	domain, derr := mcpserve.ParseDomain(*only)
@@ -64,11 +64,14 @@ func runMCP(args []string, stdout, errw io.Writer) int {
 	if code := refuseForeignFlags(fs, domain, errw); code != int(fault.OK) {
 		return code
 	}
+	if !sh.ValidFraming(errw, "aimesh mcp") {
+		return int(fault.Usage)
+	}
 
 	// When both domains are requested, one whose launch arguments are invalid is skipped with a
 	// notice and the other serves. With --only, a build failure is fatal because the user named that
 	// domain. Framing comes from the shared flag, so it applies whichever domains build.
-	srv := &mcpserve.Server{Only: domain, Diagnostics: errw, Version: version.Get().Version, Framing: *sh.Framing}
+	srv := &mcpserve.Server{Only: domain, Diagnostics: errw, Version: version.Get().Version, Framing: *sh.Framing, StrictSchema: sh.Strict()}
 	both := domain == mcpserve.DomainAll
 	var lastCode int
 	if domain != mcpserve.DomainExplore {

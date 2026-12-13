@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://reviewmesh.dev/schema/review-projection.schema.json",
   "title": "ReviewProjection",
-  "description": "The machine-readable projection of one review run — what `aimesh review run --json` writes to stdout, and the shape a tool-calling surface returns for the same run. It is built from the SAME adjudication result that run-state.json and review-summary.md are written from, so a machine consumer and a human reader are never told different things about one run. It is emitted for HALTED runs too (with haltRecord populated); the process exit code is unaffected by the rendering.",
+  "description": "The machine-readable projection of one review run — what `aimesh review run --json` writes to stdout. The MCP and ACP results are their own shapes, documented in docs/mcp.md and docs/acp.md, and are not validated by this schema. It is built from the SAME adjudication result that run-state.json and review-summary.md are written from, so a machine consumer and a human reader are never told different things about one run. It is emitted for HALTED runs too (with haltRecord populated); the process exit code is unaffected by the rendering.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "status", "mode", "findings", "identityCaveats", "withheld", "authority", "panel", "counts"],
@@ -24,13 +24,13 @@
     },
     "refusals": {
       "type": "array",
-      "description": "Findings the write path declined because their target is a PROTECTED PATH (the non-overridable write denylist). Present on a patch/apply run, empty when nothing was refused — \"nothing was refused\" is a checkable statement and an absent key is not. Nothing was written to any of these paths, and every other accepted finding was applied normally: one out-of-bounds target does not discard the run. Re-running refuses them identically; this is not a retryable failure.",
+      "description": "Findings the write path declined because their target is a PROTECTED PATH (the write denylist: secrets, .git/ and .aimesh/, which nothing unlocks, and agent and IDE config, which only an operator's --allow-protected-path <path> waiver unlocks, for the paths it names). Present on a patch/apply run, empty when nothing was refused — \"nothing was refused\" is a checkable statement and an absent key is not. Nothing was written to any of these paths, and every other accepted finding was applied normally: one out-of-bounds target does not discard the run. Re-running refuses them identically; this is not a retryable failure.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["fingerprint", "file", "reason"],
         "properties": {
-          "fingerprint": { "type": "string", "description": "the HOST-COMPUTED identity of the finding (file|normalized location). Deliberately not the finding's `id`: the id is model-authored and is renumbered after the write window, so it is neither stable nor safe as a selection key. `kind` is excluded for the same reason — measured, a seat reported one defect twice at a byte-identical location under two different kinds." },
+          "fingerprint": { "type": "string", "description": "the HOST-COMPUTED identity of the finding (file|location anchor; see `findings[].fingerprint`). Deliberately not the finding's `id`: the id is model-authored and is renumbered after the write window, so it is neither stable nor safe as a selection key. `kind` is excluded for the same reason — measured, a seat reported one defect twice at a byte-identical location under two different kinds." },
           "file": { "type": "string", "description": "workspace-relative" },
           "reason": { "type": "string", "enum": ["protected_path"] }
         }
@@ -45,7 +45,7 @@
         "properties": {
           "fingerprint": {
             "type": "string",
-            "description": "The HOST-COMPUTED identity of this finding (file|normalized location), computed by the same function the dedup, the provenance ledger and the write path's refusals use. THIS is the selection key: `--select` matches it, and `id` deliberately does not — the id is model-authored and is renumbered after the write window, so it is neither stable nor safe to select by."
+            "description": "The HOST-COMPUTED identity of this finding, computed by the same function the dedup, the provenance ledger and the write path's refusals use. It hashes the file and a location ANCHOR: the host resolves each location to lines (a line number or range as given, a location that is just a name by finding its one declaration in the file the reviewers were shown), and findings of one file whose lines overlap share the anchor, the group's first line. So `7-9` and `Mean` for the same function are one finding, and the seats that reported either support it. A location that does not resolve (prose, a name declared more than once, a span over 80 lines) is identified by its own text instead. Groups already formed are never merged by a later finding, and on an apply run a later cycle keeps the anchors of the places earlier cycles fixed. Findings that share a fingerprint are merged into one; a merged finding with a different title is listed in `alsoReported` and carried into the kept finding's detail, never dropped. THIS is the selection key: `--select` matches it, and `id` deliberately does not — the id is model-authored and is renumbered after the write window, so it is neither stable nor safe to select by."
           },
           "id": { "type": "string" },
           "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"], "description": "the host-adjusted severity when the host adjusted it, else the reported one" },
@@ -53,6 +53,16 @@
           "file": { "type": "string", "description": "workspace-relative" },
           "location": { "type": "string" },
           "summary": { "type": "string" },
+          "alsoReported": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "titles of other findings merged into this one because they share its fingerprint. They may describe a different problem at the same place; each one's detail and suggested fix were carried into this finding for the host and the remediator. A title prefixed \"(report-only) \" came from the verifier or the host self-review: it is listed here only, and nothing of it was given to the remediator."
+          },
+          "remediation": {
+            "type": "string",
+            "enum": ["fix", "marker", "none"],
+            "description": "what the write path produced for this finding on a patch or apply run: `fix` = a fix for it is in the written tree, or in the patch on a patch run; `marker` = only the review marker comment, not a fix; `none` = nothing was written (`disposition` and `applyRefusalReason` say why). Absent when the finding was not offered a write, which includes every finding of a report run."
+          },
           "disposition": {
             "type": "string",
             "enum": ["applied", "invalid", "skipped", "already_addressed", "upstream_conflict_deferred", "withheld_class_e", "reported_valid", "reported_invalid", ""],
@@ -62,12 +72,12 @@
           "applyable": {
             "type": "boolean",
             "const": false,
-            "description": "Present (and always false) ONLY when the WRITE-PATH RULE refused this finding: an applied hunk must trace to evidence in the workspace copy, so a finding supported only by authority/context text is reportable but never applyable. ABSENT means the write-path rule did not refuse it — NOT that anything was or will be written; that is `disposition`."
+            "description": "Present (and always false) ONLY when a write rule refused this finding: an applied hunk must trace to evidence in the workspace copy, so a finding supported only by authority/context text is reportable but never applyable, and a finding from a report-only pass (verifier, host self-review, final self-critique) is never applied either. The flag is persisted with the decision set, so a `fromRun` write refuses the finding too. ABSENT means no write rule refused it — NOT that anything was or will be written; that is `disposition`."
           },
           "applyRefusalReason": {
             "type": "string",
-            "enum": ["authority_only", "no_workspace_evidence", "protected_path"],
-            "description": "the stable machine code for that refusal: `authority_only` = the finding names a declared authority document; `no_workspace_evidence` = authority was supplied and the finding names a file the workspace copy never showed; `protected_path` = the finding targets a path the non-overridable write denylist protects (.env, .git/, agent client config, .aimesh/) — nothing was written there, the rest of the remediation proceeded, and unlike the other three this one makes the run exit 7 rather than 0"
+            "enum": ["authority_only", "no_workspace_evidence", "report_only_lane", "protected_path"],
+            "description": "the stable machine code for that refusal: `authority_only` = the finding names a declared authority document; `no_workspace_evidence` = authority was supplied and the finding names a file the workspace copy never showed; `report_only_lane` = the finding was raised or recovered by a report-only pass (the verifier lane, the host self-review, or a finding the final self-critique overturned) — it is reported and never written, by this run or by a later `fromRun` remediation of it; `protected_path` = the finding targets a path the write denylist protects: a secret (.env*, key material), .git/ or .aimesh/, which nothing unlocks, or agent and IDE client config, which only an operator's --allow-protected-path <path> waiver unlocks — nothing was written there, the rest of the remediation proceeded, and unlike the other three reasons this one makes the run exit 7 rather than 0"
           },
           "supportingSeats": {
             "type": "array",
@@ -80,7 +90,7 @@
                 "seatId": { "type": "string", "description": "reviewer | reviewer-2 | reviewer-3 | …" },
                 "adapter": { "type": "string" },
                 "model": { "type": "string" },
-                "identityTier": { "type": "string", "enum": ["verified", "self_reported", "unknown"] }
+                "identityTier": { "type": "string", "enum": ["verified", "self_reported", "unknown", "observed", "ambiguous", "accepted", "reported"] }
               }
             }
           },
@@ -134,18 +144,18 @@
           "seatId": { "type": "string" },
           "index": { "type": "integer", "description": "1-based position in the requested panel" },
           "adapter": { "type": "string" },
-          "model": { "type": "string", "description": "model-catalog key" },
+          "model": { "type": "string", "description": "the seat's model as named: a model-catalog key, or on a composed seat a model string passed to the adapter as given" },
           "effort": { "type": "string" },
           "status": {
             "type": "string",
             "enum": ["completed", "budget_capped", "halted", "not_started"],
-            "description": "completed = ran and produced a schema-valid result; budget_capped = completed, but the run-level round budget stopped further stabilization rounds; halted = this seat's failure halted the RUN (there is no partial-panel success); not_started = the run halted on an earlier-indexed seat first"
+            "description": "completed = ran and produced a schema-valid result; budget_capped = completed, but the run-level round budget stopped further stabilization rounds; halted = this seat failed — an integrity failure halts the RUN, while a capacity failure (reasonCode `seat_capacity_exhausted`, signal quota_exhausted or timeout) drops only this seat and is disclosed in `partialPanel` (a capacity-lost seat that completed a round is reported `completed`); not_started = the run halted on an earlier-indexed seat first"
           },
           "rounds": { "type": "integer", "description": "stabilization rounds this seat actually ran" },
           "findings": { "type": "integer", "description": "raw findings this seat reported, before host dedup" },
-          "identityTier": { "type": "string", "enum": ["verified", "self_reported", "unknown", ""] },
+          "identityTier": { "type": "string", "enum": ["verified", "self_reported", "unknown", "observed", "ambiguous", "accepted", "reported", ""] },
           "reasonCode": { "type": "string", "description": "stable machine code when the seat did not complete normally" },
-          "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "timeout"], "description": "THIS SEAT'S own actionable classification. The top-level haltRecord names only the first-by-index seat, but a panel dispatches every seat concurrently — so on a halted run the other seats were also dispatched, also paid for, and may have failed for entirely different and separately fixable reasons. Read this per seat rather than assuming the halt record describes them all." },
+          "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "rate_limited", "overloaded", "context_too_long", "content_refused", "timeout"], "description": "THIS SEAT'S own actionable classification. The top-level haltRecord names only the first-by-index seat, but a panel dispatches every seat concurrently — so on a halted run the other seats were also dispatched, also paid for, and may have failed for entirely different and separately fixable reasons. Read this per seat rather than assuming the halt record describes them all." },
           "detail": { "type": "string", "description": "this seat's own one-line cause" }
         }
       }
@@ -163,7 +173,7 @@
           "requestedModel": { "type": "string" },
           "reportedModel": { "type": "string" },
           "evidence": { "type": "string", "enum": ["envelope", "trace", "cli_status", "invocation_tag", "self_report", "none", ""] },
-          "status": { "type": "string", "enum": ["unknown", "self_reported"] }
+          "status": { "type": "string", "enum": ["unknown", "self_reported", "observed", "ambiguous", "accepted", "reported", "mismatch"] }
         }
       }
     },
@@ -176,7 +186,7 @@
         "required": ["path", "reason"],
         "properties": {
           "path": { "type": "string", "description": "workspace-relative, slash-normalized" },
-          "reason": { "type": "string", "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$", "description": "meshcore's stable machine code, e.g. workspace_hardlink_denied" },
+          "reason": { "type": "string", "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$", "description": "internal/workspace's stable machine reason code, e.g. workspace_hardlink_denied" },
           "rule": { "type": "string", "description": "the human sentence naming what refused" },
           "detail": { "type": "string" },
           "stage": { "type": "string", "enum": ["copy", "snippets"], "description": "copy = never placed in the isolated copy (so also never visible to an agentic reviewer CLI working in it); snippets = in the copy, never rendered into a prompt" }
@@ -260,22 +270,24 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["configured", "answered", "lost", "note"],
-      "description": "Present ONLY when a CAPACITY failure — a provider out of quota, a wall clock reached — cost this run a seat and the run continued rather than discarding the seats that had already answered. Its PRESENCE is the signal: a consumer never has to compare two counts to notice that the panel configured is not the panel that answered. Read every `agreementCount` against `answered`. A capacity failure is a fact about a billing relationship or a clock, never about whether the surviving findings are sound.",
+      "description": "Present ONLY when a CAPACITY failure — a provider out of quota, a wall clock reached — cost this run a seat in at least one cycle and the run continued rather than discarding the seats that had already answered. It stays present once any cycle lost a seat, even when a later cycle ran in full. Its PRESENCE is the signal: a consumer never has to compare two counts to notice that the panel configured is not the panel that answered. `lost` accumulates across cycles, each entry naming its `cycle`; `answered` counts the seats that answered the LATEST cycle — read that cycle's `agreementCount`s against it. A capacity failure is a fact about a billing relationship or a clock, never about whether the surviving findings are sound.",
       "properties": {
         "configured": { "type": "integer", "minimum": 0 },
-        "answered": { "type": "integer", "minimum": 0 },
+        "answered": { "type": "integer", "minimum": 0, "description": "seats that answered the latest cycle, including a seat lost in that cycle after it completed a round" },
         "lost": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["seatId", "adapter", "model", "signal"],
+            "required": ["seatId", "adapter", "model", "signal", "cycle"],
             "properties": {
+              "cycle": { "type": "integer", "minimum": 1, "description": "the 1-based outer review cycle that lost the seat. Losses accumulate across cycles; a seat lost in more than one cycle appears once per cycle." },
               "seatId": { "type": "string" },
               "adapter": { "type": "string" },
               "model": { "type": "string" },
               "signal": { "type": "string", "enum": ["quota_exhausted", "timeout"], "description": "only these two degrade a panel. Every other signal HALTS: an unrecognized cause is never assumed to be a capacity problem." },
-              "detail": { "type": "string" }
+              "detail": { "type": "string" },
+              "roundsCompleted": { "type": "integer", "minimum": 0, "description": "rounds the seat completed before capacity ran out. Above zero, the seat answered: its findings from those rounds are kept and it counts in `answered`. Absent when zero." }
             }
           }
         },
@@ -301,12 +313,12 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["root", "commands", "delta", "note"],
-      "description": "What the PROJECT'S OWN build/test commands did, on the containment copy — never on the live tree, and never anything a model wrote. IT IS A RECORD, NOT A GATE: no result here invalidated a finding, dropped one, downgraded one, or blocked a commit. A pass does not mean the change is correct; a failure does not mean any finding was wrong. Present only when the operator supplied commands.",
+      "description": "What the operator's build/test commands did, on a containment copy — never on the live tree. A caller never names a command, but the second pass runs them on the copy AFTER the remediation edits are in it, so it can execute model-authored code (a remediated test, build file or script) as the user, unsandboxed. IT IS A RECORD, NOT A GATE: no result here invalidated a finding, dropped one, downgraded one, or blocked a commit. A pass does not mean the change is correct; a failure does not mean any finding was wrong. Present only when the operator supplied commands.",
       "properties": {
-        "root": { "type": "string", "description": "the containment copy the commands ran in" },
+        "root": { "type": "string", "description": "on a patch/apply run, the write copy the second pass ran in; on a report run's baseline-only record, the reviewed workspace. The baseline pass always runs in a separate throwaway copy, byte-identical to the tree when it was taken, which is removed afterwards" },
         "commands": { "type": "array", "items": { "type": "string" }, "description": "the operator's list, echoed as given" },
         "before": { "type": "array", "items": { "$ref": "#/$defs/verificationResult" }, "description": "the baseline pass, taken on the copy before any edit reached it" },
-        "after": { "type": "array", "items": { "$ref": "#/$defs/verificationResult" }, "description": "the second pass, after every edit and BEFORE the commit. Empty on a report run, which writes nothing — that case is delta `baseline_only`." },
+        "after": { "type": "array", "items": { "$ref": "#/$defs/verificationResult" }, "description": "the second pass, on the write copy after every edit — in apply mode after the commit to the tree has finished, so it cannot prevent the write. Empty on a report run, which writes nothing — that case is delta `baseline_only`. On a converging apply with several write windows, this run-level record spans every window: `before` is the first window's baseline and `after` the latest window's second pass; each window's own record stays under `remediation/` and `remediation/cycle-N/`." },
         "delta": { "type": "string", "enum": ["unchanged_pass", "unchanged_fail", "fixed", "broken", "baseline_only", "not_comparable"], "description": "the HOST's comparison. `unchanged_fail` is an ORDINARY outcome: the suite was already red and the change did not make it worse." },
         "note": { "type": "string", "description": "the fixed sentence stating both limits. The two misreadings run in opposite directions — green invites \"the change is fine\", red invites \"the findings were wrong\" — and neither follows." }
       }
@@ -315,7 +327,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["mode", "surface", "seats", "lanes", "maxParallel", "outerCycles", "panelRounds", "minModelCalls", "maxModelCalls", "readinessProbes", "writes", "deterministicHost", "payload"],
-      "description": "What the run WOULD do, disclosed before anything is spent. Present ONLY on a dry run (`status: \"planned\"`) and absent on every real run, whose shape has stopped being a prediction. THE CALL COUNTS ARE A RANGE ON PURPOSE: the floor is what the run cannot avoid, the ceiling is every configured cap multiplied out, and a single number would have to understate the iterating run, overstate the ordinary one, or guess at model behaviour. Both bounds count LOGICAL calls — neither includes a bounded retry after a schema-invalid response. It is the same object written to `run-shape.json` in the run record.",
+      "description": "What the run WOULD do, disclosed before anything is spent. Present ONLY on a dry run (`status: \"planned\"`) and absent on every real run, whose shape has stopped being a prediction. THE CALL COUNTS ARE A RANGE ON PURPOSE: the floor is what the run cannot avoid, the ceiling is every configured cap multiplied out, and a single number would have to understate the iterating run, overstate the ordinary one, or guess at model behaviour. The floor counts each call once; the ceiling counts each analysis or adjudication call together with its one corrective retry after a schema-invalid response. Neither includes remediation on a patch or apply run: one call per accepted finding, more with a remediation team, and the number of accepted findings is not known before the run. It is the same object written to `run-shape.json` in the run record.",
       "properties": {
         "egress": {
           "type": "array",
@@ -352,8 +364,8 @@
         },
         "skippedSteps": {
           "type": "array",
-          "description": "The optional steps (cross_check, verifier) this run will not take because no lane is assigned to them. Absent when every optional step runs.",
-          "items": {"type": "string", "enum": ["cross_check", "verifier"]}
+          "description": "The optional steps this run will not take: cross_check and verifier because no lane is assigned to them, remediation_worker because it was named on a run that writes nothing. Absent when every optional step runs.",
+          "items": {"type": "string", "enum": ["cross_check", "verifier", "remediation_worker"]}
         },
         "lanes": {
           "type": ["array", "null"],
@@ -364,7 +376,7 @@
             "required": ["role", "execution", "adapter", "model"],
             "properties": {
               "role": { "type": "string" },
-              "execution": { "type": "string", "enum": ["host", "adapter"], "description": "`host` runs in-process and costs no model call" },
+              "execution": { "type": "string", "enum": ["host", "adapter"], "description": "`host` is the host's own lane (adjudication, remediation); it calls a model unless its adapter is the internal `fake`" },
               "adapter": { "type": "string" },
               "model": { "type": "string" },
               "effort": { "type": "string" }
@@ -372,10 +384,11 @@
           }
         },
         "maxParallel": { "type": "integer", "minimum": 0, "description": "0 runs every seat at once. It moves the wall clock, never the cost." },
-        "outerCycles": { "type": "integer", "minimum": 1, "description": "how many times the whole cycle can repeat. Always 1 for report and patch — neither commits anything, so there is nothing to converge." },
+        "callTimeoutSeconds": { "type": "integer", "minimum": 1, "description": "the per-call limit, in seconds, each model call of the run would run under (`--call-timeout` on the CLI, `callTimeoutSeconds` on MCP and ACP; 600 when none was requested)" },
+        "outerCycles": { "type": "integer", "minimum": 1, "description": "how many times the whole cycle can repeat. Always 1 for report and patch — neither commits anything, so there is nothing to converge; a converging apply takes review.maxOuterCycles." },
         "panelRounds": { "type": "integer", "minimum": 1, "description": "the budget for ONE cycle's panel: total blind rounds all seats SHARE, never a per-seat figure" },
         "minModelCalls": { "type": "integer", "minimum": 0 },
-        "maxModelCalls": { "type": "integer", "minimum": 0 },
+        "maxModelCalls": { "type": "integer", "minimum": 0, "description": "the ceiling, counting each call's one corrective retry. The per-finding remediation calls of a patch or apply run are not included: their number depends on how many findings are accepted." },
         "readinessProbes": { "type": "integer", "minimum": 0, "description": "One-token readiness invocations this run would make before dispatching anything — one per DISTINCT adapter/model/effort, 0 unless the caller asked for them. Counted in BOTH bounds, because unlike everything else in the ceiling they are not contingent: a run that enables them cannot make fewer. They exist so a panel does not pay for its first seat's full prompt and then halt on a second seat whose CLI was blocked on login all along. They cannot establish quota — a window can empty between the probe and the call." },
         "writes": { "type": "boolean", "description": "whether the priced mode can modify the workspace. The dry run that produced this wrote nothing regardless." },
         "deterministicHost": { "type": "boolean", "description": "adjudication needs no model at all (no author_remediator lane, or it resolves to `fake`), so every adjudication this run performs is in-process and free" },
@@ -410,7 +423,7 @@
         "haltClass": { "type": "string", "enum": ["A", "B", "C", "D", "E", "F", "G", "M1", "M2", "M3", "M4", "M5", "M6"] },
         "reasonCode": { "type": "string", "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$" },
         "exitCode": { "type": "integer", "minimum": 0, "maximum": 8 },
-        "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "timeout"] },
+        "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "rate_limited", "overloaded", "context_too_long", "content_refused", "timeout"] },
         "message": { "type": "string", "description": "the human rendering" },
         "failure": {
           "type": "object",

@@ -16,9 +16,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/evidence"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // runExport builds the derived SQLite evidence database from a captured run directory.
@@ -31,8 +31,8 @@ func runExport(args []string, stdout, stderr io.Writer) int {
 	verify := fs.Bool("verify", false, "after exporting, REBUILD from the same run directory into a scratch file of its own and compare — the derivability invariant, checked in content and in bytes")
 	force := fs.Bool("force", false, "REPLACE an existing --sqlite destination (and clear the stale SQLite sidecars beside it). Never lifts the protected-path denylist")
 	asJSON := fs.Bool("json", false, "print the export summary as JSON instead of a human table")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 	if strings.TrimSpace(*sqlitePath) == "" || strings.TrimSpace(*runDir) == "" {
 		fmt.Fprintln(stderr, "aimesh explore: export requires both --sqlite <out.db> and --run <run-dir>")

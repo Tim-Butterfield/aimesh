@@ -208,9 +208,9 @@ func TestDefaultPrompt_PreservesIntentAndSatisfiesTheGuard(t *testing.T) {
 // app-owned prompt + fixed schema, records the formulation-free source, and does NOT mark a collator
 // formulate attempt (the collator was never asked to formulate).
 func TestFormulationFree_RecordsProvenance(t *testing.T) {
-	f := FormulationFree(FormulationFreeMap, "app-owned prompt", MinimumSchema())
-	if f.Source != FormulationFreeMap {
-		t.Errorf("source = %q, want %q", f.Source, FormulationFreeMap)
+	f := FormulationFree(FormulationFreeSource, "app-owned prompt", MinimumSchema())
+	if f.Source != FormulationFreeSource {
+		t.Errorf("source = %q, want %q", f.Source, FormulationFreeSource)
 	}
 	if f.CollatorAttempted {
 		t.Error("formulation-free must NOT record a collator formulate attempt")

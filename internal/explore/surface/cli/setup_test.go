@@ -17,9 +17,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // setup runs the setup surface and returns (exit code, stdout, stderr).
@@ -265,6 +266,58 @@ func TestSetup_ProfileRejectsAnInvalidRoster(t *testing.T) {
 	}
 }
 
+// TestSetup_InvalidProfileCanBeRepaired: one invalid profile in the file does not block the setup actions
+// that repair it (replacing or deleting it) or an unrelated adapter action, while a write that leaves the
+// set invalid is still refused.
+func TestSetup_InvalidProfileCanBeRepaired(t *testing.T) {
+	path := profileEnv(t)
+	valid := profile.Profile{
+		Explorers: []roster.Explorer{{Adapter: "fake", Model: "a"}, {Adapter: "fake", Model: "b"}},
+		Collator:  roster.Collator{Adapter: "fake", Model: "c"},
+	}
+	broken := profile.Profile{Explorers: []roster.Explorer{{Adapter: "fake", Model: "only"}}, Collator: valid.Collator}
+	write := func() {
+		t.Helper()
+		b, err := json.Marshal(profile.Set{
+			SchemaVersion: profile.CurrentSchemaVersion, DefaultProfile: "base",
+			Profiles: map[string]profile.Profile{"base": valid, "broken": broken},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write()
+	if code, _, errs := setup(t, "--adapter", "claude-code", "--path", stubBinary(t)); code != 0 {
+		t.Errorf("an unrelated adapter action must not be blocked by an invalid profile: exit %d\n%s", code, errs)
+	}
+	if code, _, _ := setup(t, "--profile", "extra", "--explorer", "adapter=fake,model=x", "--explorer", "adapter=fake,model=y",
+		"--collator", "adapter=fake,model=z"); code == 0 {
+		t.Error("a write that leaves the invalid profile in place must still be refused")
+	}
+	if code, _, errs := setup(t, "--profile", "broken", "--explorer", "adapter=fake,model=x", "--explorer", "adapter=fake,model=y",
+		"--collator", "adapter=fake,model=z"); code != 0 {
+		t.Fatalf("replacing the invalid profile must repair the file: exit %d\n%s", code, errs)
+	}
+	if _, err := profile.Load(path); err != nil {
+		t.Errorf("the repaired file must load: %v", err)
+	}
+
+	write()
+	if code, _, errs := setup(t, "--delete-profile", "broken", "--yes"); code != 0 {
+		t.Fatalf("deleting the invalid profile must repair the file: exit %d\n%s", code, errs)
+	}
+	if _, err := profile.Load(path); err != nil {
+		t.Errorf("the repaired file must load: %v", err)
+	}
+}
+
 // TestSetup_ACPRemoveUnknown: removing a name that is not a saved ACP instance is a clear error. It
 // launches nothing — only `detect`/`add` ever start a CLI — which is what makes it testable at all.
 func TestSetup_ACPRemoveUnknown(t *testing.T) {
@@ -276,6 +329,64 @@ func TestSetup_ACPRemoveUnknown(t *testing.T) {
 	}
 	if !strings.Contains(errs, "acp-nope") {
 		t.Errorf("the error should name the adapter:\n%s", errs)
+	}
+}
+
+// TestSetup_ACPRemoveRepairsAShippedNameEntry: an ACP instance under a shipped adapter's name makes
+// every command refuse the configuration, naming the repair; `setup --acp remove` of that entry
+// succeeds even while a roster slot names the shipped adapter, and the configuration then loads.
+func TestSetup_ACPRemoveRepairsAShippedNameEntry(t *testing.T) {
+	path := profileEnv(t)
+	set := profile.Set{
+		SchemaVersion:  profile.CurrentSchemaVersion,
+		DefaultProfile: "real",
+		Profiles: map[string]profile.Profile{
+			"real": {
+				Explorers: []roster.Explorer{{Adapter: "codex-cli", Model: "m"}, {Adapter: "fake", Model: "fake-b"}},
+				Collator:  roster.Collator{Adapter: "fake", Model: "fake-c"},
+			},
+		},
+	}
+	if err := profile.Save(path, set); err != nil {
+		t.Fatal(err)
+	}
+	up, err := adapterlocations.UserLocationsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adapterlocations.Write(up, adapterlocations.Locations{ACPAdapters: map[string]adapterlocations.ACPInstance{
+		"codex-cli": {Path: "/opt/bin/other-acp"},
+		"acp-mine":  {Path: "/opt/bin/mine"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every other command refuses, and the refusal names the repair command.
+	var out, errb bytes.Buffer
+	if code := Run([]string{"list", "--json"}, &out, &errb); code != int(fault.Config) {
+		t.Fatalf("list with a clashing entry: exit %d, want %d", code, int(fault.Config))
+	}
+	if !strings.Contains(errb.String(), "aimesh explore setup --acp remove --name codex-cli") {
+		t.Errorf("the refusal must name the repair command:\n%s", errb.String())
+	}
+	if code, _, errs := setup(t, "--remove-adapter", "claude-code"); code == 0 || !strings.Contains(errs, "acpAdapters.codex-cli") {
+		t.Errorf("another setup action with a clashing entry must refuse it: exit %d\n%s", code, errs)
+	}
+	// Removing a different entry does not exempt the clash.
+	if code, _, errs := setup(t, "--acp", "remove", "--name", "acp-mine"); code == 0 || !strings.Contains(errs, "acpAdapters.codex-cli") {
+		t.Errorf("removing another entry must still refuse the clash: exit %d\n%s", code, errs)
+	}
+
+	code, stdout, errs := setup(t, "--acp", "remove", "--name", "codex-cli")
+	if code != 0 {
+		t.Fatalf("removing the clashing entry: exit %d, stderr: %s", code, errs)
+	}
+	if !strings.Contains(stdout, "codex-cli") {
+		t.Errorf("the removal should be reported:\n%s", stdout)
+	}
+	adapters := listAdapters(t) // fails the test unless the configuration now loads
+	if _, ok := adapters["acp-mine"]; !ok {
+		t.Errorf("the other ACP instance must survive the removal: %v", adapters)
 	}
 }
 

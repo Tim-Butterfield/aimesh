@@ -2,13 +2,14 @@ package cli
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
 )
 
 // jsonWorkspace is a deterministic single-file workspace for the projection tests.
@@ -41,8 +42,10 @@ func TestReview_JSON_Success(t *testing.T) {
 	if err := dec.Decode(&view); err != nil {
 		t.Fatalf("stdout is not a single JSON object: %v\nstdout:\n%s", err, out)
 	}
-	if dec.More() {
-		t.Error("stdout carries more than the projection — it must be the ONLY thing on stdout")
+	// A second decode must reach the end: Decoder.More alone would accept a stray closing bracket.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		t.Errorf("stdout carries more than the projection (%v) — it must be the ONLY thing on stdout", err)
 	}
 	if strings.Contains(out, "run: ") || strings.Contains(out, "review complete") {
 		t.Errorf("progress text leaked onto stdout:\n%s", out)
@@ -116,8 +119,10 @@ func TestReview_JSON_Halted(t *testing.T) {
 	if h.Message == "" {
 		t.Error("haltRecord carries no human message")
 	}
-	if strings.ContainsAny(h.ReasonCode, " .") {
-		t.Errorf("reasonCode %q must be code-shaped, not a sentence", h.ReasonCode)
+	// The fixture's malformed output is classified with a specific code; an empty one would also pass a
+	// shape check, so the value is pinned.
+	if h.ReasonCode != "reviewer_result_unparseable" {
+		t.Errorf("reasonCode = %q, want reviewer_result_unparseable", h.ReasonCode)
 	}
 	// The human error line still goes to stderr.
 	if !strings.Contains(errs, "aimesh review:") {
@@ -125,22 +130,23 @@ func TestReview_JSON_Halted(t *testing.T) {
 	}
 }
 
-// A mismatched model identity exits 0 and projects a normal result carrying the caveat.
-func TestReview_JSON_IdentityMismatchIsNotAHalt(t *testing.T) {
+// A proven model-identity mismatch halts with the model exit code (5) and projects a Class E halt
+// record with the machine reason code.
+func TestReview_JSON_IdentityMismatchHaltsClassE(t *testing.T) {
 	hermeticReview(t, "identity_mismatch")
 	code, out, errs := run(t, "review", "--report", "--json", "--profile", "fake-smoke", jsonWorkspace(t))
-	if code != int(fault.OK) {
-		t.Fatalf("exit = %d, want 0; stderr=%s", code, errs)
+	if code != int(fault.Model) {
+		t.Fatalf("exit = %d, want %d (model); stderr=%s", code, fault.Model, errs)
 	}
 	var view runview.View
 	if err := json.Unmarshal([]byte(out), &view); err != nil {
 		t.Fatalf("projection: %v\nstdout:\n%s", err, out)
 	}
-	if view.Status == "halted" || view.HaltRecord != nil {
-		t.Errorf("an identity mismatch must not produce a halt: status=%q haltRecord=%+v", view.Status, view.HaltRecord)
+	if view.Status != "halted" || view.HaltRecord == nil {
+		t.Fatalf("a proven identity mismatch must halt: status=%q haltRecord=%+v", view.Status, view.HaltRecord)
 	}
-	if len(view.IdentityCaveats) == 0 {
-		t.Error("the mismatch must be projected as an identity caveat")
+	if h := view.HaltRecord; h.HaltClass != "E" || h.ReasonCode != "model_identity_mismatch" || h.ExitCode != int(fault.Model) {
+		t.Errorf("haltRecord = %+v, want Class E model_identity_mismatch exit 5", h)
 	}
 }
 
@@ -159,7 +165,8 @@ func TestReview_NoJSON_Unchanged(t *testing.T) {
 	}
 }
 
-// A review of a read-denied path is refused before any run, with the machine reason code.
+// A review of a read-denied path is refused before any run as a containment halt (M6, exit 6), with
+// the machine reason code.
 func TestReview_JSON_RefusesSecretWorkspace(t *testing.T) {
 	hermeticReview(t, "valid")
 	ws := t.TempDir()
@@ -167,12 +174,76 @@ func TestReview_JSON_RefusesSecretWorkspace(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("SECRET=1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, _, errs := run(t, "review", "--report", "--profile", "fake-smoke", secret)
-	if code != int(fault.Config) {
-		t.Errorf("exit = %d, want %d", code, fault.Config)
+	code, out, errs := run(t, "review", "--report", "--json", "--profile", "fake-smoke", secret)
+	if code != int(fault.Containment) {
+		t.Errorf("exit = %d, want %d", code, fault.Containment)
 	}
-	if !strings.Contains(errs, "scope_read_denied") {
-		t.Errorf("the refusal must name the machine reason code; stderr:\n%s", errs)
+	if !strings.Contains(errs, "scope_read_denied") || !strings.Contains(errs, "(M6)") {
+		t.Errorf("the refusal must name the machine reason code and the M6 halt; stderr:\n%s", errs)
+	}
+	// The refusal precedes any run, so there is no projection: stdout stays empty rather than carrying
+	// prose a JSON consumer would fail to parse.
+	if strings.TrimSpace(out) != "" {
+		t.Errorf("a pre-run refusal wrote to stdout under --json:\n%s", out)
+	}
+}
+
+// A denylisted authority manifest is a containment refusal (M6, exit 6), as the workspace path is,
+// not a usage error.
+func TestReview_DeniedAuthorityManifestIsContainment(t *testing.T) {
+	hermeticReview(t, "valid")
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, ".env.json")
+	if err := os.WriteFile(manifest, []byte(`[]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := run(t, "review", "--report", "--authority-manifest", manifest, "--profile", "fake-smoke", jsonWorkspace(t))
+	if code != int(fault.Containment) {
+		t.Errorf("exit = %d, want %d; stderr=%s", code, fault.Containment, errs)
+	}
+	if !strings.Contains(errs, "scope_read_denied") || !strings.Contains(errs, "(M6)") {
+		t.Errorf("the refusal must name the machine reason code and the M6 halt; stderr:\n%s", errs)
+	}
+}
+
+// A manifest that declares no `authority` array is refused rather than becoming a run with no
+// authority; an explicit empty array is a deliberate declaration and is accepted.
+func TestReadAuthorityManifest_RequiresAnAuthorityArray(t *testing.T) {
+	dir := t.TempDir()
+	for _, body := range []string{`{}`, `null`, `{"authority": null}`, `"x"`} {
+		p := filepath.Join(dir, "m.json")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readAuthorityManifest(p); err == nil {
+			t.Errorf("manifest %s was accepted", body)
+		}
+	}
+	for _, body := range []string{`[]`, `{"authority": []}`} {
+		p := filepath.Join(dir, "m.json")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readAuthorityManifest(p); err != nil {
+			t.Errorf("manifest %s was refused: %v", body, err)
+		}
+	}
+}
+
+// One run reviews one workspace: extra operands are refused, not dropped.
+func TestReview_ExtraPathsAreRefused(t *testing.T) {
+	hermeticReview(t, "valid")
+	code, _, errs := run(t, "review", "--ci", "--profile", "fake-smoke", jsonWorkspace(t), jsonWorkspace(t))
+	if code != int(fault.Usage) || !strings.Contains(errs, "exactly one <path>") {
+		t.Errorf("exit = %d, want %d refusing the second path; stderr=%s", code, fault.Usage, errs)
+	}
+}
+
+// With no mode named, --select's refusal names the mode the run would have.
+func TestParseSelection_NamesReportWhenNoModeGiven(t *testing.T) {
+	_, err := parseSelection(setFlags{"sha256:abc"}, "")
+	if err == nil || !strings.Contains(err.Error(), "report mode writes nothing") {
+		t.Errorf("err = %v, want it to name report mode", err)
 	}
 }
 

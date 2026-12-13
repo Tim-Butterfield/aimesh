@@ -13,10 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // decisionSetFixture records a report run's decision set the way RunContext does, and returns the
@@ -37,8 +38,92 @@ func decisionSetFixture(t *testing.T) (*Manager, string, string) {
 		Decisions:  []review.Decision{{FindingID: "f1", Valid: true, State: review.StateReportedValid}},
 		ShownFiles: []string{"a.go"},
 	}
-	m.recordDecisionSet(run, Request{Workspace: ws}, review.RunPlan{Mode: review.ModeReport, Surface: "acp"}, out)
+	m.recordDecisionSet(run, Request{Workspace: ws}, review.RunPlan{Mode: review.ModeReport, Surface: "acp"}, out,
+		reviewedIdentity(t, ws), cycleStartPins(ws, nil, workspace.Overrides{}, nil))
 	return m, run.Dir, ws
+}
+
+// reviewedIdentity captures ws's identity as RunContext does before a cycle.
+func reviewedIdentity(t *testing.T, ws string) WorkspaceIdentity {
+	t.Helper()
+	id, err := CaptureWorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestReviewedBasis_ReturnsThePinsAndIdentityAsReviewed: a surface keeping its own copy of the set
+// gets the as-reviewed pins and the reviewed root's identity, not the workspace as it is after the run,
+// and a root swapped since the review yields no binding.
+// MUTATION: return BaseHashes recomputed from the workspace now.
+func TestReviewedBasis_ReturnsThePinsAndIdentityAsReviewed(t *testing.T) {
+	_, runDir, ws := decisionSetFixture(t)
+	want := cycleStartPins(ws, nil, workspace.Overrides{}, nil)["a.go"]
+	mustWrite(t, filepath.Join(ws, "a.go"), "package a // edited after the review\n")
+
+	pins, id, err := ReviewedBasis(runDir)
+	if err != nil {
+		t.Fatalf("ReviewedBasis: %v", err)
+	}
+	if pins["a.go"] != want {
+		t.Errorf("pin = %q, want the as-reviewed digest %q", pins["a.go"], want)
+	}
+	if !id.Bound() || id.verifyAgainst(ws) != nil {
+		t.Errorf("identity %+v does not bind the reviewed root", id)
+	}
+
+	// The reviewed directory replaced by another under the same path: no binding.
+	if err := os.Rename(ws, ws+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReviewedBasis(runDir); err == nil {
+		t.Error("a swapped root was bound as the reviewed tree")
+	}
+	if _, _, err := ReviewedBasis(t.TempDir()); err == nil {
+		t.Error("a directory with no decision set produced a basis")
+	}
+}
+
+// TestRecordDecisionSet_PinsTheContentAsReviewed: a target edited after the reviewers were shown it is
+// pinned at the bytes they judged, so a later fromRun write against the edited file is stale.
+// MUTATION: hash the accepted targets as they are when the run ends.
+func TestRecordDecisionSet_PinsTheContentAsReviewed(t *testing.T) {
+	art, ws := t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(ws, "a.go"), "package a // as reviewed\n")
+	reviewed := cycleStartPins(ws, nil, workspace.Overrides{}, nil)
+	mustWrite(t, filepath.Join(ws, "a.go"), "package a // edited during the run\n")
+	m := &Manager{ArtifactDir: art}
+	run, err := audit.NewRun(art, "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := review.RunOutcome{
+		Findings:   []review.Finding{{ID: "f1", Kind: "bug", File: "a.go", Title: "boom"}},
+		Decisions:  []review.Decision{{FindingID: "f1", Valid: true, State: review.StateReportedValid}},
+		ShownFiles: []string{"a.go"},
+	}
+	m.recordDecisionSet(run, Request{Workspace: ws,
+		AdapterOverride: map[review.Role]string{review.RoleAuthorRemediator: "other-cli"},
+		ModelOverride:   map[review.Role]string{review.RoleAuthorRemediator: "other-model"},
+	}, review.RunPlan{Mode: review.ModeReport}, out, reviewedIdentity(t, ws), reviewed)
+	set, _, rerr := m.ReadDecisionSet(run.Dir)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if set.BaseHashes["a.go"] != reviewed["a.go"] {
+		t.Errorf("pin = %q, want the as-reviewed digest %q", set.BaseHashes["a.go"], reviewed["a.go"])
+	}
+	if stale := StaleBaseHashes(ws, set.BaseHashes); len(stale) != 1 {
+		t.Errorf("stale = %v, want the edited target refused", stale)
+	}
+	// The run's per-role overrides ride the set, so the remediation resolves the seats it disclosed.
+	if set.AdapterOverride[review.RoleAuthorRemediator] != "other-cli" || set.ModelOverride[review.RoleAuthorRemediator] != "other-model" {
+		t.Errorf("overrides = %v / %v, want the report run's", set.AdapterOverride, set.ModelOverride)
+	}
 }
 
 func TestReadDecisionSet_AcceptsARunThisAgentProduced(t *testing.T) {
@@ -80,17 +165,31 @@ func TestReadDecisionSet_RefusesAnythingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A symlink spelled like one of our runs. The lexical check alone would admit it; the canonical
-	// check refuses it.
-	link := filepath.Join(art, "20990101T000000-0000")
-	if lerr := os.Symlink(outside, link); lerr != nil {
-		t.Skipf("symlinks unavailable: %v", lerr)
+	handles := []string{
+		"", "   ", outside, nested, filepath.Join(runDir, ".."), filepath.Join(art, ".."),
+		art, filepath.Base(runDir), "/nonexistent/run", empty.Dir,
+	}
+	// A symlink spelled like one of our runs, pointing at a directory that holds an otherwise
+	// acceptable decision set. Only the canonical check refuses it. Where symlinks are unavailable
+	// only this case is skipped.
+	const linkName = "20990101T000000-0000"
+	target := filepath.Join(t.TempDir(), linkName)
+	writeDecisionSetAs(t, runDir, target, linkName)
+	// The same record copied into the artifact directory is accepted, so the link's refusal is the
+	// canonical check's doing and not a fault in the record.
+	control := filepath.Join(art, "20990101T000001-0000")
+	writeDecisionSetAs(t, runDir, control, filepath.Base(control))
+	if _, _, cerr := m.ReadDecisionSet(control); cerr != nil {
+		t.Fatalf("the control copy of the record must be accepted: %v", cerr)
+	}
+	link := filepath.Join(art, linkName)
+	if lerr := os.Symlink(target, link); lerr != nil {
+		t.Logf("symlinks unavailable, the symlinked handle is not checked: %v", lerr)
+	} else {
+		handles = append(handles, link)
 	}
 
-	for _, handle := range []string{
-		"", "   ", outside, nested, filepath.Join(runDir, ".."), filepath.Join(art, ".."),
-		art, filepath.Base(runDir), "/nonexistent/run", empty.Dir, link,
-	} {
+	for _, handle := range handles {
 		set, _, rerr := m.ReadDecisionSet(handle)
 		if rerr == nil {
 			t.Errorf("handle %q must be refused; got set %+v", handle, set)
@@ -100,6 +199,28 @@ func TestReadDecisionSet_RefusesAnythingElse(t *testing.T) {
 			t.Errorf("handle %q: reasonCode = %q, want %q — one code for every failure, or the refusal is an oracle",
 				handle, fault.ReasonOf(rerr), ReasonRunHandleUnknown)
 		}
+	}
+}
+
+// writeDecisionSetAs copies runDir's decision set into dir, recorded under runID.
+func writeDecisionSetAs(t *testing.T, runDir, dir, runID string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(DecisionSetArtifact)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if jerr := json.Unmarshal(b, &raw); jerr != nil {
+		t.Fatal(jerr)
+	}
+	raw["runId"] = runID
+	out, _ := json.Marshal(raw)
+	p := filepath.Join(dir, filepath.FromSlash(DecisionSetArtifact))
+	if merr := os.MkdirAll(filepath.Dir(p), 0o755); merr != nil {
+		t.Fatal(merr)
+	}
+	if werr := os.WriteFile(p, out, 0o644); werr != nil {
+		t.Fatal(werr)
 	}
 }
 
@@ -145,7 +266,7 @@ func TestRecordDecisionSet_OnlyForReportRuns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.recordDecisionSet(run, Request{Workspace: t.TempDir()}, review.RunPlan{Mode: mode}, review.RunOutcome{})
+		m.recordDecisionSet(run, Request{Workspace: t.TempDir()}, review.RunPlan{Mode: mode}, review.RunOutcome{}, WorkspaceIdentity{}, nil)
 		if _, serr := os.Stat(filepath.Join(run.Dir, filepath.FromSlash(DecisionSetArtifact))); serr == nil {
 			t.Errorf("mode %q recorded a decision set; only a report run may be a from-run source", mode)
 		}

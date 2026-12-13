@@ -24,10 +24,10 @@ import (
 // `fmt.Println` anywhere in the process, or a child that inherits the descriptor, corrupts a frame and
 // takes the session down in a way that is very hard to diagnose from the client side. The binary
 // therefore repoints `os.Stdout` at stderr before serving (the protocol stream is the writer captured
-// beforehand), and meshcore's adapters capture child stdio explicitly. This test is the assertion that
+// beforehand), and modelcall's adapters capture child stdio explicitly. This test is the assertion that
 // the arrangement holds for the shipped command, not just for the server type.
 //
-// It is the twin of reviewmesh/internal/surface/mcp/subprocess_test.go.
+// It is the twin of internal/review/surface/mcp/subprocess_test.go.
 
 var (
 	buildOnce sync.Once
@@ -202,10 +202,10 @@ func TestSubprocess_StdoutStaysPureJSONRPCThroughARealRun(t *testing.T) {
 			t.Errorf("stdout line %d is not JSON-RPC 2.0: %q", i, line)
 		}
 	}
-	mu.Lock()
-	gotProgress, gotLog := progressSeen, logSeen
-	mu.Unlock()
-	if !gotProgress || !gotLog {
-		t.Errorf("the purity assertion is only meaningful with notifications interleaved (progress=%v log=%v)", gotProgress, gotLog)
-	}
+	// The handlers run on the session goroutine, so a notification can land after CallTool returns.
+	waitFor(t, "a progress and a log notification (the purity assertion is only meaningful with notifications interleaved)", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return progressSeen && logSeen
+	})
 }

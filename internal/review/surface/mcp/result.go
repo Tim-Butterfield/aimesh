@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // This file builds tool results: the structuredContent, which must validate against the declared
@@ -72,11 +72,11 @@ func (p panelPick) echo(executed []runview.PanelSeat) map[string]any {
 	return map[string]any{"requested": req, "executed": exec}
 }
 
-// findingMaps projects the run view's findings with their per-seat provenance, as the host computed
-// it.
-func findingMaps(view runview.View) ([]map[string]any, int, int) {
+// findingMaps projects the run view's findings with their per-seat provenance and citation grounding,
+// as the host computed them, and counts the findings the write-path rule refused.
+func findingMaps(view runview.View) ([]map[string]any, int) {
 	out := make([]map[string]any, 0, len(view.Findings))
-	accepted, quarantined := 0, 0
+	quarantined := 0
 	for _, f := range view.Findings {
 		row := map[string]any{
 			// The fingerprint is how a caller selects findings for review_remediate, and review_report is the only
@@ -103,6 +103,12 @@ func findingMaps(view runview.View) ([]map[string]any, int, int) {
 		if f.ApplyRefusalReason != "" {
 			row["applyRefusalReason"] = f.ApplyRefusalReason
 		}
+		if len(f.AlsoReported) > 0 {
+			row["alsoReported"] = f.AlsoReported
+		}
+		if f.Remediation != "" {
+			row["remediation"] = f.Remediation
+		}
 		if len(f.SupportingSeats) > 0 {
 			seats := make([]map[string]any, 0, len(f.SupportingSeats))
 			for _, s := range f.SupportingSeats {
@@ -128,13 +134,47 @@ func findingMaps(view runview.View) ([]map[string]any, int, int) {
 		if f.Consensus != "" {
 			row["consensus"] = f.Consensus
 		}
-		if f.Disposition == string(review.StateReportedValid) && f.ApplyRefusalReason == "" &&
-			(f.Applyable == nil || *f.Applyable) {
-			accepted++
+		if g := f.Grounding; g != nil {
+			row["grounding"] = groundingMap(*g)
 		}
 		out = append(out, row)
 	}
-	return out, accepted, quarantined
+	return out, quarantined
+}
+
+// groundingMap projects one finding's citation grounding. The detail is composed by the run, so host
+// paths are redacted from it.
+func groundingMap(g review.CitationGrounding) map[string]any {
+	m := map[string]any{"status": g.Status}
+	if g.File != "" {
+		m["file"] = g.File
+	}
+	if g.Location != "" {
+		m["location"] = g.Location
+	}
+	if g.Detail != "" {
+		m["detail"] = redactPaths(g.Detail)
+	}
+	if g.LineCount > 0 {
+		m["lineCount"] = g.LineCount
+	}
+	return m
+}
+
+// verificationMap projects a bounded-execution record. Root, the containment copy's path, is omitted,
+// and host paths are redacted from the commands and their output: no host paths on the wire.
+func verificationMap(v *review.VerificationReport) map[string]any {
+	commands := make([]string, 0, len(v.Commands))
+	for _, c := range v.Commands {
+		commands = append(commands, redactPaths(c))
+	}
+	return map[string]any{
+		"commands": commands,
+		"before":   verificationResultMaps(v.Before),
+		"after":    verificationResultMaps(v.After),
+		"delta":    v.Delta,
+		"note":     v.Note,
+	}
 }
 
 // verificationResultMaps projects one verification pass explicitly, so the wire shape matches the
@@ -143,17 +183,18 @@ func verificationResultMaps(rs []review.VerificationResult) []map[string]any {
 	out := make([]map[string]any, 0, len(rs))
 	for _, r := range rs {
 		m := map[string]any{
-			"command": r.Command, "ok": r.OK, "exitCode": r.ExitCode, "durationMs": r.DurationMs,
+			"command": redactPaths(r.Command), "ok": r.OK, "exitCode": r.ExitCode, "durationMs": r.DurationMs,
 		}
 		if r.TimedOut {
 			m["timedOut"] = true
 		}
 		if r.Unstartable != "" {
-			m["unstartable"] = r.Unstartable
+			m["unstartable"] = redactPaths(r.Unstartable)
 		}
-		// Include the output tail so a caller can act on a failure; it is bounded at the source.
+		// Include the output tail so a caller can act on a failure; it is bounded at the source. It ran on the
+		// containment copy, so it can name that copy's absolute path.
 		if r.Output != "" {
-			m["output"] = r.Output
+			m["output"] = redactPaths(r.Output)
 		}
 		out = append(out, m)
 	}
@@ -223,9 +264,10 @@ func authorityMaps(view runview.View) []map[string]any {
 }
 
 // completeResult builds the terminal payload of a finished review. runId is the server's opaque id;
-// the run directory is omitted.
-func completeResult(rec *record, pick panelPick, view runview.View, inline bool, remediable bool) (map[string]any, string, int) {
-	findings, accepted, quarantined := findingMaps(view)
+// the run directory is omitted. accepted is the run's accepted-set size, counted by the write path's
+// predicate; allowWrites is the server's write grant, which decides the remediation call offered.
+func completeResult(rec *record, pick panelPick, view runview.View, inline bool, accepted int, allowWrites bool) (map[string]any, string) {
+	findings, quarantined := findingMaps(view)
 	counts := map[string]any{
 		"findings":            view.Counts.Findings,
 		"bySeverity":          view.Counts.BySeverity,
@@ -248,7 +290,7 @@ func completeResult(rec *record, pick panelPick, view runview.View, inline bool,
 		"mode":            view.Mode,
 		"status":          view.Status,
 		"workspaceSource": source,
-		"remediable":      remediable,
+		"remediable":      remediable(inline, accepted),
 		"findings":        findings,
 		"counts":          counts,
 		"identityCaveats": identityCaveatMaps(view),
@@ -305,15 +347,9 @@ func completeResult(rec *record, pick panelPick, view runview.View, inline bool,
 		structured["shape"] = sh
 	}
 	if v := view.Verification; v != nil {
-		structured["verification"] = map[string]any{
-			"commands": v.Commands,
-			"before":   verificationResultMaps(v.Before),
-			"after":    verificationResultMaps(v.After),
-			"delta":    v.Delta,
-			"note":     v.Note,
-		}
+		structured["verification"] = verificationMap(v)
 	}
-	return structured, renderComplete(structured, view, accepted, quarantined), accepted
+	return structured, renderComplete(structured, view, accepted, quarantined, allowWrites)
 }
 
 // haltResult builds the terminal payload for a halted run. It is an isError result on a successful
@@ -345,7 +381,7 @@ func haltResult(rec *record, pick panelPick, view runview.View, err error, cance
 		}
 	}
 	text := fmt.Sprintf("Review %s (run %s): %s [haltClass=%v reasonCode=%v exitCode=%v]",
-		state, rec.ID, capText(err.Error()), structured["haltClass"], structured["reasonCode"], structured["exitCode"])
+		state, rec.ID, errText(err), structured["haltClass"], structured["reasonCode"], structured["exitCode"])
 	return structured, text
 }
 
@@ -359,7 +395,7 @@ func refusalResult(runID string, err error) (map[string]any, string) {
 		"exitCode":   int(fault.CodeOf(err)),
 		"haltClass":  haltClassOf(err, runview.View{}),
 		"reasonCode": reasonOf(err),
-	}, capText(err.Error())
+	}, errText(err)
 }
 
 // runningResult returns the payload for a run that outlived its inline wait.
@@ -373,6 +409,16 @@ func runningResult(rec *record, pick panelPick, waited int) (map[string]any, str
 	}
 	text := fmt.Sprintf("Run %s (%s) is still running after %ds. Poll review_run_status with this runId, then fetch review_run_result. Do NOT start another run for the same request — re-issuing with the same idempotencyKey returns this run.",
 		rec.ID, rec.Tool, waited)
+	return structured, text
+}
+
+// cancelledResult returns the payload for a call its client cancelled during the inline wait: the
+// running shape with the cancelled state and halt taxonomy, which the outputSchema's cancelled branch
+// requires.
+func cancelledResult(rec *record, pick panelPick, waited int) (map[string]any, string) {
+	structured, text := runningResult(rec, pick, waited)
+	structured["state"] = StateCancelled
+	structured["haltClass"], structured["reasonCode"] = "cancelled", "run_cancelled"
 	return structured, text
 }
 
@@ -397,6 +443,11 @@ func remediateResult(rec *record, out run.RemediateOutcome, err error, patch *pr
 	}
 	if out.SourceRunID != "" {
 		structured["sourceRunId"] = out.SourceRunID
+	}
+	// The operator's verification commands run on fromRun writes too; their record rides the receipt so a
+	// broken delta reaches the caller.
+	if v := out.Verification; v != nil {
+		structured["verification"] = verificationMap(v)
 	}
 	if len(out.Withheld) > 0 {
 		rows := make([]map[string]any, 0, len(out.Withheld))
@@ -560,6 +611,17 @@ const maxFailureText = 2000
 // maxExcerpt bounds a journal anchor echoed to the caller, since it is workspace content.
 const maxExcerpt = 160
 
+// errText renders an error composed by the run or the scope resolver for the wire: host paths
+// redacted, then capped. The reason code, not this text, is the branchable signal.
+func errText(err error) string {
+	return capText(redactPaths(err.Error()))
+}
+
+// redactPaths replaces absolute and home-relative paths in s with <path>, without bounding its length.
+func redactPaths(s string) string {
+	return pathRE.ReplaceAllString(s, "$1<path>")
+}
+
 func capText(s string) string {
 	if len(s) <= maxFailureText {
 		return s
@@ -575,7 +637,10 @@ func capExcerpt(s string) string {
 }
 
 // renderComplete leads with the governance facts, since some clients show the model only text.
-func renderComplete(structured map[string]any, view runview.View, accepted, quarantined int) string {
+func renderComplete(structured map[string]any, view runview.View, accepted, quarantined int, allowWrites bool) string {
+	if sh := view.Shape; sh != nil {
+		return renderPlan(structured, sh)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Review complete (mode %v, status %v, run %v). It wrote NOTHING to the workspace.\n",
 		structured["mode"], structured["status"], structured["runId"])
@@ -606,11 +671,33 @@ func renderComplete(structured map[string]any, view runview.View, accepted, quar
 	if n := len(view.Withheld); n > 0 {
 		fmt.Fprintf(&b, "WITHHELD: %d file(s) were never shown to the reviewers — their absence from the findings means nothing.\n", n)
 	}
-	if remediable, _ := structured["remediable"].(bool); remediable && accepted > 0 {
-		fmt.Fprintf(&b, "To apply the %d accepted finding(s), call review_remediate with fromRun=%v, output=patch|apply and allowWrite=true.\n",
+	// The exact call, for this server's write posture: apply is offered only with --allow-writes, and
+	// allowWrite rides only the apply call.
+	if ok, _ := structured["remediable"].(bool); ok {
+		fmt.Fprintf(&b, "For the diff of the %d accepted finding(s), call review_remediate {\"fromRun\": %q, \"workspace\": \"<the absolute workspace this run reviewed>\", \"output\": \"patch\"}",
 			accepted, structured["runId"])
+		if allowWrites {
+			fmt.Fprintf(&b, "; to write them to the workspace, {\"fromRun\": %q, \"workspace\": \"<the absolute workspace this run reviewed>\", \"output\": \"apply\", \"allowWrite\": true}",
+				structured["runId"])
+		}
+		b.WriteString(".\n")
 	}
 	b.WriteString("The full machine-readable result is in structuredContent.")
+	return b.String()
+}
+
+// renderPlan renders a dry run. No model was contacted, so it states no findings and no identity
+// verdict: identity is established only by a call.
+func renderPlan(structured map[string]any, sh *review.RunShape) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Dry run (mode %v, run %v): NO model was contacted and nothing was written. This is the plan, not a review: there are no findings and no model identity was verified.\n",
+		structured["mode"], structured["runId"])
+	fmt.Fprintf(&b, "Panel: %d seat(s), %d other lane(s). Model calls: %d to %d.\n",
+		len(sh.Seats), len(sh.Lanes), sh.MinModelCalls, sh.MaxModelCalls)
+	if len(sh.SkippedSteps) > 0 {
+		fmt.Fprintf(&b, "Skipped steps: %s.\n", strings.Join(sh.SkippedSteps, ", "))
+	}
+	b.WriteString("The full plan is in structuredContent.shape.")
 	return b.String()
 }
 
@@ -629,14 +716,14 @@ func renderReceipt(out run.RemediateOutcome, err error, patch *proto.Resource) s
 		for _, ref := range out.Refusals {
 			files = append(files, ref.File)
 		}
-		fmt.Fprintf(&b, "REFUSED: %d finding(s) target a PROTECTED PATH and were NOT applied (%s) — the denylist is not overridable, so nothing was written to them. Every other accepted finding was applied normally. Do NOT re-run this remediation: the same finding would be refused identically. Fix those paths by hand if they need changing.\n",
+		fmt.Fprintf(&b, "REFUSED: %d finding(s) target a PROTECTED PATH and were NOT applied (%s) — no call parameter can override the denylist, so nothing was written to them. Every other accepted finding was applied normally. Do NOT re-run this remediation: the same finding would be refused identically. Fix those paths by hand if they need changing.\n",
 			n, strings.Join(files, ", "))
 	}
 	switch {
 	case err != nil && out.Cancelled:
 		fmt.Fprintf(&b, "Remediation CANCELLED (run %s). Nothing was committed to the live workspace.\n", r.RunID)
 	case err != nil:
-		fmt.Fprintf(&b, "Remediation halted (run %s): %s\n", r.RunID, capText(err.Error()))
+		fmt.Fprintf(&b, "Remediation halted (run %s): %s\n", r.RunID, errText(err))
 	case r.Committed:
 		fmt.Fprintf(&b, "Remediation applied (run %s): %d finding(s) written to %d file(s) in the live workspace.\n",
 			r.RunID, len(r.Applied), len(r.Files))

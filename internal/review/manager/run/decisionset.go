@@ -14,15 +14,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // DecisionSetArtifact is the run-relative path a report run records its decision set at. It sits
@@ -74,6 +76,15 @@ type StoredDecisionSet struct {
 	Profile string                          `json:"profile,omitempty"`
 	Panel   []review.SeatSpec               `json:"panel,omitempty"`
 	Roles   map[review.Role]review.SeatSpec `json:"roles,omitempty"`
+	// AdapterOverride and ModelOverride are the run's per-role overrides (CLI `--set`), carried so the
+	// remediation resolves the same author_remediator and remediation_worker seats the report run
+	// disclosed rather than the profile's defaults.
+	AdapterOverride map[review.Role]string `json:"adapterOverride,omitempty"`
+	ModelOverride   map[review.Role]string `json:"modelOverride,omitempty"`
+	// WorkspaceOverrides are the effective workspace include/exclude overrides the run reviewed under,
+	// normalized. A remediation of this set uses them, so its copy and commit exclude exactly what the
+	// review excluded; absent means none.
+	WorkspaceOverrides *workspace.Overrides `json:"workspaceOverrides,omitempty"`
 	// Findings and Decisions are the adjudicated set, index-aligned as in RunOutcome; the write path
 	// reconciles them by finding id.
 	Findings  []review.Finding  `json:"findings"`
@@ -84,6 +95,14 @@ type StoredDecisionSet struct {
 	BaseHashes map[string]string `json:"baseHashes"`
 	// Accepted is how many findings are in the accepted set, by the write path's own predicate.
 	Accepted int `json:"accepted"`
+}
+
+// Exclusions returns the recorded workspace overrides; the zero value when the run recorded none.
+func (s *StoredDecisionSet) Exclusions() workspace.Overrides {
+	if s.WorkspaceOverrides == nil {
+		return workspace.Overrides{}
+	}
+	return *s.WorkspaceOverrides
 }
 
 // ShownSet projects Shown into the map shape RemediateRequest takes.
@@ -164,7 +183,13 @@ func (s *StoredDecisionSet) BindWorkspace() (WorkspaceIdentity, error) {
 // recordDecisionSet persists a report run's accepted set to its run directory. Patch and apply runs
 // have already written their set, so they record none. A failure does not fail the review; a later
 // fromRun write without a set is refused.
-func (m *Manager) recordDecisionSet(run *audit.Run, req Request, plan review.RunPlan, out review.RunOutcome) {
+//
+// identity and reviewed are the root's identity and the digests of its reviewable files, both taken
+// before any reviewer ran (see cycleStartPins). A target edited while the run judged it is pinned at the
+// bytes that were judged, so a later write against the new bytes is refused as stale, and a root
+// swapped during the run is refused as a different tree. A target outside the reviewed set was never
+// shown to a reviewer, so the write path skips it whatever its pin; it is pinned as it is now.
+func (m *Manager) recordDecisionSet(run *audit.Run, req Request, plan review.RunPlan, out review.RunOutcome, identity WorkspaceIdentity, reviewed map[string]string) {
 	if plan.Mode != review.ModeReport {
 		return
 	}
@@ -173,32 +198,80 @@ func (m *Manager) recordDecisionSet(run *audit.Run, req Request, plan review.Run
 		return
 	}
 	set := StoredDecisionSet{
-		SchemaVersion: decisionSetSchema,
-		RunID:         run.ID,
-		Surface:       plan.Surface,
-		Workspace:     abs,
-		Inline:        req.WorkspaceEphemeral,
-		Profile:       req.Profile,
-		Panel:         req.ReviewerPanel,
-		Roles:         req.ComposedRoles,
-		Findings:      out.Findings,
-		Decisions:     out.Decisions,
-		Shown:         append([]string(nil), out.ShownFiles...),
+		SchemaVersion:   decisionSetSchema,
+		RunID:           run.ID,
+		Surface:         plan.Surface,
+		Workspace:       abs,
+		Inline:          req.WorkspaceEphemeral,
+		Profile:         req.Profile,
+		Panel:           req.ReviewerPanel,
+		Roles:           req.ComposedRoles,
+		AdapterOverride: req.AdapterOverride,
+		ModelOverride:   req.ModelOverride,
+		Findings:        out.Findings,
+		Decisions:       out.Decisions,
+		Shown:           append([]string(nil), out.ShownFiles...),
 	}
-	// Capture the root's identity so a later write can prove it targets the reviewed tree. On failure
-	// the set stays unbound, and BindWorkspace refuses it.
-	if id, ierr := CaptureWorkspaceIdentity(abs); ierr == nil {
-		set.WorkspaceCanonical, set.WorkspaceIdentityKey = id.Canonical, id.Key
+	if !req.exclusions.Empty() {
+		ov := req.exclusions
+		set.WorkspaceOverrides = &ov
+	}
+	// The root's identity lets a later write prove it targets the reviewed tree. Without one the set
+	// stays unbound, and BindWorkspace refuses it.
+	if identity.Bound() {
+		set.WorkspaceCanonical, set.WorkspaceIdentityKey = identity.Canonical, identity.Key
 	}
 	files := acceptedTargetFiles(out)
 	set.Accepted = acceptedCount(out)
 	if !set.Inline && set.WorkspaceCanonical != "" {
-		set.BaseHashes = BaseHashes(abs, files)
+		var unreviewed []string
+		set.BaseHashes = make(map[string]string, len(files))
+		for _, f := range files {
+			if pin, ok := reviewed[f]; ok {
+				set.BaseHashes[f] = pin
+				continue
+			}
+			unreviewed = append(unreviewed, f)
+		}
+		maps.Copy(set.BaseHashes, BaseHashes(abs, unreviewed))
 	}
 	if set.BaseHashes == nil {
 		set.BaseHashes = map[string]string{}
 	}
 	_ = run.WriteJSON(DecisionSetArtifact, set)
+}
+
+// ReviewedBasis returns the basis a completed report run recorded for a later write: the digests of
+// the accepted targets as the reviewers were shown them, and the reviewed root's identity, bound to the
+// root as it stands now (BindWorkspace). Both were taken before the panel ran, so a surface that keeps
+// its own copy of the accepted set uses these rather than reading the workspace after the review.
+// runDir is the run's own directory (RunOutcome.RunDir). An error means the run recorded no usable set
+// or the path no longer names the reviewed tree; the caller then records no binding, and a write
+// against the set is refused.
+func (m *Manager) ReviewedBasis(runDir string) (map[string]string, WorkspaceIdentity, error) {
+	return ReviewedBasis(runDir)
+}
+
+// ReviewedBasis is Manager.ReviewedBasis for a caller that holds no Manager.
+func ReviewedBasis(runDir string) (map[string]string, WorkspaceIdentity, error) {
+	b, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(DecisionSetArtifact)))
+	if err != nil {
+		return nil, WorkspaceIdentity{}, fmt.Errorf("read the run's decision set: %w", err)
+	}
+	var set StoredDecisionSet
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if jerr := dec.Decode(&set); jerr != nil {
+		return nil, WorkspaceIdentity{}, fmt.Errorf("decode the run's decision set: %w", jerr)
+	}
+	if set.SchemaVersion != decisionSetSchema || set.RunID != filepath.Base(filepath.Clean(runDir)) {
+		return nil, WorkspaceIdentity{}, fmt.Errorf("the decision set in %q does not belong to this run or this build", runDir)
+	}
+	id, berr := set.BindWorkspace()
+	if berr != nil {
+		return nil, WorkspaceIdentity{}, berr
+	}
+	return set.BaseHashes, id, nil
 }
 
 // acceptedCount counts the findings a fromRun write would consider, using the write path's predicate.

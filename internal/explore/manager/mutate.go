@@ -2,10 +2,13 @@ package manager
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall/shell"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/registry"
 )
@@ -26,6 +29,10 @@ func (m *Manager) ConfigureAdapterPath(name, binPath string) ([]string, error) {
 	}
 	if name == registry.FakeAdapter {
 		return nil, fault.New(fault.Usage, "the built-in `fake` adapter needs no path")
+	}
+	// Only a shell recipe runs a binary, so a path recorded under any other name would never be used.
+	if _, ok := shell.Recipes()[name]; !ok {
+		return nil, fault.New(fault.Usage, fmt.Sprintf("%q is not a shell adapter, so it takes no binary path (shell adapters: %s)", name, strings.Join(slices.Sorted(maps.Keys(shell.Recipes())), ", ")))
 	}
 	if err := validateBinaryPath(binPath); err != nil {
 		return nil, err
@@ -56,7 +63,7 @@ func (m *Manager) RemoveAdapter(name string) ([]string, error) {
 	if name == registry.FakeAdapter {
 		return nil, fault.New(fault.Usage, "the built-in `fake` adapter cannot be removed")
 	}
-	if uses := m.adapterUsageLocked()[name]; len(uses) > 0 {
+	if uses := m.removalUsageLocked(name); len(uses) > 0 {
 		return nil, &BlockedError{
 			Message: fmt.Sprintf("%s is used by %d roster slot(s); reconfigure the roster first", m.adapterDisplay(name), len(uses)),
 			UsedBy:  uses,

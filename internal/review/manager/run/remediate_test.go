@@ -3,26 +3,28 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // These tests exercise the WRITE WINDOW itself — the from-run remediation path — with no model,
 // no adapter and no network: the deterministic remediation engine supplies the edits, so what is
 // under test is the mechanism (staleness, journal, receipt, cancellation, commit), not a model.
 
-// remediateFixture builds a hermetic workspace + Manager. `granted` controls whether the `mcp`
-// surface holds the allowRemediate capability, because the ceiling that permits a write is exactly
-// what these tests must not be able to sidestep.
+// remediateFixture builds a hermetic workspace + Manager. `granted` controls whether the `ci`
+// surface's ceiling is raised to apply, because the ceiling that permits a write is exactly what these
+// tests must not be able to sidestep.
 func remediateFixture(t *testing.T, granted bool) (*Manager, string) {
 	t.Helper()
 	t.Setenv("AIMESH_HOME", t.TempDir())
@@ -41,11 +43,11 @@ func remediateFixture(t *testing.T, granted bool) (*Manager, string) {
 		},
 	}
 	if granted {
-		cfg = config.WithSurfaceCapability(cfg, "ci", config.CapabilityAllowRemediate)
+		cfg.Surfaces.DefaultModeBySurface["ci"] = string(review.ModeApply)
 	}
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid)},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}, ws
 }
@@ -106,6 +108,110 @@ func TestRemediate_RefusedWithoutTheCapability(t *testing.T) {
 	}
 	if body, _ := os.ReadFile(filepath.Join(ws, "sample.go")); strings.Contains(string(body), "reviewmesh[") {
 		t.Fatal("a refused remediation must not have written anything")
+	}
+}
+
+// TestRemediate_ApplyIntoAPlainFolderKeepsADurableRunDir: in a tree without version control the
+// run's changes.patch is the only undo, so a fromRun apply must not leave it in the OS temp directory.
+func TestRemediate_ApplyIntoAPlainFolderKeepsADurableRunDir(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	m.ArtifactDirFor = func(string) string { return localstate.TempRunDir(reviewComponent) }
+	out, err := m.Remediate(context.Background(), baseRequest(t, ws, review.ModeApply))
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	want := filepath.Join(ws, localstate.HomeDirName, reviewComponent, localstate.RunsSubdir)
+	if filepath.Dir(out.RunDir) != want {
+		t.Errorf("run dir = %q, want it under %q", out.RunDir, want)
+	}
+}
+
+// TestRemediate_ARefusedWorkspaceGetsNoStateDir: a remediation the trusted roots refuse does not
+// create a state directory in the workspace first; its receipt lands in the default run directory.
+// MUTATION: call EnsureDurableRunDir before remediationAdmissible.
+func TestRemediate_ARefusedWorkspaceGetsNoStateDir(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	m.ArtifactDirFor = func(string) string { return localstate.TempRunDir(reviewComponent) }
+	req := baseRequest(t, ws, review.ModeApply)
+	req.TrustedRoots = []string{t.TempDir()}
+	out, err := m.Remediate(context.Background(), req)
+	if fault.CodeOf(err) != fault.Containment {
+		t.Fatalf("want the trusted-roots refusal, got %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(ws, localstate.HomeDirName)); !os.IsNotExist(serr) {
+		t.Errorf("a refused remediation created %s in the workspace", localstate.HomeDirName)
+	}
+	readReceipt(t, out.RunDir) // the refusal is still recorded
+}
+
+// TestDryRun_ApplyCreatesNoStateDir: a dry run of an apply into a tree without version control writes
+// nothing to the workspace, the state directory included.
+// MUTATION: call EnsureDurableRunDir on a dry run.
+func TestDryRun_ApplyCreatesNoStateDir(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	m.ArtifactDirFor = func(string) string { return localstate.TempRunDir(reviewComponent) }
+	if _, err := m.RunContext(context.Background(), Request{
+		Workspace: ws, Mode: review.ModeApply, Surface: "cli", Profile: "remediate-fixture", DryRun: true,
+	}); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(ws, localstate.HomeDirName)); !os.IsNotExist(serr) {
+		t.Errorf("a dry run created %s in the workspace", localstate.HomeDirName)
+	}
+}
+
+// shebangRequest is baseRequest over a shebang script carrying one accepted finding per title.
+func shebangRequest(t *testing.T, ws string, titles ...string) RemediateRequest {
+	t.Helper()
+	mustWrite(t, filepath.Join(ws, "tool.sh"), "#!/bin/sh\necho hi\n")
+	req := baseRequest(t, ws, review.ModeApply)
+	req.Findings, req.Decisions = nil, nil
+	for i, title := range titles {
+		id := fmt.Sprintf("S%d", i+1)
+		req.Findings = append(req.Findings, review.Finding{ID: id, Title: title, Kind: review.KindRisk,
+			Severity: review.SeverityLow, File: "tool.sh", Location: fmt.Sprintf("line %d", i+1)})
+		req.Decisions = append(req.Decisions, review.Decision{FindingID: id, Valid: true, State: review.StateReportedValid})
+	}
+	req.Shown = map[string]bool{"tool.sh": true}
+	req.BaseHashes = BaseHashes(ws, []string{"tool.sh"})
+	return req
+}
+
+// TestRemediate_AMarkerKeepsTheShebangFirst: the deterministic marker lands after a shebang, in the
+// file's own comment syntax, so the script still runs.
+// MUTATION: prepend the marker without reading the file's content.
+func TestRemediate_AMarkerKeepsTheShebangFirst(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	out, err := m.Remediate(context.Background(), shebangRequest(t, ws, "unquoted variable"))
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	if !out.Receipt.Committed {
+		t.Fatalf("receipt = %+v, want committed", out.Receipt)
+	}
+	got := read(t, filepath.Join(ws, "tool.sh"))
+	if want := "#!/bin/sh\n# reviewmesh[S1]: unquoted variable\necho hi\n"; got != want {
+		t.Errorf("tool.sh = %q, want %q", got, want)
+	}
+}
+
+// TestRemediate_ASecondMarkerInAShebangFileIsRefused: both markers anchor on the shebang line, so the
+// second finds its anchor rewritten by the first and is refused rather than written somewhere else.
+func TestRemediate_ASecondMarkerInAShebangFileIsRefused(t *testing.T) {
+	m, ws := remediateFixture(t, true)
+	out, err := m.Remediate(context.Background(), shebangRequest(t, ws, "first", "second"))
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	r := out.Receipt
+	if len(r.Applied) != 1 || r.Applied[0].FindingID != "S1" {
+		t.Errorf("applied = %+v, want S1 only", r.Applied)
+	}
+	if len(r.NotApplied) != 1 || r.NotApplied[0].FindingID != "S2" || r.NotApplied[0].Reason != reasonAnchorDisturbed {
+		t.Errorf("notApplied = %+v, want S2 refused as %s", r.NotApplied, reasonAnchorDisturbed)
+	}
+	if got, want := read(t, filepath.Join(ws, "tool.sh")), "#!/bin/sh\n# reviewmesh[S1]: first\necho hi\n"; got != want {
+		t.Errorf("tool.sh = %q, want %q", got, want)
 	}
 }
 
@@ -324,27 +430,6 @@ func TestBaseHashes_RecordAbsenceAndDetectChange(t *testing.T) {
 	}
 	if stale := StaleBaseHashes(ws, got); len(stale) != 1 || stale[0] != "a.txt" {
 		t.Fatalf("stale = %v, want [a.txt]", stale)
-	}
-}
-
-// The surface ceiling is ONE function, and a granted capability RAISES it rather than bypassing it.
-func TestSurfaceCeiling_CapabilityRaisesRatherThanBypasses(t *testing.T) {
-	cfg := config.Default()
-	cfg.Surfaces.DefaultModeBySurface["web"] = "report"
-	if got := cfg.SurfaceCeiling("ci"); got != review.ModeReport {
-		t.Fatalf("shipped ci ceiling = %q, want report", got)
-	}
-	granted := config.WithSurfaceCapability(cfg, "ci", config.CapabilityAllowRemediate)
-	if got := granted.SurfaceCeiling("ci"); got != review.ModeApply {
-		t.Fatalf("granted ci ceiling = %q, want apply", got)
-	}
-	// The grant is a COPY: the snapshot other components hold is untouched.
-	if cfg.SurfaceCeiling("ci") != review.ModeReport {
-		t.Fatal("WithSurfaceCapability mutated the original config")
-	}
-	// It is scoped to the surface it names.
-	if granted.SurfaceCeiling("web") != review.ModeReport {
-		t.Fatal("granting ci changed another surface's ceiling")
 	}
 }
 

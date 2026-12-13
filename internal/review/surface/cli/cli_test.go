@@ -11,9 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // The review summary lists identity caveats, including the reported model for a weak signal, and
@@ -38,6 +39,35 @@ func TestPrintIdentityCaveats(t *testing.T) {
 	printIdentityCaveats(&empty, nil)
 	if empty.Len() != 0 {
 		t.Errorf("no caveats must print nothing, got %q", empty.String())
+	}
+}
+
+// The review summary shows each seat's identity status as modelcall judged it, so a reported Grok seat
+// reads differently from a verified one; a seat with no recorded status is skipped.
+func TestPrintSeatIdentity(t *testing.T) {
+	var buf bytes.Buffer
+	printSeatIdentity(&buf, []review.SeatStatus{
+		{SeatID: "reviewer", Adapter: "claude-code", Model: "claude-opus-5-5", IdentityTier: review.VerifVerified},
+		{SeatID: "reviewer-2", Adapter: "grok-cli", Model: "grok-4.7", Effort: "high", IdentityTier: review.VerifReported},
+		{SeatID: "reviewer-3", Adapter: "codex-cli", Model: "gpt-6.2-sol", Status: "not_started"},
+	})
+	out := buf.String()
+	for _, want := range []string{
+		"model identity (per seat):",
+		"reviewer       claude-code/claude-opus-5-5 — verified",
+		"reviewer-2     grok-cli/grok-4.7 effort=high — reported",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %q", want, out)
+		}
+	}
+	if strings.Contains(out, "reviewer-3") {
+		t.Errorf("a seat with no recorded status must be skipped: %q", out)
+	}
+	var empty bytes.Buffer
+	printSeatIdentity(&empty, nil)
+	if empty.Len() != 0 {
+		t.Errorf("no seats must print nothing, got %q", empty.String())
 	}
 }
 
@@ -165,6 +195,64 @@ func TestSetup_ProjectScopeExplicitOnly(t *testing.T) {
 	}
 }
 
+// From a subdirectory of a repository, project scope writes the repository root's config, the one runs
+// from anywhere in the repository load.
+func TestSetup_ProjectScopeIsTheRepositoryRoot(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "pkg", "x")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdirTo(t, sub)
+	if code, _, errs := run(t, "setup", "--scope", "project"); code != 0 {
+		t.Fatalf("setup --scope project exit = %d (%s)", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".aimesh", "review", "config.yaml")); err != nil {
+		t.Errorf("project-scope config not written at the repository root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sub, ".aimesh")); !os.IsNotExist(err) {
+		t.Error("project scope wrote a stray config under the subdirectory")
+	}
+}
+
+// --profile names the one profile setup can add; any other value is refused rather than ignored.
+func TestSetup_RefusesAnUnsupportedProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AIMESH_HOME", home)
+	code, _, errs := run(t, "setup", "--profile", "native-three-provider")
+	if code != int(fault.Usage) || !strings.Contains(errs, "fully-local-ollama") {
+		t.Errorf("exit = %d, want %d naming the supported profile; stderr=%s", code, fault.Usage, errs)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".aimesh")); !os.IsNotExist(err) {
+		t.Error("a refused setup wrote configuration")
+	}
+}
+
+// With a config already present, `setup --profile fully-local-ollama` adds the profile to it.
+func TestSetup_LocalOllamaAddsToAnExistingConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AIMESH_HOME", home)
+	t.Setenv("REVIEWMESH_OLLAMA_MODEL", "qwen2.5-coder:14b")
+	if code, _, errs := run(t, "setup"); code != 0 {
+		t.Fatalf("setup exit = %d (%s)", code, errs)
+	}
+	if code, _, errs := run(t, "setup", "--profile", "fully-local-ollama"); code != 0 {
+		t.Fatalf("setup --profile fully-local-ollama exit = %d (%s)", code, errs)
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".aimesh", "review", "config.yaml"))
+	if err != nil || !strings.Contains(string(b), "fully-local-ollama") {
+		t.Errorf("the profile was not added to the existing config (err=%v):\n%s", err, b)
+	}
+	// A second add is refused, not reported as success.
+	if code, _, _ := run(t, "setup", "--profile", "fully-local-ollama"); code == 0 {
+		t.Error("adding a profile the config already has exited 0")
+	}
+}
+
 func TestSetup_RejectsUnknownScope(t *testing.T) {
 	code, _, errs := run(t, "setup", "--scope", "bogus")
 	if code != int(fault.Usage) {
@@ -230,18 +318,18 @@ func TestDiagSuffix(t *testing.T) {
 	}
 }
 
-// An identity mismatch exits 0 and is stated in the human output.
-func TestCLI_IdentityMismatchSucceedsAndTellsTheUser(t *testing.T) {
+// A proven identity mismatch fails the run with the model exit code (5) and says why.
+func TestCLI_IdentityMismatchFailsWithExit5AndTellsTheUser(t *testing.T) {
 	t.Setenv("AIMESH_HOME", t.TempDir()) // hermetic: never read the real home config
 	t.Setenv("REVIEWMESH_ARTIFACT_DIR", t.TempDir())
 	t.Setenv("REVIEWMESH_FAKE_SCENARIO", "identity_mismatch")
 	// The default profile is unconfigured, so use the hidden fake profile.
 	code, out, errs := run(t, "review", "--report", "--profile", "fake-smoke", ciWorkspace(t))
-	if code != 0 {
-		t.Errorf("exit = %d, want 0 — an identity mismatch is a caveat, not a failure; stderr=%q", code, errs)
+	if code != int(fault.Model) {
+		t.Errorf("exit = %d, want 5 — a proven identity mismatch is a model failure; stderr=%q", code, errs)
 	}
-	if !strings.Contains(out+errs, "identity") {
-		t.Errorf("the mismatch must be surfaced to the user, got stdout=%q stderr=%q", out, errs)
+	if !strings.Contains(out+errs, "identity mismatch") || !strings.Contains(errs, "Class E") {
+		t.Errorf("the mismatch must be surfaced to the user as Class E, got stdout=%q stderr=%q", out, errs)
 	}
 }
 
@@ -289,19 +377,36 @@ func TestCI_NoFindingsExit0(t *testing.T) {
 	}
 }
 
-func TestCI_ForcesReportEvenWithApply(t *testing.T) {
+// --ci is report-only: a write mode named alongside it is a usage error, never silently lowered to a
+// report, and nothing is written.
+func TestCI_RefusesWriteModes(t *testing.T) {
 	t.Setenv("AIMESH_HOME", t.TempDir()) // hermetic: never read the real home config
 	t.Setenv("REVIEWMESH_ARTIFACT_DIR", t.TempDir())
 	t.Setenv("REVIEWMESH_FAKE_SCENARIO", "valid")
-	ws := ciWorkspace(t)
-	// --ci forces report even with --apply.
-	code, _, _ := run(t, "review", "--ci", "--apply", "--profile", "fake-smoke", ws)
-	if code != int(fault.Findings) {
-		t.Errorf("ci exit = %d, want %d", code, fault.Findings)
+	for _, flags := range [][]string{{"--apply"}, {"--patch"}, {"--mode", "apply"}, {"--mode", "patch"}} {
+		t.Run(strings.Join(flags, " "), func(t *testing.T) {
+			ws := ciWorkspace(t)
+			args := append([]string{"review", "--ci"}, flags...)
+			args = append(args, "--profile", "fake-smoke", ws)
+			code, _, errs := run(t, args...)
+			if code != int(fault.Usage) || !strings.Contains(errs, "--ci is report-only") {
+				t.Errorf("exit = %d, want %d refusing --ci with a write mode; stderr=%s", code, fault.Usage, errs)
+			}
+			b, _ := os.ReadFile(filepath.Join(ws, "main.go"))
+			if string(b) != "package main\n" {
+				t.Error("a refused --ci run must not touch the workspace")
+			}
+		})
 	}
-	b, _ := os.ReadFile(filepath.Join(ws, "main.go"))
-	if strings.Contains(string(b), "// reviewmesh[") {
-		t.Error("ci must not write to the workspace even with --apply")
+}
+
+// --select narrows what a run writes, and a --ci run writes nothing, so it is refused.
+func TestCI_SelectIsRefused(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	t.Setenv("REVIEWMESH_ARTIFACT_DIR", t.TempDir())
+	code, _, errs := run(t, "review", "--ci", "--select", "sha256:abc", "--profile", "fake-smoke", ciWorkspace(t))
+	if code != int(fault.Usage) || !strings.Contains(errs, "--select") {
+		t.Errorf("exit = %d, want %d refusing --select; stderr=%s", code, fault.Usage, errs)
 	}
 }
 
@@ -337,6 +442,14 @@ func run(t *testing.T, args ...string) (code int, out, errs string) {
 	t.Helper()
 	// Unlock the env-gated fake adapter and fake-smoke profile for hermetic tests.
 	t.Setenv(fake.EnvVar, "1")
+	// A test that did not pin its own home gets a fresh one, kept for the rest of the test.
+	if os.Getenv(localstate.HomeEnvVar) == sharedHome {
+		t.Setenv(localstate.HomeEnvVar, t.TempDir())
+	}
+	// Run records go to a per-test directory, never a project state directory under the cwd.
+	if os.Getenv("REVIEWMESH_ARTIFACT_DIR") == "" {
+		t.Setenv("REVIEWMESH_ARTIFACT_DIR", t.TempDir())
+	}
 	var o, e bytes.Buffer
 	code = Run(args, &o, &e)
 	return code, o.String(), e.String()
@@ -397,30 +510,6 @@ func TestList_Human(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("list human output missing %q:\n%s", want, out)
 		}
-	}
-}
-
-// folder init creates .aimesh/temp in a non-repo directory.
-func TestInit_Folder_CreatesState(t *testing.T) {
-	dir := t.TempDir()
-	prev, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(prev) })
-
-	code, out, errs := run(t, "folder", "init")
-	if code != int(fault.OK) {
-		t.Fatalf("folder init exit=%d, stderr=%s", code, errs)
-	}
-	if fi, err := os.Stat(filepath.Join(dir, ".aimesh", "temp")); err != nil || !fi.IsDir() {
-		t.Fatalf(".aimesh/temp not created: err=%v", err)
-	}
-	if !strings.Contains(out, "initialized") {
-		t.Errorf("expected confirmation, got %q", out)
 	}
 }
 
@@ -516,6 +605,7 @@ func TestReview_IncludeHostReview_RejectedForApplyPatch(t *testing.T) {
 func TestReview_IncludeHostReview_AcceptedForReport(t *testing.T) {
 	t.Setenv("AIMESH_HOME", t.TempDir()) // hermetic: never read the real home config
 	t.Setenv("REVIEWMESH_ARTIFACT_DIR", t.TempDir())
+	t.Setenv("REVIEWMESH_FAKE_SCENARIO", "valid")
 	code, out, errs := run(t, "review", "--report", "--include-host-review", "--profile", "fake-smoke", ciWorkspace(t))
 	if code != 0 {
 		t.Fatalf("code = %d, want 0; stderr=%q", code, errs)

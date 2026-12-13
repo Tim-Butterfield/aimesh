@@ -173,7 +173,7 @@ type challengeNominationWire struct {
 func (challengeCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, error) {
 	wire := make([]challengeNominationWire, len(noms))
 	for i, n := range noms {
-		wire[i] = challengeNominationWire{Index: i, Raw: n.Raw, SourceExplorer: n.SourceExplorer}
+		wire[i] = challengeNominationWire{Index: i, Raw: round.ClipForPrompt(n.Raw), SourceExplorer: n.SourceExplorer}
 	}
 	arr, err := json.Marshal(wire)
 	if err != nil {
@@ -201,7 +201,7 @@ func (challengeCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, e
 		"clusters, every finding index appears exactly once.\n" +
 		"- \"proposedDimensions\": array of strings — the distinguishing axes (PROPOSED, not criteria).\n" +
 		"- \"coverageNotes\": string — notes on coverage/gaps across the findings.\n\n" +
-		"nominations:\n" + string(arr) + "\n", nil
+		round.RenderUntrustedJSON("nominations", arr), nil
 }
 
 // ParseProposal decodes the canonicalizer's output with parseClusterProposal.
@@ -287,7 +287,8 @@ type findingKey struct {
 	statement   string
 }
 
-// blindFindings indexes the round-1 findings by envelope ref and statement.
+// blindFindings indexes the round-1 findings by envelope ref and statement. When one envelope repeats a
+// statement, the most severe instance is kept (the first among equals), matching the highest-severity rule.
 func blindFindings(rounds []round.Round) map[findingKey]schema.ChallengeFinding {
 	out := map[findingKey]schema.ChallengeFinding{}
 	if len(rounds) == 0 {
@@ -296,7 +297,11 @@ func blindFindings(rounds []round.Round) map[findingKey]schema.ChallengeFinding 
 	for _, env := range rounds[0].Envelopes() {
 		ref := schema.EnvelopeRef(1, env.Order)
 		for _, f := range schema.ParseFindings(env.Response) {
-			out[findingKey{ref, f.Statement}] = f
+			k := findingKey{ref, f.Statement}
+			if prev, ok := out[k]; ok && prev.Severity.Rank() >= f.Severity.Rank() {
+				continue
+			}
+			out[k] = f
 		}
 	}
 	return out

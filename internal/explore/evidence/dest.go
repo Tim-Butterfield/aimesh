@@ -2,25 +2,28 @@ package evidence
 
 // This file checks the export destination and publishes the database atomically. The checks are:
 //
-//   - scope: the typed path is resolved with meshcore/scope using itself as the root, so the write denylist
+//   - scope: the typed path is resolved with internal/scope using itself as the root, so the write denylist
 //     (aimesh config, client configuration, .git, .env and key material) still applies;
 //   - no overwrite: an existing destination or SQLite sidecar is refused unless Force is set;
 //   - regular file only: a symlink, directory or device is refused, since resolution would otherwise follow
 //     a final symlink;
-//   - atomic replace: the database is built in a temporary file beside the destination, synced, then
-//     renamed over it.
+//   - atomic publish: the database is built in a temporary file beside the destination, synced, then
+//     renamed over it with Force, or published without replacing anything otherwise, so a destination
+//     created by a concurrent export after the check is still refused.
 //
 // Scope denials and non-regular destinations are Containment faults (halt M6); an existing destination
 // without Force is a Policy fault.
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 // Options control where an export may be written.
@@ -50,6 +53,8 @@ type destination struct {
 	// path is the resolved path the scope resolver approved.
 	path string
 	dir  string
+	// force permits replacing a destination that appears after the check.
+	force bool
 }
 
 // resolveDestination checks dbPath and returns the approved target without writing anything.
@@ -100,7 +105,7 @@ func resolveDestination(dbPath string, opts Options) (destination, error) {
 		}
 	}
 
-	return destination{typed: typed, path: canon, dir: filepath.Dir(canon)}, nil
+	return destination{typed: typed, path: canon, dir: filepath.Dir(canon), force: opts.Force}, nil
 }
 
 // destinationSet returns path and its SQLite sidecar paths.
@@ -186,8 +191,8 @@ func writeAtomic(runDir string, rec *runRecord, dest destination) (Summary, erro
 	if err := fsyncFile(tmp); err != nil {
 		return Summary{}, fault.Wrap(fault.Config, "aimesh explore export: flush the temporary database to disk", err)
 	}
-	if err := os.Rename(tmp, dest.path); err != nil {
-		return Summary{}, fault.Wrap(fault.Config, "aimesh explore export: publish the export to "+dest.typed, err)
+	if err := publish(tmp, dest); err != nil {
+		return Summary{}, err
 	}
 	committed = true
 	// Remove sidecars left by a replaced database.
@@ -202,9 +207,48 @@ func writeAtomic(runDir string, rec *runRecord, dest destination) (Summary, erro
 	return sum, nil
 }
 
-// tempPattern returns a hidden os.CreateTemp pattern named after the destination.
+// publish moves tmp to the destination. With force it renames over whatever is there. Without force the
+// publish itself refuses an existing destination, so a destination created after resolveDestination's check
+// (a concurrent export) is never replaced: a hard link fails if the name exists, and where hard links are
+// unsupported an exclusive create claims the name before the rename.
+func publish(tmp string, dest destination) error {
+	publishFault := func(err error) error {
+		return fault.Wrap(fault.Config, "aimesh explore export: publish the export to "+dest.typed, err)
+	}
+	if dest.force {
+		if err := os.Rename(tmp, dest.path); err != nil {
+			return publishFault(err)
+		}
+		return nil
+	}
+	lerr := os.Link(tmp, dest.path)
+	if lerr == nil {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	if errors.Is(lerr, fs.ErrExist) {
+		return existsFault(dest.typed, dest.typed)
+	}
+	claim, cerr := os.OpenFile(dest.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if cerr != nil {
+		if errors.Is(cerr, fs.ErrExist) {
+			return existsFault(dest.typed, dest.typed)
+		}
+		return publishFault(cerr)
+	}
+	_ = claim.Close()
+	if err := os.Rename(tmp, dest.path); err != nil {
+		_ = os.Remove(dest.path)
+		return publishFault(err)
+	}
+	return nil
+}
+
+// tempPattern returns a hidden os.CreateTemp pattern named after the destination. The fixed `.tmp-`
+// prefix keeps the name from forming a denylisted one: a leading `.` before a base such as `envelopes.db`
+// would match the `.env*` rule although the destination does not.
 func tempPattern(path string) string {
-	return "." + filepath.Base(path) + ".tmp-*"
+	return ".tmp-" + filepath.Base(path) + "-*"
 }
 
 // removeSet removes path and its sidecars, ignoring missing files.

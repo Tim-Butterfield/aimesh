@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
 )
 
 // repoRootFromPackage walks up to the directory holding docs/schema.

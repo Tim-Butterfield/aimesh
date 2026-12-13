@@ -7,11 +7,12 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "runId", "outputMode", "status", "startedAt"],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "const": 2, "description": "2: the record may carry `remediationTeam`, the per-call record of a lead/worker remediation team." },
     "runId": { "type": "string" },
     "outputMode": { "type": "string", "enum": ["report", "patch", "apply"] },
     "surface": { "type": "string" },
     "status": { "type": "string", "enum": ["running", "stable", "planned", "single_pass", "halted", "cancelled"], "description": "`planned` is a DRY RUN: the plan, panel and preflight resolved and the run stopped before its first model call. Such a run has no findings because it looked at nothing — never because the tree was clean." },
+    "callTimeoutSeconds": { "type": "integer", "minimum": 1, "description": "The per-call limit, in seconds, every model call of the run ran under: `--call-timeout` on the CLI, `callTimeoutSeconds` on MCP and ACP, 600 when none was requested. A call that ran it out is reported with this limit and how to raise it." },
     "roles": {
       "type": "object",
       "additionalProperties": {
@@ -61,7 +62,7 @@
     },
     "trace": {
       "type": "object",
-      "description": "The caller's W3C trace context, CARRIED VERBATIM from the request that started this run (MCP `2026-07-28` `_meta`: the unprefixed `traceparent`/`tracestate`/`baggage` keys). It is carried, never interpreted, and never validated — the spec's W3C-format MUST binds the sender, and of every reserved `_meta` key it says implementations MUST NOT make assumptions about the values, so a malformed value is recorded as it arrived. ABSENT when the caller sent none — every CLI run and every legacy-era request. WHAT IT DOES NOT GIVE YOU: token counts or cost. No run in this repo records either; `measures` states that inside the record so a reader cannot mistake a correlated run for a metered one.",
+      "description": "The caller's W3C trace context, CARRIED VERBATIM from the request that started this run (MCP `2026-07-28` `_meta`: the unprefixed `traceparent`/`tracestate`/`baggage` keys). It is carried, never interpreted, and never validated — the spec's W3C-format MUST binds the sender, and of every reserved `_meta` key it says implementations MUST NOT make assumptions about the values, so a malformed value is recorded as it arrived. ABSENT when the caller sent none — every CLI run and every legacy-era request. WHAT IT DOES NOT GIVE YOU: token counts or cost. This block never carries either, and `measures` states that inside the record so a reader cannot mistake a correlated run for a metered one. The only spend a run records is the remediation team's, in `remediationTeam`.",
       "additionalProperties": false,
       "required": ["measures"],
       "properties": {
@@ -71,7 +72,89 @@
         "measures": {
           "type": "string",
           "const": "correlation_only",
-          "description": "What this block accounts for. `correlation_only` means an externally-correlatable identity and NO token or cost accounting. It is a const today on purpose: the day a run records spend, this value changes and a consumer can tell the two eras of the record apart instead of inferring it from which fields happen to be present."
+          "description": "What this block accounts for. `correlation_only` means an externally-correlatable identity and NO token or cost accounting in this block. It is a const on purpose: should this block ever carry spend, this value changes and a consumer can tell the two apart instead of inferring it from which fields happen to be present. Spend recorded elsewhere in the run (`remediationTeam.spend`) does not change it."
+        }
+      }
+    },
+    "remediationTeam": {
+      "type": "object",
+      "description": "The record of remediation by a lead/worker team: the author_remediator leads and the remediation_worker drafts each fix. PRESENT only when the run named a remediation_worker and writes (patch or apply); ABSENT otherwise, including every run that remediates with the author_remediator alone. Token and cost figures are recorded only where the executor reported them: an unreported figure is ABSENT, never zero, and `spend` says how many calls each total covers.",
+      "additionalProperties": false,
+      "required": ["lead", "worker", "findings", "spend"],
+      "properties": {
+        "lead": { "$ref": "#/$defs/teamSeat" },
+        "worker": { "$ref": "#/$defs/teamSeat" },
+        "findings": {
+          "type": "array",
+          "description": "One entry per finding the team remediated, in write order.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["findingId", "fingerprint", "by", "escalations", "outcome", "calls"],
+            "properties": {
+              "findingId": { "type": "string", "description": "The write path's working id for the finding. The run's projection renumbers ids, so match on `fingerprint`, not on this." },
+              "fingerprint": { "type": "string", "description": "The host-computed finding identity (file|location anchor), the same value as the projection's `findings[].fingerprint` and the `--select` key." },
+              "by": { "type": "string", "enum": ["worker", "lead", "none"], "description": "Whose result was used; `none` when no result was accepted." },
+              "escalations": {
+                "type": "array",
+                "description": "Each move of the work from the worker to the lead.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["reason", "tier", "attempts"],
+                  "properties": {
+                    "reason": { "type": "string", "enum": ["rejected", "repeated", "exit", "timeout"] },
+                    "tier": { "type": "integer", "minimum": 1 },
+                    "attempts": { "type": "integer", "minimum": 0 },
+                    "exitCode": { "type": "integer", "description": "the worker's last exit code, for an exit or timeout" },
+                    "signal": { "type": "string", "description": "the worker's classified failure signal, when there was one" }
+                  }
+                }
+              },
+              "outcome": { "type": "string", "enum": ["edits", "declined", "marker_fallback", "halted"], "description": "`edits`: the accepted result is a fix. `declined`: the accepted result declines, and nothing is written for the finding. `marker_fallback`: no result was accepted, and the deterministic review marker is written instead. `halted`: a call halted the run (a copy mutation or a proven identity mismatch)." },
+              "error": { "type": "string", "description": "Why, when the outcome is marker_fallback or halted." },
+              "calls": {
+                "type": "array",
+                "description": "Every call the team made for the finding, in order.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["callId", "role", "step", "attempt", "reask", "adapter", "requestedModel", "verificationStatus", "durationMs"],
+                  "properties": {
+                    "callId": { "type": "string", "description": "The call's directory under calls/: `<finding call id>/<n>-<worker|lead>-<step>[-a<attempt>][-reask]`." },
+                    "role": { "type": "string", "enum": ["remediation_worker", "author_remediator"] },
+                    "step": { "type": "string", "enum": ["work", "check", "takeover"] },
+                    "attempt": { "type": "integer", "minimum": 0 },
+                    "reask": { "type": "boolean" },
+                    "adapter": { "type": "string" },
+                    "requestedModel": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "actualModel": { "type": "string" },
+                    "verificationStatus": { "type": "string", "enum": ["verified", "self_reported", "unknown", "observed", "ambiguous", "accepted", "reported", "mismatch", "unverified"] },
+                    "durationMs": { "type": "integer", "minimum": 0 },
+                    "inputTokens": { "type": "integer", "minimum": 0, "description": "ABSENT when the executor did not report it" },
+                    "outputTokens": { "type": "integer", "minimum": 0, "description": "ABSENT when the executor did not report it" },
+                    "costUsd": { "type": "number", "minimum": 0, "description": "ABSENT when the executor did not report it" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "spend": {
+          "type": "object",
+          "description": "The team's reported usage over the whole run. Each total covers only the calls that reported it: a total is complete only when its `…Reported` count equals `calls`.",
+          "additionalProperties": false,
+          "required": ["calls", "costUsd", "costReported", "inputTokens", "inputReported", "outputTokens", "outputReported"],
+          "properties": {
+            "calls": { "type": "integer", "minimum": 0 },
+            "costUsd": { "type": "number", "minimum": 0 },
+            "costReported": { "type": "integer", "minimum": 0 },
+            "inputTokens": { "type": "integer", "minimum": 0 },
+            "inputReported": { "type": "integer", "minimum": 0 },
+            "outputTokens": { "type": "integer", "minimum": 0 },
+            "outputReported": { "type": "integer", "minimum": 0 }
+          }
         }
       }
     },
@@ -83,10 +166,22 @@
       "properties": {
         "haltClass": { "type": "string", "enum": ["A", "B", "C", "D", "E", "F", "G", "M1", "M2", "M3", "M4", "M5", "M6"] },
         "reasonCode": { "type": "string", "description": "the stable machine reason code (see halt-record.schema.json)", "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$" },
-        "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "timeout"] }
+        "signal": { "type": "string", "enum": ["quota_exhausted", "folder_trust", "login_required", "model_invalid", "update_prompt", "rate_limited", "overloaded", "context_too_long", "content_refused", "timeout"] }
       }
     },
     "startedAt": { "type": "string", "format": "date-time" },
     "completedAt": { "type": ["string", "null"], "format": "date-time" }
+  },
+  "$defs": {
+    "teamSeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "model"],
+      "properties": {
+        "adapter": { "type": "string" },
+        "model": { "type": "string", "description": "the model argument the seat was invoked with" },
+        "effort": { "type": "string" }
+      }
+    }
   }
 }

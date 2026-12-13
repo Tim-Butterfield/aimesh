@@ -8,7 +8,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -37,7 +37,7 @@ func (g *governedExplorer) Run(_ context.Context, _ roster.Plan, raw schema.RawT
 	})
 	report := govern.NewReport(pan, ledger, []govern.Narrative{{Phase: schema.PhaseCanonicalize, Prose: "coverage notes"}})
 	return pipeline.Result{
-		Formulation:    schema.Formulation{Source: schema.FormulationFreeMap},
+		Formulation:    schema.Formulation{Source: schema.FormulationFreeSource},
 		CollatorStatus: schema.IdentityVerified,
 		Envelopes:      []schema.Envelope{{}, {}},
 		Panel:          pan,
@@ -173,6 +173,12 @@ func TestServer_GovernanceSummaryInMeta(t *testing.T) {
 	// The mode's own structured detail rides alongside it.
 	if n, _ := em["registerEntries"].(float64); int(n) != 1 {
 		t.Errorf("a challenge result must echo its register size: %+v", em)
+	}
+	// The register itself rides inline, as on MCP.
+	reg, _ := em["register"].(map[string]any)
+	items, _ := reg["items"].([]any)
+	if len(items) != 1 || reg["truncated"] != false || reg["total"] != float64(1) {
+		t.Errorf("a challenge result must carry its register entries inline: %+v", em["register"])
 	}
 	if s, _ := em["artifactDigest"].(string); s != "abc123" {
 		t.Errorf("a challenge result must echo the artifact digest it reviewed: %+v", em)

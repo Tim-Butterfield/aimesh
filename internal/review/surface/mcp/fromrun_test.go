@@ -19,20 +19,21 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // silenceableReviewer answers as the deterministic fake until silence is called, then approves with
 // no findings. That makes a write replaying the stored set distinguishable from one that re-reviewed.
 // It mirrors the ACP suite's switchingReviewer.
 type silenceableReviewer struct {
-	valid  model.Adapter
-	empty  model.Adapter
+	valid  modelcall.Adapter
+	empty  modelcall.Adapter
 	silent atomic.Bool
 }
 
@@ -40,13 +41,7 @@ func (s *silenceableReviewer) Name() string              { return "fake" }
 func (s *silenceableReviewer) Available() (bool, string) { return true, "ok" }
 func (s *silenceableReviewer) silence()                  { s.silent.Store(true) }
 
-// Evidence implements the optional identity capability. Without it a seat is weak-identity and its
-// findings are quarantined, leaving no accepted set.
-func (s *silenceableReviewer) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-
-func (s *silenceableReviewer) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (s *silenceableReviewer) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	if s.silent.Load() {
 		return s.empty.Invoke(ctx, c)
 	}
@@ -73,12 +68,11 @@ type writingHost struct{}
 func (writingHost) Name() string              { return hostAdapter }
 func (writingHost) Available() (bool, string) { return true, "ok" }
 
-func (writingHost) Invoke(_ context.Context, c model.Call) (model.Result, error) {
-	ok := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-			Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (writingHost) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	ok := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseAdjudicate):
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"apply the fix"}]}`)
 	case string(review.PhaseRemediate):
@@ -121,7 +115,7 @@ func newFromRunFixture(t *testing.T) *fromRunFixture {
 	return &fromRunFixture{
 		mgr: &run.Manager{
 			Cfg:         cfg,
-			Adapters:    map[string]model.Adapter{"fake": rv, hostAdapter: writingHost{}},
+			Adapters:    map[string]modelcall.Adapter{"fake": rv, hostAdapter: writingHost{}},
 			ArtifactDir: art, TempBase: t.TempDir(),
 		},
 		rv: rv, art: art, ws: ws, file: file,
@@ -272,10 +266,16 @@ func TestMCPFromRun_AStaleTreeHaltsRatherThanWrites(t *testing.T) {
 	if got := f.body(t); got != human {
 		t.Fatalf("the human's edit was overwritten:\nwant: %q\ngot:  %q", human, got)
 	}
-	// The refusal is recorded: a receipt exists and says nothing was committed.
-	receipt, _ := res.structured["receipt"].(map[string]any)
-	if committed, _ := receipt["committed"].(bool); committed {
-		t.Fatalf("a halted write must record no commit: %+v", receipt)
+	if res.structured["state"] != "halted" {
+		t.Fatalf("state = %v, want halted", res.structured["state"])
+	}
+	// The refusal is recorded: a receipt exists and says, explicitly, that nothing was committed.
+	receipt, ok := res.structured["receipt"].(map[string]any)
+	if !ok {
+		t.Fatalf("a halted write must carry its receipt: %+v", res.structured)
+	}
+	if committed, ok := receipt["committed"].(bool); !ok || committed {
+		t.Fatalf("the receipt must state committed=false: %+v", receipt)
 	}
 }
 

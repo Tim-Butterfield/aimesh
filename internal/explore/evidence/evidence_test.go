@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/capture"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"

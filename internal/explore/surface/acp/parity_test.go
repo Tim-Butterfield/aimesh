@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
+
 	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/acp"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/acp/testhost"
 )
@@ -244,5 +246,9 @@ func TestParity_RunCaptureFromACP(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, runID, "manifest.json")); err != nil {
 		t.Fatalf("no run record at the echoed run id: %v", err)
+	}
+	// The record is finished, so it carries no active marker for `aimesh clean` to honour.
+	if _, err := os.Stat(filepath.Join(dir, runID, localstate.ActiveRunMarker)); !os.IsNotExist(err) {
+		t.Errorf("the captured run left its active marker (%v)", err)
 	}
 }

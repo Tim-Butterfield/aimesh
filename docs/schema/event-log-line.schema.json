@@ -12,17 +12,8 @@
     "level": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
     "eventType": {
       "type": "string",
-      "enum": [
-        "run_started", "resolved_plan", "doctor_started", "doctor_completed",
-        "adapter_call_started", "adapter_call_completed",
-        "model_verification_started", "model_verification_completed",
-        "containment_copy_created", "containment_discarded", "containment_mutation_detected",
-        "reviewer_result_parsed", "host_adjudication_completed",
-        "remediation_started", "remediation_completed",
-        "patch_written", "apply_committed", "audit_written",
-        "run_completed", "run_halted", "cancellation_requested",
-        "setup_started", "setup_completed", "repair_started", "repair_completed"
-      ]
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "description": "A stable lower_snake event name. The vocabulary is open: a run adds a name when it has a new stage to record, and a consumer must ignore a name it does not know. Names in use include run_started, resolved_plan, scope_selected, workspace_overrides, workspace_file_withheld, adapter_call_started, model_verification_completed, containment_copy_created, containment_mutation_detected (its data carries callId and diff), panel_started, panel_degraded, panel_halted, reviewer_result_parsed, host_adjudication_completed, remediation_started, remediation_journaled, patch_written, apply_committed, run_completed and run_halted."
     },
     "runId": { "type": "string" },
     "callId": { "type": "string" },

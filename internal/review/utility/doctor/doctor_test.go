@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 func TestDoctor_UsesConfiguredAdapterPath(t *testing.T) {
@@ -23,14 +23,14 @@ func TestDoctor_UsesConfiguredAdapterPath(t *testing.T) {
 	cfg := config.WithExampleProfiles(config.Default())
 
 	// configured path (binary not on PATH) → claude-code reported available
-	reg := map[string]model.Adapter{"fake": fake.New(fake.Valid), "claude-code": shell.New(rec, bin, time.Minute)}
+	reg := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "claude-code": shell.New(rec, bin, time.Minute)}
 	rep := Run(Input{Config: cfg, Adapters: reg, ArtifactDir: t.TempDir(), Profile: "claude-code-smoke"})
 	if !rep.OK || !strings.Contains(rep.String(), "configured path") {
 		t.Errorf("configured path should make claude-code available:\n%s", rep.String())
 	}
 
 	// invalid configured path → doctor fails, naming the adapter
-	reg2 := map[string]model.Adapter{"fake": fake.New(fake.Valid), "claude-code": shell.New(rec, "/no/such/bin", time.Minute)}
+	reg2 := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "claude-code": shell.New(rec, "/no/such/bin", time.Minute)}
 	rep2 := Run(Input{Config: cfg, Adapters: reg2, ArtifactDir: t.TempDir(), Profile: "claude-code-smoke"})
 	if rep2.OK {
 		t.Error("invalid configured path should fail doctor")
@@ -40,8 +40,8 @@ func TestDoctor_UsesConfiguredAdapterPath(t *testing.T) {
 	}
 }
 
-func registry() map[string]model.Adapter {
-	return map[string]model.Adapter{"fake": fake.New(fake.Valid)}
+func registry() map[string]modelcall.Adapter {
+	return map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}
 }
 
 // stubAdapter is an adapter with a fixed availability, for doctor visibility tests.
@@ -57,21 +57,21 @@ func (s stubAdapter) Available() (bool, string) {
 	}
 	return false, "not installed"
 }
-func (s stubAdapter) Invoke(context.Context, model.Call) (model.Result, error) {
-	return model.Result{}, nil
+func (s stubAdapter) Invoke(context.Context, modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{}, nil
 }
 
-// probeStub additionally implements model.Prober (for doctor --probe tests).
+// probeStub additionally implements modelcall.Prober (for doctor --probe tests).
 type probeStub struct {
 	stubAdapter
 	probeOK bool
 }
 
-func (p probeStub) Probe(context.Context) model.ProbeResult {
+func (p probeStub) Probe(context.Context) modelcall.ProbeResult {
 	if p.probeOK {
-		return model.ProbeResult{OK: true, Stage: "version", Detail: "probe ok: stub 1.0"}
+		return modelcall.ProbeResult{OK: true, Stage: "version", Detail: "probe ok: stub 1.0"}
 	}
-	return model.ProbeResult{OK: false, Stage: "version", Detail: "probe timed out — native login may be required"}
+	return modelcall.ProbeResult{OK: false, Stage: "version", Detail: "probe timed out — native login may be required"}
 }
 
 func TestDoctor_DefaultConfig_OK(t *testing.T) {
@@ -105,7 +105,7 @@ func TestDoctor_MissingDefaultProfile_Fails(t *testing.T) {
 
 func TestDoctor_OptInCloudMissing_StillOK(t *testing.T) {
 	t.Setenv(fake.EnvVar, "1") // the hidden fake profile resolves only under the internal gate
-	reg := map[string]model.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
+	reg := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
 	rep := Run(Input{Config: config.Default(), Adapters: reg, ArtifactDir: t.TempDir(), Profile: config.FakeProfile})
 	if !rep.OK {
 		t.Errorf("a missing opt-in adapter must not fail doctor:\n%s", rep.String())
@@ -118,7 +118,7 @@ func TestDoctor_RequestedProfileOverridesBrokenDefault(t *testing.T) {
 	t.Setenv(fake.EnvVar, "1") // the hidden fake profile resolves only under the internal gate
 	cfg := config.WithOllamaModel(config.WithExampleProfiles(config.Default()), "x:tag")
 	cfg.DefaultProfile = "fully-local-ollama"
-	reg := map[string]model.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
+	reg := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
 	rep := Run(Input{Config: cfg, Adapters: reg, ArtifactDir: t.TempDir(), Profile: config.FakeProfile})
 	if !rep.OK {
 		t.Errorf("requested working profile should pass despite a broken default:\n%s", rep.String())
@@ -128,13 +128,13 @@ func TestDoctor_RequestedProfileOverridesBrokenDefault(t *testing.T) {
 func TestDoctor_Probe(t *testing.T) {
 	cfg := config.WithOllamaModel(config.WithExampleProfiles(config.Default()), "x:tag")
 	// passing probe → doctor OK with a probe check
-	reg := map[string]model.Adapter{"fake": fake.New(fake.Valid), "ollama": probeStub{stubAdapter{"ollama", true}, true}}
+	reg := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ollama": probeStub{stubAdapter{"ollama", true}, true}}
 	rep := Run(Input{Config: cfg, Adapters: reg, ArtifactDir: t.TempDir(), Profile: "fully-local-ollama", Probe: true})
 	if !rep.OK || !strings.Contains(rep.String(), "probe: ollama") {
 		t.Errorf("expected a passing probe check:\n%s", rep.String())
 	}
 	// failing probe → doctor not OK
-	reg2 := map[string]model.Adapter{"fake": fake.New(fake.Valid), "ollama": probeStub{stubAdapter{"ollama", true}, false}}
+	reg2 := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ollama": probeStub{stubAdapter{"ollama", true}, false}}
 	rep2 := Run(Input{Config: cfg, Adapters: reg2, ArtifactDir: t.TempDir(), Profile: "fully-local-ollama", Probe: true})
 	if rep2.OK {
 		t.Error("a failing probe should fail doctor")
@@ -143,7 +143,7 @@ func TestDoctor_Probe(t *testing.T) {
 
 func TestDoctor_SelectedOllamaProfileUnavailable_NotReady(t *testing.T) {
 	cfg := config.WithOllamaModel(config.WithExampleProfiles(config.Default()), "x:tag")
-	reg := map[string]model.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
+	reg := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "ollama": stubAdapter{"ollama", false}}
 	rep := Run(Input{Config: cfg, Adapters: reg, ArtifactDir: t.TempDir(), Profile: "fully-local-ollama"})
 	if rep.OK {
 		t.Error("doctor should not be OK when an explicitly selected profile's adapter is unavailable")

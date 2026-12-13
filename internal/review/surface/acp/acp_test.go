@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,12 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // noRemediation is the fromRun half of Reviewer, stubbed to refuse. Fakes that never reach a
@@ -296,12 +299,22 @@ func TestModeGating_ReadOnlyHost_ApplyFailsWhenDegradeDisabled(t *testing.T) {
 	rec := &recordReviewer{}
 	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true, DiffContext: true}, false,
 		`{"jsonrpc":"2.0","id":1,"method":"review","params":{"workspace":"/ws","mode":"apply"}}`)
-	e := rpcErr(t, r[0])
-	if e["code"] == nil {
-		t.Errorf("expected an error code, got %v", e)
-	}
+	wantInvalidParams(t, r[0], "mode unavailable")
 	if rec.mode != "" {
 		t.Errorf("Manager must not run when the mode is rejected; got %q", rec.mode)
+	}
+}
+
+// wantInvalidParams asserts resp is an invalid-params error whose message names the gate that refused
+// it, so a refusal by some other gate does not pass.
+func wantInvalidParams(t *testing.T, resp map[string]any, fragment string) {
+	t.Helper()
+	e := rpcErr(t, resp)
+	if e["code"] != float64(codeInvalidParams) {
+		t.Errorf("code = %v, want %d (invalid params): %v", e["code"], codeInvalidParams, e)
+	}
+	if msg, _ := e["message"].(string); !strings.Contains(msg, fragment) {
+		t.Errorf("message %q does not name the refusing gate (%q)", msg, fragment)
 	}
 }
 
@@ -310,10 +323,7 @@ func TestModeGating_UnknownModeRejected(t *testing.T) {
 	rec := &recordReviewer{}
 	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true, FileWrite: true, DiffContext: true}, true,
 		`{"jsonrpc":"2.0","id":1,"method":"review","params":{"workspace":"/ws","mode":"bogus"}}`)
-	e := rpcErr(t, r[0])
-	if e["code"] == nil {
-		t.Errorf("expected an error for an unknown mode, got %v", e)
-	}
+	wantInvalidParams(t, r[0], "invalid mode: bogus")
 	if rec.mode != "" {
 		t.Errorf("Manager must not run for an invalid mode; got %q", rec.mode)
 	}
@@ -381,7 +391,7 @@ func TestSessionLoad_MethodNotFound(t *testing.T) {
 // materializeInline writes safe inline content to a temp workspace and rejects unsafe, excluded
 // or empty maps without writing outside it.
 func TestMaterializeInline(t *testing.T) {
-	dir, err := materializeInline(map[string]string{"main.go": "package main\n", "sub/x.go": "package sub\n"})
+	dir, err := materializeInline(map[string]string{"main.go": "package main\n", "sub/x.go": "package sub\n"}, workspace.Overrides{})
 	if err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
@@ -405,8 +415,26 @@ func TestMaterializeInline(t *testing.T) {
 		"excluded":    {".git/config": "x"},
 		"empty-key":   {"": "x"},
 	} {
-		if _, err := materializeInline(files); err == nil {
+		if _, err := materializeInline(files, workspace.Overrides{}); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+	// Workspace overrides decide what an inline entry may be: an include re-admits a nested generic
+	// directory, a top-level one and a protected name stay refused, and an exclude refuses an entry.
+	ov := workspace.Overrides{Include: []string{"internal/build"}, Exclude: []string{"docs"}}
+	included, err := materializeInline(map[string]string{"internal/build/gen.go": "package build\n"}, ov)
+	if err != nil {
+		t.Fatalf("an included nested generic directory must materialize: %v", err)
+	}
+	os.RemoveAll(included)
+	for name, files := range map[string]map[string]string{
+		"top-level generic": {"build/x.go": "x"},
+		"nested protected":  {"internal/build/.git/config": "x"},
+		"excluded by user":  {"docs/a.md": "x"},
+	} {
+		if dir, err := materializeInline(files, ov); err == nil {
+			os.RemoveAll(dir)
+			t.Errorf("%s: expected an error under the overrides", name)
 		}
 	}
 }
@@ -418,18 +446,50 @@ func TestInlineWorkspace_RejectsAmbiguousAndUnsafe(t *testing.T) {
 	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true, FileWrite: true, DiffContext: true}, true,
 		`{"jsonrpc":"2.0","id":1,"method":"session/new"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","workspace":"/ws","mode":"report","inlineWorkspace":{"main.go":"package main\n"}}}`)
-	if rpcErr(t, r[len(r)-1])["code"] == nil {
-		t.Error("workspace + inlineWorkspace together should error")
+	wantInvalidParams(t, r[len(r)-1], "either workspace or inlineWorkspace")
+	if rec.mode != "" {
+		t.Error("Manager must not run on an ambiguous prompt")
 	}
 	rec2 := &recordReviewer{}
 	r2 := serveCaps(t, rec2, review.SurfaceCaps{FileRead: true}, true,
 		`{"jsonrpc":"2.0","id":1,"method":"session/new"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","mode":"report","inlineWorkspace":{"../escape.go":"x"}}}`)
-	if rpcErr(t, r2[1])["code"] == nil {
-		t.Error("unsafe inline path should error")
-	}
+	wantInvalidParams(t, r2[1], "invalid inlineWorkspace: unsafe path")
 	if rec2.mode != "" {
 		t.Error("Manager must not run on a rejected inline prompt")
+	}
+}
+
+// An explicit empty inlineWorkspace is refused, never treated as absent: absent would fall back to the
+// session cwd and review a tree the host did not send.
+func TestInlineWorkspace_ExplicitEmptyIsRefused(t *testing.T) {
+	cwd := t.TempDir()
+	newSession := `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` + strconv.Quote(cwd) + `}}`
+	rec := &recordReviewer{}
+	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true}, true, newSession,
+		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","mode":"report","inlineWorkspace":{}}}`)
+	wantInvalidParams(t, r[len(r)-1], "inlineWorkspace is empty")
+	if rec.mode != "" {
+		t.Error("an empty inlineWorkspace must not review the session cwd")
+	}
+	rec2 := &recordReviewer{}
+	r2 := serveCaps(t, rec2, review.SurfaceCaps{FileRead: true}, true, newSession,
+		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","workspace":`+strconv.Quote(cwd)+`,"mode":"report","inlineWorkspace":{}}}`)
+	wantInvalidParams(t, r2[len(r2)-1], "either workspace or inlineWorkspace")
+	if rec2.mode != "" {
+		t.Error("workspace beside an empty inlineWorkspace must be refused as ambiguous")
+	}
+}
+
+// A negative maxParallel is refused before the manager runs, as MCP and the CLI refuse it.
+func TestMaxParallel_NegativeIsRefused(t *testing.T) {
+	rec := &recordReviewer{}
+	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true}, true,
+		`{"jsonrpc":"2.0","id":1,"method":"session/new"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","mode":"report","inlineWorkspace":{"main.go":"package main\n"},"_meta":{"reviewmesh":{"maxParallel":-1}}}}`)
+	wantInvalidParams(t, r[len(r)-1], "maxParallel must not be negative")
+	if rec.mode != "" {
+		t.Error("the manager ran on a negative maxParallel")
 	}
 }
 
@@ -490,9 +550,7 @@ func TestPermissionGate_DenyWriteFailsWhenDegradeDisabled(t *testing.T) {
 	r := serveCaps(t, rec, review.SurfaceCaps{FileRead: true, FileWrite: true, DiffContext: true}, false,
 		`{"jsonrpc":"2.0","id":1,"method":"session/new"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s-0001","workspace":"/ws","mode":"apply","permissions":{"allowWrite":false}}}`)
-	if rpcErr(t, r[len(r)-1])["code"] == nil {
-		t.Error("write-denied apply with degradation disabled should error")
-	}
+	wantInvalidParams(t, r[len(r)-1], "mode unavailable")
 	if rec.mode != "" {
 		t.Error("Manager must not run when a permission-denied mode is rejected")
 	}
@@ -681,9 +739,7 @@ func TestInitialize_AgentCapabilitiesHonest(t *testing.T) {
 func TestInitialize_RejectsBadProtocolVersion(t *testing.T) {
 	for _, params := range []string{`{}`, `{"protocolVersion":"0.1"}`, `{"protocolVersion":0.1}`, `{"protocolVersion":0}`} {
 		r := serve(t, fakeReviewer{}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":`+params+`}`)
-		if e := rpcErr(t, r[0]); e["code"] == nil {
-			t.Errorf("initialize params %s should error on bad protocolVersion, got %v", params, r[0])
-		}
+		wantInvalidParams(t, r[0], "unsupported or missing protocolVersion")
 	}
 }
 
@@ -861,9 +917,7 @@ func TestSessionResume_UnknownAndMalformedError(t *testing.T) {
 	}
 	r2 := serveStore(t, &recordReviewer{}, NewFileSessionStore(dir),
 		`{"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"s-0001"}}`)
-	if rpcErr(t, r2[0])["code"] == nil {
-		t.Errorf("a malformed session record should error, got %v", r2[0])
-	}
+	wantInvalidParams(t, r2[0], "cannot resume session")
 }
 
 // session/new persists only safe metadata: no prompt, model, file content or secrets.
@@ -1055,11 +1109,28 @@ func TestReviewReport(t *testing.T) {
 }
 
 func TestReviewPatchHasArtifact(t *testing.T) {
-	mgr := fakeReviewer{out: review.RunOutcome{Status: "stable"}}
+	// Every write window's receipt path is projected, in write order, resolved against the run directory.
+	mgr := fakeReviewer{out: review.RunOutcome{Status: "stable", RunDir: "/runs/r1",
+		PatchArtifacts: []string{"patches/changes.patch", "patches/cycle-2/changes.patch"}}}
 	r := serve(t, mgr, `{"jsonrpc":"2.0","id":3,"method":"review","params":{"workspace":"/ws","mode":"patch"}}`)
 	res := result(t, r[0])
-	if _, ok := res["patchArtifact"]; !ok {
-		t.Errorf("patch result should reference a patch artifact: %v", res)
+	got, _ := res["patchArtifacts"].([]any)
+	want := []string{
+		filepath.Join("/runs/r1", "patches", "changes.patch"),
+		filepath.Join("/runs/r1", "patches", "cycle-2", "changes.patch"),
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("patchArtifacts = %v, want %v", res["patchArtifacts"], want)
+	}
+}
+
+func TestReviewPatchWithoutChangesNamesNoArtifact(t *testing.T) {
+	// A write run that changed nothing recorded no patch, so it names none.
+	mgr := fakeReviewer{out: review.RunOutcome{Status: "stable", RunDir: "/runs/r1"}}
+	r := serve(t, mgr, `{"jsonrpc":"2.0","id":3,"method":"review","params":{"workspace":"/ws","mode":"patch"}}`)
+	res := result(t, r[0])
+	if v, ok := res["patchArtifacts"]; ok {
+		t.Errorf("a run with no patch should name none, got %v", v)
 	}
 }
 
@@ -1170,7 +1241,8 @@ func TestContentLengthFramer_MalformedHeader(t *testing.T) {
 func TestNewlineFramer_PartialThenComplete(t *testing.T) {
 	// Two messages split oddly across the stream still read as two messages.
 	in := "{\"a\":1}\n{\"b\":2}\n"
-	f := NewFramer(FramingNewline, strings.NewReader(in), &bytes.Buffer{})
+	// One byte per read, so each message arrives in pieces.
+	f := NewFramer(FramingNewline, iotest.OneByteReader(strings.NewReader(in)), &bytes.Buffer{})
 	m1, err := f.ReadMessage()
 	if err != nil || string(m1) != `{"a":1}` {
 		t.Fatalf("msg1 = %q err=%v", m1, err)
@@ -1207,11 +1279,24 @@ func TestCancelInFlightReview(t *testing.T) {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// enteringReviewer signals when a review is in flight, then blocks until it is cancelled.
+type enteringReviewer struct {
+	noRemediation
+	entered chan struct{}
+}
+
+func (e *enteringReviewer) RunContext(ctx context.Context, r run.Request) (review.RunOutcome, error) {
+	close(e.entered)
+	<-ctx.Done()
+	return review.RunOutcome{Mode: r.Mode, RunDir: "/tmp/run-x"}, ctx.Err()
+}
+
 func TestServe_EOFWithBlockedReviewDoesNotHang(t *testing.T) {
 	// A real workspace and a launched adapter, so the review actually starts and blocks; a request
-	// refused before spend would never be in flight.
+	// refused before spend would never be in flight, and the test requires that it was.
 	ws := t.TempDir()
-	srv := &Server{Manager: fakeReviewer{block: true}, Adapters: harnessAdapters(t)}
+	rv := &enteringReviewer{entered: make(chan struct{})}
+	srv := &Server{Manager: rv, Adapters: harnessAdapters(t)}
 	line := withDefaultPanel(`{"jsonrpc":"2.0","id":1,"method":"review","params":{"workspace":` + strconv.Quote(ws) + `}}`)
 	done := make(chan error, 1)
 	go func() {
@@ -1222,20 +1307,61 @@ func TestServe_EOFWithBlockedReviewDoesNotHang(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve hung on EOF with a blocked in-flight review")
 	}
-}
-
-func TestContentLengthFramer_RejectsHugeLength(t *testing.T) {
-	f := NewFramer(FramingContentLength, strings.NewReader("Content-Length: 999999999\r\n\r\n"), &bytes.Buffer{})
-	if _, err := f.ReadMessage(); err == nil {
-		t.Error("an oversized Content-Length must be rejected before allocation")
+	select {
+	case <-rv.entered:
+	default:
+		t.Fatal("Serve returned without the review ever being in flight, so the test exercised no cancellation")
 	}
 }
 
+// bodyGuard serves a header, then fails the test if anything reads past it: a framer that honours its
+// length limit refuses before reading the body.
+type bodyGuard struct {
+	t      *testing.T
+	header *strings.Reader
+}
+
+func (g *bodyGuard) Read(p []byte) (int, error) {
+	if g.header.Len() > 0 {
+		return g.header.Read(p)
+	}
+	g.t.Error("the framer read the body of a message whose Content-Length exceeds the limit")
+	return 0, io.EOF
+}
+
+func TestContentLengthFramer_RejectsHugeLength(t *testing.T) {
+	in := &bodyGuard{t: t, header: strings.NewReader("Content-Length: 999999999\r\n\r\n")}
+	f := NewFramer(FramingContentLength, in, &bytes.Buffer{})
+	_, err := f.ReadMessage()
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("an oversized Content-Length must be refused by the limit before allocation, got %v", err)
+	}
+}
+
+// endlessReader never ends a line and never reaches EOF, so only a bounded header read can return.
+type endlessReader struct{}
+
+func (endlessReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'A'
+	}
+	return len(p), nil
+}
+
 func TestContentLengthFramer_RejectsHugeHeader(t *testing.T) {
-	huge := strings.Repeat("A", 100000) // > maxHeaderBytes, no newline
-	f := NewFramer(FramingContentLength, strings.NewReader(huge), &bytes.Buffer{})
-	if _, err := f.ReadMessage(); err == nil {
-		t.Error("an oversized header line must be rejected (no headers-phase OOM)")
+	f := NewFramer(FramingContentLength, endlessReader{}, &bytes.Buffer{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.ReadMessage()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "header line exceeds") {
+			t.Errorf("an oversized header line must be refused by the limit, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the header read is unbounded: an endless header line never returned")
 	}
 }
 

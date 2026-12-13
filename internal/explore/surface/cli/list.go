@@ -8,12 +8,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/manager"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/registry"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	corefake "github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	corefake "github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // This file implements `aimesh explore list`, which reports the configured adapters, the resolved roster,
@@ -28,6 +28,7 @@ type listAdapter struct {
 	Configured                 bool   `json:"configured"`
 	Path                       string `json:"path,omitempty"`
 	IsACP                      bool   `json:"isAcp"`
+	IsHTTP                     bool   `json:"isHttp,omitempty"`
 	IdentityEvidenceCapability string `json:"identityEvidenceCapability,omitempty"`
 	SpecOnly                   bool   `json:"specOnly,omitempty"`
 }
@@ -93,22 +94,22 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	cliflags.Style(fs, "aimesh explore list")
 	asJSON := fs.Bool("json", false, "emit a machine-readable projection (adapters + roster + profiles + modes) instead of a human summary")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(stderr, "exploremesh: %v\n", err)
+		fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
 		return int(fault.Internal)
 	}
 	r, _, _, err := resolveSource("", "")
 	if err != nil {
-		fmt.Fprintf(stderr, "exploremesh: %v\n", err)
+		fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
 		return codeOf(err)
 	}
 	mgr, err := manager.New(cwd, r)
 	if err != nil {
-		fmt.Fprintf(stderr, "exploremesh: %v\n", err)
+		fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
 		return codeOf(err)
 	}
 	view := buildListView(mgr)
@@ -117,7 +118,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(view); err != nil {
-			fmt.Fprintf(stderr, "exploremesh: %v\n", err)
+			fmt.Fprintf(stderr, "aimesh explore: %v\n", err)
 			return int(fault.Internal)
 		}
 		return int(fault.OK)
@@ -132,7 +133,7 @@ func buildListView(mgr *manager.Manager) listView {
 	for _, av := range mgr.AdapterViews() {
 		view.Adapters = append(view.Adapters, listAdapter{
 			Name: av.Name, DisplayName: av.DisplayName,
-			Configured: av.Configured, Path: av.Path, IsACP: av.IsACP,
+			Configured: av.Configured, Path: av.Path, IsACP: av.IsACP, IsHTTP: av.IsHTTP,
 			IdentityEvidenceCapability: av.ModelIdentity, SpecOnly: av.SpecOnly,
 		})
 	}
@@ -202,6 +203,8 @@ func printList(w io.Writer, view listView) {
 		switch {
 		case a.IsACP:
 			kind = "ACP"
+		case a.IsHTTP:
+			kind = "HTTP"
 		case a.Name == "fake":
 			kind = "fake"
 		}

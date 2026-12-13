@@ -6,9 +6,9 @@ import (
 	"maps"
 	"testing"
 
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	mcp "github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // The server passes the client's _meta trace context to the manager verbatim, and nothing when the
@@ -103,6 +103,7 @@ func modernTraceServer(t *testing.T) (*tracingReviewer, string, *modernRawClient
 	go func() { _ = s.Serve(sr, sw); close(done) }()
 	t.Cleanup(func() {
 		_ = cw.Close()
+		_ = cr.Close() // a disconnected client reads nothing more
 		<-done
 		_ = sw.Close()
 	})

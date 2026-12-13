@@ -1,5 +1,5 @@
 // Package mcp serves explorations over MCP (Model Context Protocol) as a local stdio server. The protocol
-// lives in meshcore/mcp; this package owns the tools, their schemas and the run registry.
+// lives in internal/mcp; this package owns the tools, their schemas and the run registry.
 //
 //   - A run-starting call waits up to `waitSeconds` for its result and otherwise returns
 //     `{runId, state: "running"}`; explore_run_status and explore_run_result finish the exchange. Client
@@ -20,16 +20,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 
 	"github.com/Tim-Butterfield/aimesh/internal/agentguide"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/capture"
@@ -99,11 +101,24 @@ type Server struct {
 }
 
 // Serve registers the tools and serves MCP over in and out until EOF. On return every in-flight run is
-// cancelled, so a disconnected client leaves no model CLIs running.
+// cancelled and waited for (see Close), so a disconnected client leaves no model CLIs running.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	s.build()
-	defer s.runs.cancelAll()
+	defer s.Close()
 	return s.core.Serve(in, out)
+}
+
+// shutdownWait bounds how long Close waits for cancelled runs to stop.
+const shutdownWait = 30 * time.Second
+
+// Close cancels every in-flight run and waits, up to a bound, for each to stop its model CLIs and write its
+// record. A composer that attached this server (see Attach) calls it when its transport closes. It reports
+// whether every run stopped in time.
+func (s *Server) Close() bool {
+	if s.runs == nil {
+		return true
+	}
+	return s.runs.cancelAll(shutdownWait)
 }
 
 // Core returns the underlying protocol server, building it if needed.
@@ -192,7 +207,7 @@ func (s *Server) registerTools() {
 	s.core.Register(proto.Tool{
 		Name:         "explore_list",
 		Title:        "Report the launched adapters and modes",
-		Description:  "Reports what this server can run: the adapters it was launched with and whether each can be started now, the available modes, and the admission limits in force. Read-only. Reports no binary paths, launch arguments or environment detail, and cannot change any configuration. Call this before composing a panel.",
+		Description:  "Reports what this server can run: the adapters it was launched with and whether each can be started now, the available modes, the run counters and the per-call bounds it enforces (panel size, wait time, argument size). Read-only. Reports no binary paths, launch arguments or environment detail, and cannot change any configuration. Call this before composing a panel.",
 		InputSchema:  raw(emptyInputSchema),
 		OutputSchema: raw(listOutputSchema),
 		Annotations:  readOnlyAnnotations("List configuration"),
@@ -263,13 +278,16 @@ type commonArgs struct {
 	// Canonicalization is a separate role, so it sits beside `panel` rather than inside it.
 	Canonicalizers []slot `json:"canonicalizers"`
 	WaitSeconds    *int   `json:"waitSeconds"`
-	// MaxParallel bounds how many explorers run at once; omitted, the whole panel runs in parallel.
+	// MaxParallel bounds how many explorers run at once; omitted or 0, the whole panel runs in parallel.
 	MaxParallel *int `json:"maxParallel"`
 	// DryRun returns the run's shape instead of running it, stopping before the first model call.
 	DryRun bool `json:"dryRun"`
 	// VerifyReadiness makes one bounded call per distinct agent before the run starts.
-	VerifyReadiness bool   `json:"verifyReadiness"`
-	IdempotencyKey  string `json:"idempotencyKey"`
+	VerifyReadiness bool `json:"verifyReadiness"`
+	// CallTimeoutSeconds is the limit for each single model call; omitted, the default.
+	CallTimeoutSeconds *int `json:"callTimeoutSeconds"`
+	// IdempotencyKey returns the existing run for a repeated key.
+	IdempotencyKey string `json:"idempotencyKey"`
 }
 
 // panelArg is the required `panel`: the explorers and the collator one call composes.
@@ -454,20 +472,35 @@ func (s *Server) exploreHandler(tool string, apply func(*exploreArgs, *schema.Ra
 				return nil, proto.InvalidParams("invalid params: waitSeconds must be between 1 and %d (got %d) — it is the INLINE budget, not the run's own timeout; a longer run is fetched with explore_run_result", MaxWaitSeconds, wait)
 			}
 		}
-		// An invalid maxParallel is refused rather than clamped.
+		// A negative maxParallel is refused rather than clamped; 0, like an omitted value, is the whole
+		// panel, as on the CLI and ACP.
 		maxParallel := 0
 		if args.MaxParallel != nil {
 			maxParallel = *args.MaxParallel
-			if maxParallel < 1 {
-				return nil, proto.InvalidParams("invalid params: maxParallel must be at least 1 (got %d) — omit it to run the whole panel in parallel", maxParallel)
+			if maxParallel < 0 {
+				return nil, proto.InvalidParams("invalid params: maxParallel must not be negative (got %d) — omit it, or pass 0, to run the whole panel in parallel", maxParallel)
 			}
 		}
-		return s.startRun(ctx, c, tool, task, pick, wait, maxParallel, args.DryRun, args.VerifyReadiness, strings.TrimSpace(args.IdempotencyKey))
+		callTimeout, cerr := calltimeout.CheckSeconds(args.CallTimeoutSeconds, s.turnBudget(), "callTimeoutSeconds")
+		if cerr != nil {
+			return nil, proto.InvalidParams("invalid params: %v", cerr)
+		}
+		opts := pipeline.Options{MaxParallel: maxParallel, DryRun: args.DryRun, VerifyReadiness: args.VerifyReadiness, CallTimeout: callTimeout}
+		return s.startRun(ctx, c, tool, task, pick, wait, opts, strings.TrimSpace(args.IdempotencyKey))
 	}
 }
 
+// turnBudget is the wall-clock budget for one run.
+func (s *Server) turnBudget() time.Duration {
+	if s.TurnTimeout > 0 {
+		return s.TurnTimeout
+	}
+	return defaultTurnTimeout
+}
+
 // startRun admits and launches one run, then waits up to wait seconds for it inline.
-func (s *Server) startRun(ctx context.Context, c *proto.Call, tool string, task schema.RawTask, pick panelPick, wait, maxParallel int, dryRun, verifyReadiness bool, key string) (*proto.CallToolResult, error) {
+func (s *Server) startRun(ctx context.Context, c *proto.Call, tool string, task schema.RawTask, pick panelPick, wait int, opts pipeline.Options, key string) (*proto.CallToolResult, error) {
+	dryRun := opts.DryRun
 	// A retry with the same idempotency key returns the original run instead of starting another.
 	if prior := s.runs.existing(key); prior != nil {
 		if taskHandOff(c, prior) {
@@ -475,13 +508,29 @@ func (s *Server) startRun(ctx context.Context, c *proto.Call, tool string, task 
 		}
 		return s.payloadFor(prior), nil
 	}
-	runID, auditRun := s.newRun()
+	// A dry run writes no run directory, so it is given an id without one.
+	runID, auditRun := s.newRun(!dryRun)
 	runCtx, cancel := context.WithCancel(context.Background())
-	rec, aerr := s.runs.admit(runID, tool, runview.EffectiveMode(task.Mode), key, cancel)
+	rec, prior, aerr := s.runs.admit(runID, tool, runview.EffectiveMode(task.Mode), key, cancel)
 	if aerr != nil {
 		cancel()
+		auditRun.Finish()
 		structured, text := refusalResult("", aerr)
 		return proto.ErrorResult(text, structured), nil
+	}
+	if prior != nil {
+		// A concurrent call with the same key was admitted first: this one returns that run, and the
+		// still-empty directory newRun created for it is removed.
+		cancel()
+		if auditRun != nil {
+			auditRun.Finish()
+			_ = os.Remove(filepath.Join(auditRun.Dir, "calls"))
+			_ = os.Remove(auditRun.Dir)
+		}
+		if taskHandOff(c, prior) {
+			return nil, nil
+		}
+		return s.payloadFor(prior), nil
 	}
 	// The panel echo lives on the record so status polls can report it while the run is in flight.
 	rec.attachPick(pick)
@@ -493,32 +542,35 @@ func (s *Server) startRun(ctx context.Context, c *proto.Call, tool string, task 
 	var sink atomic.Pointer[proto.Call]
 	sink.Store(c)
 	onEvent := func(ev audit.EventLine) {
+		// A message can embed a drop reason or an error, so it is path-redacted like the terminal result.
+		msg := runview.RedactPaths(ev.Message)
 		if live := sink.Load(); live != nil {
 			if f, ok := phaseFraction[ev.EventType]; ok {
-				live.Progress(f, 1, ev.Message)
+				live.Progress(f, 1, msg)
 			}
 		}
 		// Logging is best-effort; the run record and result carry every governance fact.
 		c.Log(logLevelFor(ev.Level), "exploremesh", map[string]any{
-			"runId": runID, "eventType": ev.EventType, "message": ev.Message,
+			"runId": runID, "eventType": ev.EventType, "message": msg,
 		})
 	}
 
 	go func() {
 		defer cancel()
-		budget := s.TurnTimeout
-		if budget <= 0 {
-			budget = defaultTurnTimeout
-		}
-		tctx, tcancel := context.WithTimeout(runCtx, budget)
+		defer auditRun.Finish()
+		tctx, tcancel := context.WithTimeout(runCtx, s.turnBudget())
 		defer tcancel()
-		out, rerr := s.Explorer.Run(tctx, pick.plan, task, pipeline.Options{MaxParallel: maxParallel, DryRun: dryRun, VerifyReadiness: verifyReadiness}, onEvent)
+		out, rerr := s.Explorer.Run(tctx, pick.plan, task, opts, onEvent)
 		// A dry run performs no exploration, so it writes no run record.
 		capturedID := ""
 		if !dryRun {
 			capturedID = s.dump(auditRun, pick.plan, task, out, rerr, trace)
 		}
-		cancelled := errors.Is(rerr, context.Canceled) || runCtx.Err() != nil
+		// The record is complete before the run is reported finished.
+		auditRun.Finish()
+		// A model fault (a proven identity mismatch or change, or a refused model) is kept over a
+		// cancellation that raced it, as the pipeline keeps it.
+		cancelled := fault.CodeOf(rerr) != fault.Model && (errors.Is(rerr, context.Canceled) || runCtx.Err() != nil)
 		switch {
 		case rerr != nil:
 			structured, text := haltResult(rec, pick, task, out, rerr, capturedID, cancelled)
@@ -564,10 +616,10 @@ func (s *Server) startRun(ctx context.Context, c *proto.Call, tool string, task 
 	}
 }
 
-// newRun creates a run id. With capture on, the id is the audit run directory's name, so the caller's
-// handle also names the on-disk record.
-func (s *Server) newRun() (string, *audit.Run) {
-	if !s.DisableCapture {
+// newRun creates a run id. With capture on and wanted, the id is the audit run directory's name, so the
+// caller's handle also names the on-disk record; otherwise no directory is created.
+func (s *Server) newRun(wantCapture bool) (string, *audit.Run) {
+	if wantCapture && !s.DisableCapture {
 		if run, err := audit.NewRun(capture.ArtifactDir(), "", time.Now()); err == nil {
 			return run.ID, run
 		} else if s.core != nil {
@@ -771,11 +823,13 @@ func (s *Server) runResultHandler(ctx context.Context, c *proto.Call) (*proto.Ca
 }
 
 func elapsed(rec *record) float64 {
-	end := rec.End
-	if state, _, _, _ := rec.snapshot(); state == StateRunning {
+	// Both reads take the record's lock; End is read after the state, so a finished state sees its End.
+	state, _, _, _ := rec.snapshot()
+	start, end := rec.timestamps()
+	if state == StateRunning {
 		end = time.Now()
 	}
-	return end.Sub(rec.Start).Seconds()
+	return end.Sub(start).Seconds()
 }
 
 // --- progress + logging mapping ---
@@ -836,7 +890,7 @@ func renderList(payload map[string]any) string {
 	}
 	modes, _ := payload["modes"].([]string)
 	fmt.Fprintf(&b, "Modes: %s\n", strings.Join(modes, ", "))
-	b.WriteString("Full detail, including the admission limits, is in structuredContent.")
+	b.WriteString("Full detail, including the run counters and per-call bounds, is in structuredContent.")
 	return b.String()
 }
 

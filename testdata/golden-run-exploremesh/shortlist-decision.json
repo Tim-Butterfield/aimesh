@@ -3,15 +3,18 @@
     "inputs": {
       "rulesVersion": "exploremesh-governance-rules@v1",
       "method": "host-positional-ballot@v1",
-      "universeRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+      "universeRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
       "presentation": {
         "order": [
+          "canon-3",
           "canon-1",
+          "canon-2",
           "canon-0"
         ],
-        "seed": "4db0b29b456ab564716019ce194a06fc0592ee22fd86257bfb7d4e5bd2dc9033",
+        "seed": "589ca9063a7be67c6f07f0a180f18bca4bbf13aceeb8f1583232c6a361dd24b6",
         "ruleVersion": "host-confirmation-rule@v1"
       },
+      "optionsHash": "22297502ab5a1b077467ae804cdd60b62f5e658d065130e9534a2319cb2c4895",
       "criteria": [
         {
           "name": "cost",
@@ -29,13 +32,13 @@
           "aggregationMethod": "ballot"
         }
       ],
-      "shortlistSize": 1,
+      "shortlistSize": 2,
       "quorum": 2,
       "tieRule": "withhold_no_winner",
       "missingResponse": "exclude_from_respondents",
       "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf"
     },
-    "inputsHash": "33dc2cf5b7ec9c16b787772ed6dfb3199875bb33536e1077ce486caa8df0b8c0"
+    "inputsHash": "8ebdeec8ab67114968d4a86a87388c07726d8cdd38f44967bc386772883aed97"
   },
   "ballots": [
     {
@@ -46,10 +49,13 @@
       },
       "envelopeRef": "r2:envelope#0",
       "ranking": [
+        "canon-3",
         "canon-1",
+        "canon-2",
         "canon-0"
       ],
       "approved": [
+        "canon-3",
         "canon-1"
       ]
     },
@@ -61,11 +67,14 @@
       },
       "envelopeRef": "r2:envelope#1",
       "ranking": [
+        "canon-0",
+        "canon-3",
         "canon-1",
-        "canon-0"
+        "canon-2"
       ],
       "approved": [
-        "canon-1"
+        "canon-0",
+        "canon-3"
       ]
     },
     {
@@ -76,10 +85,13 @@
       },
       "envelopeRef": "r2:envelope#2",
       "ranking": [
+        "canon-3",
         "canon-1",
+        "canon-2",
         "canon-0"
       ],
       "approved": [
+        "canon-3",
         "canon-1"
       ]
     }
@@ -87,10 +99,64 @@
   "entries": [
     {
       "rank": 1,
+      "canonicalId": "canon-3",
+      "name": "candidate-C",
+      "score": 11,
+      "approvals": 3,
+      "support": 3,
+      "voters": [
+        {
+          "adapter": "fake",
+          "model": "fake-a",
+          "effort": "high"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-b",
+          "effort": "medium"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-c",
+          "effort": "low"
+        }
+      ],
+      "tied": false,
+      "shortlisted": true,
+      "claim": {
+        "query": "ballot-over-confirmed-universe@v1",
+        "subject": "canon-3",
+        "subjectLabel": "candidate-C",
+        "value": 3,
+        "kOfPanel": {
+          "k": 3,
+          "m": 3,
+          "basis": "panel"
+        },
+        "kOfRespondents": {
+          "k": 3,
+          "m": 3,
+          "basis": "respondents"
+        },
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+        "rulesVersion": "exploremesh-governance-rules@v1",
+        "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+        "baselineRoundId": "round-2",
+        "contributingSourceIds": [
+          "r2:envelope#0",
+          "r2:envelope#1",
+          "r2:envelope#2"
+        ],
+        "label": "ranked"
+      }
+    },
+    {
+      "rank": 2,
       "canonicalId": "canon-1",
       "name": "SQLite",
-      "score": 6,
-      "approvals": 3,
+      "score": 8,
+      "approvals": 2,
       "support": 3,
       "voters": [
         {
@@ -126,8 +192,8 @@
           "m": 3,
           "basis": "respondents"
         },
-        "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-        "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+        "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+        "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
         "rulesVersion": "exploremesh-governance-rules@v1",
         "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
         "baselineRoundId": "round-2",
@@ -140,10 +206,38 @@
       }
     },
     {
-      "rank": 2,
+      "rank": 3,
       "canonicalId": "canon-0",
       "name": "Postgres",
-      "score": 3,
+      "score": 6,
+      "approvals": 1,
+      "support": 3,
+      "voters": [
+        {
+          "adapter": "fake",
+          "model": "fake-a",
+          "effort": "high"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-b",
+          "effort": "medium"
+        },
+        {
+          "adapter": "fake",
+          "model": "fake-c",
+          "effort": "low"
+        }
+      ],
+      "tied": false,
+      "shortlisted": false,
+      "reason": "ranked 3 (score 6, placed by 3 ballot(s), 1 approval(s)) — below the frozen shortlist cut at rank 2"
+    },
+    {
+      "rank": 4,
+      "canonicalId": "canon-2",
+      "name": "MySQL",
+      "score": 5,
       "approvals": 0,
       "support": 3,
       "voters": [
@@ -165,11 +259,17 @@
       ],
       "tied": false,
       "shortlisted": false,
-      "reason": "ranked 2 (score 3, placed by 3 ballot(s), 0 approval(s)) — below the frozen shortlist cut at rank 1"
+      "reason": "ranked 4 (score 5, placed by 3 ballot(s), 0 approval(s)) — below the frozen shortlist cut at rank 2"
     }
   ],
   "cast": 3,
+  "participation": {
+    "dispatched": 3,
+    "eligible": 3,
+    "technicalAbsence": 0,
+    "deliberateAbstention": 0
+  },
   "quorumMet": true,
-  "ruleVersion": "host-ballot-tally@v1",
-  "rendering": "3 ballot(s) cast by 3 panel member(s) (3 respondents) over 2 confirmed candidate(s) at partition ba09510bfaa1, under decision inputs frozen as 33dc2cf5b7ec [host-ballot-tally@v1]. This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` (which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is)."
+  "ruleVersion": "host-ballot-tally@v2",
+  "rendering": "3 ballot(s) cast by 3 panel member(s) (3 respondents) over 4 confirmed candidate(s) at partition 37b1e22126f8, under decision inputs frozen as 8ebdeec8ab67 [host-ballot-tally@v2]. This is an INFORMED PREFERENCE UNDER SHARED FRAMING tallied by the host — it is NOT consensus, and it is NOT `emergent` (which is host-counted blind round-1 salience: how many members independently NAMED a candidate, not how good it is)."
 }

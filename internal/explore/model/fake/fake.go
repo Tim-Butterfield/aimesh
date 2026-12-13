@@ -1,4 +1,4 @@
-// Package fake provides a deterministic in-process model.Adapter for tests and demos. It returns
+// Package fake provides a deterministic in-process modelcall.Adapter for tests and demos. It returns
 // explore-shaped output for every phase, varied per explorer so a panel disagrees, and Scenario values
 // select failure and identity cases.
 package fake
@@ -10,9 +10,9 @@ import (
 	"maps"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/core"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/modelcall"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
@@ -67,26 +67,27 @@ func (a *Adapter) Available() (bool, string) {
 	return true, "fake exploremesh adapter (" + a.name + ")"
 }
 
-// Evidence returns the fake's identity-evidence ceiling. Without it the pipeline would cap fake identities
-// at `none`.
-func (a *Adapter) Evidence() core.IdentityEvidence { return core.EvidenceInvocationTag }
-
-func (a *Adapter) Invoke(_ context.Context, c model.Call) (model.Result, error) {
+// Invoke returns the scenario's output for the call's phase, judged through modelcall.Finish: proving
+// evidence that the requested model served it (IdentityMismatch: that "fake-wrong-model-9" did, a proven
+// mismatch), a self-report (SelfReported) or no evidence (UnknownIdentity).
+func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	if a.scenario == InvokeError {
-		return model.Result{}, fault.New(fault.Internal, "fake: simulated invoke error")
+		return modelcall.Result{}, fault.New(fault.Internal, "fake: simulated invoke error")
 	}
-	actual, ev := c.Model, core.EvidenceInvocationTag
+	a = a.as(c.Model)
+	obs := modelcall.Observation{Evidence: modelcall.EvidenceProving, Source: "fake",
+		Candidates: []modelcall.Candidate{{Model: c.Model}}}
 	switch a.scenario {
 	case IdentityMismatch:
-		actual = "fake-wrong-model-9"
+		obs.Candidates = []modelcall.Candidate{{Model: "fake-wrong-model-9"}}
 	case SelfReported:
-		ev = core.EvidenceSelfReport
+		obs.Evidence = modelcall.EvidenceSelfReport
 	case UnknownIdentity:
-		actual = ""
+		obs = modelcall.Observation{}
 	}
-	res := model.Result{ExitCode: 0, ActualModel: actual, Evidence: ev}
+	var res modelcall.Result
 	// The fake recognizes each mode by a phrase in the mode's prompt.
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case schema.PhaseFormulate:
 		res.Stdout = a.formulate()
 	case schema.PhaseExplore, schema.PhaseBallot:
@@ -101,9 +102,9 @@ func (a *Adapter) Invoke(_ context.Context, c model.Call) (model.Result, error) 
 		case isMediatedRoundPrompt(c.Prompt):
 			res.Stdout = a.exploreMediated(c.Prompt)
 		case isComparePrompt(c.Prompt):
-			res.Stdout = a.exploreCompare(c.Prompt, c.Model)
+			res.Stdout = a.exploreCompare(c.Prompt)
 		case isForecastPrompt(c.Prompt):
-			res.Stdout = a.exploreForecast(c.Model)
+			res.Stdout = a.exploreForecast()
 		case isFindingsPrompt(c.Prompt):
 			res.Stdout = a.exploreFindings()
 		case isShortlistPrompt(c.Prompt):
@@ -134,7 +135,7 @@ func (a *Adapter) Invoke(_ context.Context, c model.Call) (model.Result, error) 
 		// Includes the pre-flight probe, whose body is not parsed.
 		res.Stdout = []byte("{}")
 	}
-	return res, nil
+	return modelcall.Finish(c, res, obs)
 }
 
 // isSynthesizePrompt reports whether prompt is the Synthesize explorer prompt.
@@ -406,17 +407,19 @@ func isForecastCollatorPrompt(prompt string) bool {
 	return strings.Contains(prompt, "host-pooled forecast:")
 }
 
-// fixedSpaceTag returns the persona for a fixed-space call: the `-a`, `-b` or `-c` suffix of the requested
-// model, else the adapter's tag. The CLI shares one fake instance across a panel, so the per-call model is
-// what lets its members disagree.
-func (a *Adapter) fixedSpaceTag(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	for _, t := range []string{"a", "b", "c"} {
-		if strings.HasSuffix(m, "-"+t) {
-			return strings.ToUpper(t)
+// as returns the adapter answering as the persona of the requested model: a one-letter `-<x>` suffix
+// (`fake-a`, `fake-b`) names persona X, and any other model keeps the adapter's tag. A panel resolves
+// one fake per adapter name, so the per-call model is what lets members of one adapter disagree.
+func (a *Adapter) as(model string) *Adapter {
+	m := strings.TrimSpace(model)
+	if i := strings.LastIndexByte(m, '-'); i >= 0 && len(m)-i == 2 {
+		if r := m[i+1]; (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			cp := *a
+			cp.tag = strings.ToUpper(m[i+1:])
+			return &cp
 		}
 	}
-	return a.tag
+	return a
 }
 
 // declaredCriterion is one entry of the criteria block in the Compare prompt.
@@ -463,8 +466,8 @@ func compareScore(tag string, optionIdx, criterionIdx int) float64 {
 
 // exploreCompare returns a Compare response covering every declared cell. The last option fails every
 // filter. Under CompareSparse the last option is skipped and reported as missing evidence.
-func (a *Adapter) exploreCompare(prompt, model string) []byte {
-	tag := a.fixedSpaceTag(model)
+func (a *Adapter) exploreCompare(prompt string) []byte {
+	tag := a.tag
 	options, criteria := compareDeclaration(prompt)
 	evaluations := make([]any, 0)
 	evaluated := make([]any, 0, len(options))
@@ -504,11 +507,11 @@ func (a *Adapter) exploreCompare(prompt, model string) []byte {
 
 // exploreForecast returns a Forecast response. Tags A and B give close estimates and any other tag gives a
 // far outlier with its reasoning. Under ForecastNonNumeric the estimate is text.
-func (a *Adapter) exploreForecast(model string) []byte {
+func (a *Adapter) exploreForecast() []byte {
 	if a.scenario == ForecastNonNumeric {
 		return []byte(`{"estimate":"about one hundred","low":"ninety","high":"one hundred and twenty","reasoning":"a narrative estimate, deliberately not machine-readable"}`)
 	}
-	tag := a.fixedSpaceTag(model)
+	tag := a.tag
 	est, low, high, why := 100.0, 90.0, 120.0, "steady extrapolation of the current trend"
 	switch tag {
 	case "A":
@@ -641,9 +644,9 @@ type confirmEntityWire struct {
 // against the first entity with nominations from two explorers.
 func (a *Adapter) confirm(prompt string) []byte {
 	target := ""
-	if _, after, ok := strings.Cut(prompt, "provisional entities:\n"); a.scenario == ChallengeWrongMerge && ok {
+	if a.scenario == ChallengeWrongMerge {
 		var ents []confirmEntityWire
-		_ = json.Unmarshal([]byte(after), &ents)
+		decodeAfter(prompt, "provisional entities:\n", &ents)
 		for _, e := range ents {
 			sources := map[schema.ExplorerIdentity]bool{}
 			for _, m := range e.Members {
@@ -676,11 +679,8 @@ type canonicalizeNominationWire struct {
 
 // canonicalize clusters the prompt's nominations by exact raw text, in first-seen order.
 func (a *Adapter) canonicalize(prompt string) []byte {
-	const marker = "nominations:\n"
 	var noms []canonicalizeNominationWire
-	if _, after, ok := strings.Cut(prompt, marker); ok {
-		_ = json.Unmarshal([]byte(after), &noms)
-	}
+	decodeAfter(prompt, "nominations:\n", &noms)
 	order := []string{}
 	byRaw := map[string][]int{}
 	for _, n := range noms {

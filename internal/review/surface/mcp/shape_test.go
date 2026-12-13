@@ -1,6 +1,7 @@
 package mcp_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
@@ -59,6 +60,14 @@ func TestDryRun_TheShapeReachesTheWire(t *testing.T) {
 	row, _ := eg[0].(map[string]any)
 	if row["local"] != true || row["known"] != true {
 		t.Errorf("egress row = %v, want the local/known flags a consumer branches on", row)
+	}
+	// Some clients show only the text, and no model was contacted, so it must read as a plan and claim no
+	// identity verdict.
+	if strings.Contains(res.text, "Review complete") || strings.Contains(res.text, "every lane verified") {
+		t.Errorf("the dry run's text reads as a performed review: %q", res.text)
+	}
+	if !strings.Contains(res.text, "Dry run") {
+		t.Errorf("the dry run's text does not say it is a dry run: %q", res.text)
 	}
 }
 

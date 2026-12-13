@@ -3,19 +3,23 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/adjudication"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // matrixFake is a deterministic in-process stand-in for ANY adapter name. It returns
@@ -28,21 +32,21 @@ type matrixFake struct{ name string }
 
 func (f matrixFake) Name() string              { return f.name }
 func (f matrixFake) Available() (bool, string) { return true, "matrix fake (test)" }
-func (f matrixFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	if c.Phase == string(review.PhaseAdjudicate) {
+func (f matrixFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if calllabel.Phase(ctx) == string(review.PhaseAdjudicate) {
 		js := `{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"reported_valid","reasoning":"matrix host ok"}]}`
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
 	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"M1","kind":"fail","severity":"high","title":"matrix finding","file":"main.go","location":"1","source":"reviewer"}]}`,
-		string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+		calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 }
 
-// matrixWantActual is the model the matrixFake echoes back for adapter `name` — "mm",
-// except devin-cli whose display name renders to the name-bound slug.
+// matrixWantActual is the model the matrixFake echoes back for adapter `name` — "mm", except
+// devin-cli, whose lane carries the Devin display name (the real adapter renders it into the slug).
 func matrixWantActual(name string) string {
 	if name == "devin-cli" {
-		return "claude-opus-4-8-medium"
+		return "Claude Opus 4.8"
 	}
 	return "mm"
 }
@@ -82,7 +86,7 @@ func matrixManager(t *testing.T, role review.Role, name string) *Manager {
 		lanes["verifier"] = config.Lane{Execution: "adapter", Adapter: name, Model: "matrix-model"}
 	}
 	cfg.Profiles["matrix"] = config.Profile{Description: "matrix", AdapterPreference: []string{name, "fake"}, Lanes: lanes}
-	adapters := map[string]model.Adapter{"fake": fake.New(fake.Valid)}
+	adapters := map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}
 	if name != "fake" {
 		adapters[name] = matrixFake{name: name}
 	}
@@ -108,142 +112,57 @@ func syntheticAdjManager(t *testing.T, reviewerScenario fake.Scenario) *Manager 
 	}
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(reviewerScenario), "host-cli": matrixFake{name: "host-cli"}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(reviewerScenario), "host-cli": matrixFake{name: "host-cli"}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 }
 
-// TestValidateHostAdjudication_SyntheticProbeOnZeroFindings: with ValidateHostAdjudication + zero
-// reviewer findings, the manager runs a synthetic host adjudication so the configured real host lane is
-// exercised — a real author_remediator call-status (phase validate_adjudicate) is written, identity is
-// projected from the call, and the synthetic finding never pollutes the real review outcome.
-func TestValidateHostAdjudication_SyntheticProbeOnZeroFindings(t *testing.T) {
-	m := syntheticAdjManager(t, fake.Empty) // reviewer approves → zero findings
+// rejectThenBreakHost adjudicates every finding invalid on its first call and answers every later call
+// (the final self-critique) with output that never parses.
+type rejectThenBreakHost struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (h *rejectThenBreakHost) Name() string { return "host-cli" }
+func (h *rejectThenBreakHost) Available() (bool, string) {
+	return true, "reject-then-break host (test)"
+}
+func (h *rejectThenBreakHost) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	h.mu.Lock()
+	h.calls++
+	n := h.calls
+	h.mu.Unlock()
+	if n > 1 {
+		return judged(c, modelcall.Result{Stdout: []byte("not json")}, review.EvidenceEnvelope, c.Model)
+	}
+	var adjs []string
+	for _, m := range findingIDRe.FindAllStringSubmatch(c.Prompt, -1) {
+		adjs = append(adjs, fmt.Sprintf(`{"findingId":%q,"validity":"invalid","decisionState":"invalid","reasoning":"rejected"}`, m[1]))
+	}
+	js := `{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[` + strings.Join(adjs, ",") + `]}`
+	return judged(c, modelcall.Result{Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
+}
+
+// TestSelfCritiqueHalt_KeepsTheCompletedReview: a halt in the final self-critique still returns the
+// findings and decisions the completed cycle adjudicated, though nothing was committed.
+func TestSelfCritiqueHalt_KeepsTheCompletedReview(t *testing.T) {
+	m := syntheticAdjManager(t, fake.Valid)
+	host := &rejectThenBreakHost{}
+	m.Adapters["host-cli"] = host
 	ws, _ := makeWorkspace(t)
-	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "acp", Profile: "synth", ValidateHostAdjudication: true})
-	if err != nil {
-		t.Fatalf("run: %v", err)
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "synth"})
+	if fault.CodeOf(err) != fault.Internal || fault.ReasonOf(err) != "host_adjudication_unparseable" {
+		t.Fatalf("want the self-critique's Class G halt, got %v", err)
 	}
-	cs := readCallStatus(t, out.RunDir, "c-0001-hostvalidate")
-	if cs.Role != review.RoleAuthorRemediator || cs.Phase != review.PhaseValidateAdjudicate {
-		t.Errorf("synthetic host call-status = role %q phase %q, want author_remediator/validate_adjudicate", cs.Role, cs.Phase)
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-final-selfcritique", "prompt.md"))
+	if len(out.Findings) == 0 || len(out.Decisions) != len(out.Findings) {
+		t.Fatalf("the halted outcome must carry the completed review: findings=%d decisions=%d", len(out.Findings), len(out.Decisions))
 	}
-	if cs.VerificationStatus != "verified" {
-		t.Errorf("host identity should be verified (invocation_tag match), got %q", cs.VerificationStatus)
-	}
-	if len(out.Findings) != 0 {
-		t.Errorf("no-pollution: the synthetic finding must never appear in outcome.Findings, got %+v", out.Findings)
-	}
-	for _, artifact := range []string{"review-summary.md", "decisions/host-adjudication.json"} {
-		if b, _ := os.ReadFile(filepath.Join(out.RunDir, artifact)); strings.Contains(string(b), "readiness probe") {
-			t.Errorf("no-pollution: the synthetic finding must not appear in %s", artifact)
+	for i, d := range out.Decisions {
+		if d.Valid || d.State != review.StateInvalid {
+			t.Errorf("decision %d = %+v, want the host's invalid verdict", i, d)
 		}
-	}
-}
-
-// failHostFake is a NON-fake host adapter whose adjudication call exits non-zero (Class A) — to prove a
-// failing synthetic probe fails ACP validation.
-type failHostFake struct{}
-
-func (failHostFake) Name() string              { return "failhost" }
-func (failHostFake) Available() (bool, string) { return true, "fail host (test)" }
-func (failHostFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	return model.Result{ExitCode: 1, Stderr: []byte("failhost: simulated host adjudication failure")}, nil
-}
-
-// TestValidateHostAdjudication_SyntheticFailureFailsValidation: a failing synthetic host adjudication
-// (host adapter exits non-zero) marks the host lane failed and fails the ACP validation.
-func TestValidateHostAdjudication_SyntheticFailureFailsValidation(t *testing.T) {
-	m := syntheticAdjManager(t, fake.Empty)
-	m.Adapters["host-cli"] = failHostFake{} // the configured host FAILS its synthetic adjudication
-	ws, _ := makeWorkspace(t)
-	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "acp", Profile: "synth", ValidateHostAdjudication: true})
-	if err == nil {
-		t.Fatal("a failing synthetic host adjudication must fail ACP validation")
-	}
-	if out.Failure == nil || out.Failure.Role != string(review.RoleAuthorRemediator) {
-		t.Errorf("the failure must be attributed to the author_remediator host lane, got %+v", out.Failure)
-	}
-	cs := readCallStatus(t, out.RunDir, "c-0001-hostvalidate")
-	if cs.Phase != review.PhaseValidateAdjudicate || cs.ExitCode != 1 {
-		t.Errorf("failed synthetic host call-status = phase %q exit %d, want validate_adjudicate/1", cs.Phase, cs.ExitCode)
-	}
-}
-
-// TestValidateHostAdjudication_NaturalCrossCheckSuppresses: a natural adjudication of CROSS_CHECK
-// findings (reviewer had none) also exercises the host lane, so no synthetic probe runs.
-func TestValidateHostAdjudication_NaturalCrossCheckSuppresses(t *testing.T) {
-	m := syntheticAdjManager(t, fake.Empty) // reviewer yields no findings
-	// Add a cross_check lane on the non-fake host adapter so it produces findings → natural adjudication.
-	p := m.Cfg.Profiles["synth"]
-	p.Lanes["cross_check"] = config.Lane{Execution: "adapter", Adapter: "host-cli", Model: "host-model"}
-	m.Cfg.Profiles["synth"] = p
-	ws, _ := makeWorkspace(t)
-	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "acp", Profile: "synth", ValidateHostAdjudication: true})
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if _, serr := os.Stat(filepath.Join(out.RunDir, "calls", "c-0001-hostvalidate", "call-status.json")); serr == nil {
-		t.Error("no synthetic probe may run when a natural cross_check adjudication already exercised the host")
-	}
-	if cs := readCallStatus(t, out.RunDir, "c-0001-cc-host"); cs.Phase != review.PhaseAdjudicate {
-		t.Errorf("the natural cross_check host adjudication phase = %q, want semantic_adjudicate", cs.Phase)
-	}
-}
-
-// TestValidateHostAdjudication_NaturalSuppressesSynthetic: when the reviewer produces findings, a
-// NATURAL host adjudication exercises the lane, so no synthetic probe runs (no double call).
-func TestValidateHostAdjudication_NaturalSuppressesSynthetic(t *testing.T) {
-	m := syntheticAdjManager(t, fake.Valid) // reviewer emits a finding → natural host adjudication
-	ws, _ := makeWorkspace(t)
-	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "acp", Profile: "synth", ValidateHostAdjudication: true})
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if _, serr := os.Stat(filepath.Join(out.RunDir, "calls", "c-0001-hostvalidate", "call-status.json")); serr == nil {
-		t.Error("no synthetic probe may run when a natural host adjudication already exercised the lane")
-	}
-	if cs := readCallStatus(t, out.RunDir, "c-0001-host"); cs.Phase != review.PhaseAdjudicate {
-		t.Errorf("the natural host adjudication call phase = %q, want semantic_adjudicate", cs.Phase)
-	}
-}
-
-// TestValidateHostAdjudication_OffByDefault: without the flag, no synthetic probe runs (normal CLI).
-func TestValidateHostAdjudication_OffByDefault(t *testing.T) {
-	m := syntheticAdjManager(t, fake.Empty)
-	ws, _ := makeWorkspace(t)
-	out, err := m.RunContext(context.Background(), Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "synth"})
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if _, serr := os.Stat(filepath.Join(out.RunDir, "calls", "c-0001-hostvalidate", "call-status.json")); serr == nil {
-		t.Error("the synthetic probe must NOT run when ValidateHostAdjudication is false")
-	}
-}
-
-// TestHostAdjudicationOccurred_IgnoresSelfReview: a host SELF-REVIEW call-status (semantic_author_review)
-// is NOT adjudication readiness, so it must not suppress the synthetic probe; a semantic_adjudicate one does.
-func TestHostAdjudicationOccurred_IgnoresSelfReview(t *testing.T) {
-	m := &Manager{}
-	dir := t.TempDir()
-	write := func(callID string, phase review.Phase) {
-		cs := review.CallStatus{SchemaVersion: 1, CallID: callID, Role: review.RoleAuthorRemediator, Phase: phase}
-		b, _ := json.Marshal(cs)
-		cd := filepath.Join(dir, "calls", callID)
-		if err := os.MkdirAll(cd, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(cd, "call-status.json"), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("c-sr", review.PhaseAuthorReview)
-	if m.hostAdjudicationOccurred(dir) {
-		t.Error("a semantic_author_review host call must NOT count as adjudication readiness")
-	}
-	write("c-adj", review.PhaseAdjudicate)
-	if !m.hostAdjudicationOccurred(dir) {
-		t.Error("a semantic_adjudicate host call must count as adjudication readiness")
 	}
 }
 
@@ -272,9 +191,9 @@ type selfReportFake struct{}
 
 func (selfReportFake) Name() string              { return "selfreport" }
 func (selfReportFake) Available() (bool, string) { return true, "self-report fake" }
-func (selfReportFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceSelfReport, Stdout: []byte(js)}, nil
+func (selfReportFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceSelfReport, c.Model)
 }
 
 func TestIdentity_SelfReportedProceedsAndIsRecorded(t *testing.T) {
@@ -287,7 +206,7 @@ func TestIdentity_SelfReportedProceedsAndIsRecorded(t *testing.T) {
 	}}
 	m := &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid), "selfreport": selfReportFake{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "selfreport": selfReportFake{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 	ws, _ := makeWorkspace(t)
@@ -304,17 +223,26 @@ func TestIdentity_SelfReportedProceedsAndIsRecorded(t *testing.T) {
 	}
 }
 
-// TestWantsSelfReport proves the prompt gating: ONLY a self_report-ceiling adapter is asked for the
-// inline identity wrapper — strong-evidence adapters and adapters that declare no ceiling are not.
+// namedFake is an adapter that is nothing but its registry name.
+type namedFake string
+
+func (n namedFake) Name() string              { return string(n) }
+func (n namedFake) Available() (bool, string) { return true, "" }
+func (n namedFake) Invoke(context.Context, modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{}, nil
+}
+
+// TestWantsSelfReport proves the prompt gating: ONLY an adapter whose built-in recipe's evidence is a
+// self-report is asked for the inline identity wrapper — proving-evidence recipes, recipes with no
+// evidence and adapters that are not built-in recipes are not.
 func TestWantsSelfReport(t *testing.T) {
-	if !wantsSelfReport(selfReportFake{}) {
-		t.Error("a self_report-ceiling adapter must receive the identity wrapper prompt")
-	}
-	if wantsSelfReport(envelopeFake{}) {
-		t.Error("a strong-evidence (envelope) adapter must NOT receive the wrapper prompt")
-	}
-	if wantsSelfReport(unknownIdentityFake{}) {
-		t.Error("an adapter with no declared Evidence() ceiling must NOT receive the wrapper prompt")
+	for name, want := range map[string]bool{
+		"agy-cli": true, "devin-cli": true,
+		"claude-code": false, "codex-cli": false, "ollama": false, "selfreport": false, "fake": false,
+	} {
+		if got := wantsSelfReport(namedFake(name)); got != want {
+			t.Errorf("wantsSelfReport(%s) = %v, want %v", name, got, want)
+		}
 	}
 }
 
@@ -324,11 +252,8 @@ type selfReportMalformedFake struct{}
 
 func (selfReportMalformedFake) Name() string              { return "selfreport" }
 func (selfReportMalformedFake) Available() (bool, string) { return true, "self-report malformed fake" }
-func (selfReportMalformedFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceSelfReport
-}
-func (selfReportMalformedFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceSelfReport, Payload: []byte("this is not a valid result object")}, nil
+func (selfReportMalformedFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	return judged(c, modelcall.Result{ExitCode: 0, Payload: []byte("this is not a valid result object")}, review.EvidenceSelfReport, c.Model)
 }
 
 // TestIdentity_SelfReportDoesNotRescueMalformedResult proves a self-report (even a matching one) does
@@ -342,15 +267,26 @@ func TestIdentity_SelfReportDoesNotRescueMalformedResult(t *testing.T) {
 		"author_remediator": {Execution: "host", Adapter: "fake", Model: "fake-model"},
 		"reviewer":          {Execution: "adapter", Adapter: "selfreport", Model: "sr-model"},
 	}}
-	m := &Manager{Cfg: cfg, Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid), "selfreport": selfReportMalformedFake{}}, ArtifactDir: t.TempDir(), TempBase: t.TempDir()}
+	m := &Manager{Cfg: cfg, Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "selfreport": selfReportMalformedFake{}}, ArtifactDir: t.TempDir(), TempBase: t.TempDir()}
 	ws, _ := makeWorkspace(t)
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "sr"})
-	if err == nil {
-		t.Fatal("a malformed result must halt even with a valid self-report present")
-	}
+	assertClassGAfterRetry(t, out, err)
 	if len(out.IdentityCaveats) != 0 {
 		t.Errorf("no caveat may be committed when the result never parses: %+v", out.IdentityCaveats)
 	}
+}
+
+// assertClassGAfterRetry checks that a run halted Class G on an unparseable reviewer result after the
+// corrective retry ran, rather than on any other halt.
+func assertClassGAfterRetry(t *testing.T, out review.RunOutcome, err error) {
+	t.Helper()
+	if fault.CodeOf(err) != fault.Internal || fault.ReasonOf(err) != "reviewer_result_unparseable" {
+		t.Fatalf("want a Class G reviewer_result_unparseable halt, got code=%d err=%v", fault.CodeOf(err), err)
+	}
+	if out.Halt == nil || *out.Halt != "G" {
+		t.Fatalf("halt class = %v, want G", out.Halt)
+	}
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "retry-1", "prompt.md"))
 }
 
 // unknownIdentityFake runs fine and returns schema-valid output but reports NO model (EvidenceNone) —
@@ -359,9 +295,9 @@ type unknownIdentityFake struct{}
 
 func (unknownIdentityFake) Name() string              { return "unknownid" }
 func (unknownIdentityFake) Available() (bool, string) { return true, "unknown-identity fake" }
-func (unknownIdentityFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceNone, Stdout: []byte(js)}, nil
+func (unknownIdentityFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceNone, "")
 }
 
 // mismatchFake returns schema-valid output but reports a DIFFERENT model than requested — a proven
@@ -370,9 +306,19 @@ type mismatchFake struct{}
 
 func (mismatchFake) Name() string              { return "mismatchid" }
 func (mismatchFake) Available() (bool, string) { return true, "mismatch fake" }
-func (mismatchFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: "totally-different-model", Evidence: review.EvidenceEnvelope, Stdout: []byte(js)}, nil
+func (mismatchFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, "totally-different-model")
+}
+
+// mutatingMismatchFake is mismatchFake that also changes the copy it runs in.
+type mutatingMismatchFake struct{ mismatchFake }
+
+func (f mutatingMismatchFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if err := os.WriteFile(filepath.Join(c.WorkDir, "planted.go"), []byte("package x\n"), 0o644); err != nil {
+		return modelcall.Result{}, err
+	}
+	return f.mismatchFake.Invoke(ctx, c)
 }
 
 // unknownThenValidFake returns unknown identity + MALFORMED output on attempt 1, then unknown identity
@@ -382,13 +328,13 @@ type unknownThenValidFake struct{ n int }
 
 func (f *unknownThenValidFake) Name() string              { return "unknownid" }
 func (f *unknownThenValidFake) Available() (bool, string) { return true, "unknown-then-valid fake" }
-func (f *unknownThenValidFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (f *unknownThenValidFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	f.n++
 	if f.n == 1 {
-		return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceNone, Stdout: []byte("not json at all")}, nil
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte("not json at all")}, review.EvidenceNone, "")
 	}
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceNone, Stdout: []byte(js)}, nil
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceNone, "")
 }
 
 // unknownAlwaysMalformedFake returns unknown identity + malformed output on EVERY attempt → the review
@@ -397,18 +343,9 @@ type unknownAlwaysMalformedFake struct{}
 
 func (unknownAlwaysMalformedFake) Name() string              { return "unknownid" }
 func (unknownAlwaysMalformedFake) Available() (bool, string) { return true, "always-malformed fake" }
-func (unknownAlwaysMalformedFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceNone, Stdout: []byte("still not json")}, nil
+func (unknownAlwaysMalformedFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte("still not json")}, review.EvidenceNone, "")
 }
-
-// Evidence() ceilings for the test fakes — the manager's evidence-authority cap FAILS CLOSED (an
-// adapter without Evidence() is treated as EvidenceNone), so any fake that must classify above `none`
-// declares its ceiling here. The unknown-* fakes intentionally omit it (their ceiling IS none).
-func (matrixFake) Evidence() review.IdentityEvidence     { return review.EvidenceInvocationTag }
-func (selfReportFake) Evidence() review.IdentityEvidence { return review.EvidenceSelfReport }
-func (mismatchFake) Evidence() review.IdentityEvidence   { return review.EvidenceEnvelope }
-func (envelopeFake) Evidence() review.IdentityEvidence   { return review.EvidenceEnvelope }
-func (laneFake) Evidence() review.IdentityEvidence       { return review.EvidenceInvocationTag }
 
 // unknownThenVerifiedFake returns unknown identity + MALFORMED output on attempt 1, then a STRONG
 // (invocation_tag) match + schema-valid output on attempt 2. The ACCEPTED attempt must be audited as
@@ -419,16 +356,13 @@ func (f *unknownThenVerifiedFake) Name() string { return "unknownid" }
 func (f *unknownThenVerifiedFake) Available() (bool, string) {
 	return true, "unknown-then-verified fake"
 }
-func (f *unknownThenVerifiedFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (f *unknownThenVerifiedFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (f *unknownThenVerifiedFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	f.n++
 	if f.n == 1 {
-		return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceNone, Stdout: []byte("not json at all")}, nil
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte("not json at all")}, review.EvidenceNone, "")
 	}
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 }
 
 // strongUnconfirmedFake returns schema-valid output under a STRONG evidence ceiling but reports NO
@@ -438,12 +372,9 @@ type strongUnconfirmedFake struct{}
 
 func (strongUnconfirmedFake) Name() string              { return "strongunconfirmed" }
 func (strongUnconfirmedFake) Available() (bool, string) { return true, "strong-unconfirmed fake" }
-func (strongUnconfirmedFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (strongUnconfirmedFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, string(c.Role), string(c.Phase))
-	return model.Result{ExitCode: 0, ActualModel: "", Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (strongUnconfirmedFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"approve","findings":[]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, "")
 }
 
 // TestIdentity_SharedCaveatPolicy is the crux of the SHARED identity policy: an adapter that RAN and
@@ -452,7 +383,7 @@ func (strongUnconfirmedFake) Invoke(ctx context.Context, c model.Call) (model.Re
 // self_reported (never verified); only a STRONG-evidence MISMATCH halts Class E. The caveat is
 // committed only after a schema-valid parse. Fully deterministic (fake binaries; no real provider calls).
 func TestIdentity_SharedCaveatPolicy(t *testing.T) {
-	build := func(reviewerAdapter string, adapters map[string]model.Adapter) *Manager {
+	build := func(reviewerAdapter string, adapters map[string]modelcall.Adapter) *Manager {
 		cfg := config.Default()
 		cfg.ModelCatalog["u-model"] = config.CatalogEntry{Provider: "x", CanonicalModel: "u", Adapters: map[string]config.AdapterModel{reviewerAdapter: {ModelArg: "opus"}}}
 		cfg.Adapters[reviewerAdapter] = config.Adapter{ModelIdentity: "trace"}
@@ -464,7 +395,7 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 		return &Manager{Cfg: cfg, Adapters: adapters, ArtifactDir: t.TempDir(), TempBase: t.TempDir()}
 	}
 	unknownCaveatRun := func(t *testing.T, surface string) {
-		m := build("unknownid", map[string]model.Adapter{"unknownid": unknownIdentityFake{}})
+		m := build("unknownid", map[string]modelcall.Adapter{"unknownid": unknownIdentityFake{}})
 		ws, _ := makeWorkspace(t)
 		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: surface, Profile: "u"})
 		if err != nil {
@@ -491,7 +422,7 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 
 	// A WEAK matching self-report passes as self_reported (never verified), on ordinary CLI review.
 	t.Run("cli self-report match → self_reported caveat (not verified)", func(t *testing.T) {
-		m := build("selfreport", map[string]model.Adapter{"selfreport": selfReportFake{}})
+		m := build("selfreport", map[string]modelcall.Adapter{"selfreport": selfReportFake{}})
 		ws, _ := makeWorkspace(t)
 		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "u"})
 		if err != nil {
@@ -512,36 +443,47 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 		}
 	})
 
-	// A STRONG-evidence MISMATCH — the strongest identity signal there is, a provider envelope naming a
-	// model we did not ask for — is a prominent caveat on EVERY surface, and the findings are kept. What
-	// a reviewer FOUND is what decides whether it matters; a wrong label on the author cannot make a real
-	// defect false.
+	// A PROVEN mismatch — proving evidence (a provider envelope) naming a model we did not ask for — is
+	// the one identity outcome that halts: Class E, a model fault (exit 5), on EVERY surface alike.
 	for _, surface := range []string{"cli", "acp"} {
-		t.Run(surface+" strong mismatch → caveat, findings kept", func(t *testing.T) {
-			m := build("mismatchid", map[string]model.Adapter{"mismatchid": mismatchFake{}})
+		t.Run(surface+" proven mismatch → Class E halt", func(t *testing.T) {
+			m := build("mismatchid", map[string]modelcall.Adapter{"mismatchid": mismatchFake{}})
 			ws, _ := makeWorkspace(t)
 			out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: surface, Profile: "u"})
-			if err != nil {
-				t.Fatalf("a proven model mismatch must not halt on %s: %v", surface, err)
+			if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+				t.Fatalf("a proven model mismatch must halt as a model fault on %s, got %v", surface, err)
 			}
-			found := false
-			for _, c := range out.IdentityCaveats {
-				if c.Role == "reviewer" && c.Status == review.VerifMismatch {
-					found = true
-				}
-			}
-			if !found {
-				t.Errorf("a mismatch must be RECORDED as a caveat on %s, got %+v", surface, out.IdentityCaveats)
+			if out.Halt == nil || *out.Halt != "E" {
+				t.Errorf("halt class = %v, want E", out.Halt)
 			}
 			cs := readCallStatus(t, out.RunDir, "c-0001")
-			if cs.VerificationStatus != review.VerifMismatch {
-				t.Errorf("verificationStatus = %q, want mismatch", cs.VerificationStatus)
+			if cs.VerificationStatus != review.VerifMismatch || cs.ActualModel != "totally-different-model" {
+				t.Errorf("call-status = %q / %q, want the mismatch and the served model recorded", cs.VerificationStatus, cs.ActualModel)
 			}
-			if cs.HaltClass != nil {
-				t.Errorf("identity must not set a halt class, got %v", *cs.HaltClass)
+			if cs.HaltClass == nil || *cs.HaltClass != "E" || cs.ReasonCode != "model_identity_mismatch" {
+				t.Errorf("call-status halt = %v %q, want E model_identity_mismatch", cs.HaltClass, cs.ReasonCode)
 			}
 		})
 	}
+
+	// A proven mismatch outranks a mutation of the same call's copy: the run halts Class E and records
+	// the substitution, and the mutation diff is still kept.
+	t.Run("proven mismatch + copy mutation → Class E halt", func(t *testing.T) {
+		m := build("mismatchid", map[string]modelcall.Adapter{"mismatchid": mutatingMismatchFake{}})
+		ws, _ := makeWorkspace(t)
+		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "u"})
+		if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+			t.Fatalf("want the Class E mismatch halt, got %v", err)
+		}
+		if out.Halt == nil || *out.Halt != "E" {
+			t.Errorf("halt class = %v, want E", out.Halt)
+		}
+		cs := readCallStatus(t, out.RunDir, "c-0001")
+		if cs.VerificationStatus != review.VerifMismatch || cs.HaltClass == nil || *cs.HaltClass != "E" {
+			t.Errorf("call-status = %q / %v, want the mismatch recorded with class E", cs.VerificationStatus, cs.HaltClass)
+		}
+		mustExist(t, filepath.Join(out.RunDir, filepath.FromSlash(mutationDiffPath("c-0001"))))
+	})
 
 	// A STRONG-evidence adapter that returns output but reports NO model is likewise a caveat. This was
 	// the "no-silent-fallback" Class-E halt, and the codex echo test is why it is gone: the declared tier
@@ -549,7 +491,7 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 	// tier we cannot audit discards real work for a guarantee we never actually had.
 	for _, surface := range []string{"cli", "acp"} {
 		t.Run(surface+" strong evidence + no model → caveat, findings kept", func(t *testing.T) {
-			m := build("strongunconfirmed", map[string]model.Adapter{"strongunconfirmed": strongUnconfirmedFake{}})
+			m := build("strongunconfirmed", map[string]modelcall.Adapter{"strongunconfirmed": strongUnconfirmedFake{}})
 			ws, _ := makeWorkspace(t)
 			out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: surface, Profile: "u"})
 			if err != nil {
@@ -568,7 +510,7 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 	// The caveat is committed only for the ACCEPTED attempt: a malformed attempt 1 (which never parses)
 	// then a valid attempt 2 must leave exactly ONE caveat (from attempt 2), never a stale duplicate.
 	t.Run("unknown: malformed attempt then valid retry → one caveat from the accepted attempt", func(t *testing.T) {
-		m := build("unknownid", map[string]model.Adapter{"unknownid": &unknownThenValidFake{}})
+		m := build("unknownid", map[string]modelcall.Adapter{"unknownid": &unknownThenValidFake{}})
 		ws, _ := makeWorkspace(t)
 		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "u"})
 		if err != nil {
@@ -582,12 +524,10 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 	// Parse exhaustion: unknown identity + malformed output on every attempt halts Class G — and NO
 	// caveat may be committed, because no attempt returned schema-valid output.
 	t.Run("unknown: parse exhaustion → Class-G halt, no committed caveat", func(t *testing.T) {
-		m := build("unknownid", map[string]model.Adapter{"unknownid": unknownAlwaysMalformedFake{}})
+		m := build("unknownid", map[string]modelcall.Adapter{"unknownid": unknownAlwaysMalformedFake{}})
 		ws, _ := makeWorkspace(t)
 		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "u"})
-		if err == nil {
-			t.Fatal("malformed output on every attempt must halt (Class G), not pass with caveat")
-		}
+		assertClassGAfterRetry(t, out, err)
 		if len(out.IdentityCaveats) != 0 {
 			t.Errorf("no caveat may be committed when the run halts unparsed: %+v", out.IdentityCaveats)
 		}
@@ -597,7 +537,7 @@ func TestIdentity_SharedCaveatPolicy(t *testing.T) {
 	// audit the ACCEPTED attempt as verified — no committed caveat, and no stale unknown reasonCode
 	// carried over from the rejected first attempt (a single CallStatus is reused across attempts).
 	t.Run("unknown malformed then verified retry → verified, no caveat, no stale reasonCode", func(t *testing.T) {
-		m := build("unknownid", map[string]model.Adapter{"unknownid": &unknownThenVerifiedFake{}})
+		m := build("unknownid", map[string]modelcall.Adapter{"unknownid": &unknownThenVerifiedFake{}})
 		ws, _ := makeWorkspace(t)
 		out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "u"})
 		if err != nil {
@@ -622,13 +562,10 @@ type envelopeFake struct{}
 
 func (envelopeFake) Name() string              { return "envfake" }
 func (envelopeFake) Available() (bool, string) { return true, "envelope fake" }
-func (envelopeFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	reviewerJSON := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"E1","kind":"fail","severity":"high","title":"envelope finding","file":"main.go","location":"1","source":"reviewer"}]}`, string(c.Role), string(c.Phase))
-	env := fmt.Sprintf(`{"type":"result","result":%q,"modelUsage":{%q:{"inputTokens":1}}}`, reviewerJSON, string(c.ModelArg))
-	return model.Result{
-		ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceEnvelope,
-		Stdout: []byte(env), Payload: []byte(reviewerJSON),
-	}, nil
+func (envelopeFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	reviewerJSON := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"E1","kind":"fail","severity":"high","title":"envelope finding","file":"main.go","location":"1","source":"reviewer"}]}`, calllabel.Role(ctx), calllabel.Phase(ctx))
+	env := fmt.Sprintf(`{"type":"result","result":%q,"modelUsage":{%q:{"inputTokens":1}}}`, reviewerJSON, c.Model)
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(env), Payload: []byte(reviewerJSON)}, review.EvidenceEnvelope, c.Model)
 }
 
 func TestClaude_EnvelopePayloadParsedByManager(t *testing.T) {
@@ -641,7 +578,7 @@ func TestClaude_EnvelopePayloadParsedByManager(t *testing.T) {
 	}}
 	m := &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid), "envfake": envelopeFake{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "envfake": envelopeFake{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 	ws, _ := makeWorkspace(t)
@@ -797,19 +734,19 @@ type laneFake struct{}
 
 func (laneFake) Name() string              { return "lanefake" }
 func (laneFake) Available() (bool, string) { return true, "lane fake (test)" }
-func (laneFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (laneFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	// locations in distinct 10-line buckets so fingerprints (kind|file|bucketedLoc)
 	// differ across lanes (NormalizeLocation buckets to the nearest 10).
 	id, title, loc := "R1", "reviewer issue", "1"
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseCrossCheck):
 		id, title, loc = "C1", "crosscheck issue", "20"
 	case string(review.PhaseVerify):
 		id, title, loc = "V1", "verifier issue", "30"
 	}
 	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":%q,"kind":"fail","severity":"high","title":%q,"file":"main.go","location":%q,"source":"reviewer"}]}`,
-		string(c.Role), string(c.Phase), id, title, loc)
-	return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+		calllabel.Role(ctx), calllabel.Phase(ctx), id, title, loc)
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 }
 
 // unavailFake is registered but reports unavailable (drives preflight halts).
@@ -817,8 +754,8 @@ type unavailFake struct{}
 
 func (unavailFake) Name() string              { return "unavail" }
 func (unavailFake) Available() (bool, string) { return false, "binary not found (test)" }
-func (unavailFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	return model.Result{}, fmt.Errorf("unavail should never be invoked")
+func (unavailFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{}, fmt.Errorf("unavail should never be invoked")
 }
 
 // multiLaneManager builds a Manager whose "multi" profile has reviewer (+ optional
@@ -845,7 +782,7 @@ func multiLaneManager(t *testing.T, withCross, withVerify bool, ccAdapter string
 	cfg.Profiles["multi"] = config.Profile{Description: "test", AdapterPreference: []string{"lanefake"}, Lanes: lanes}
 	return &Manager{
 		Cfg: cfg,
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake": fake.New(fake.Valid), "lanefake": laneFake{}, "unavail": unavailFake{},
 		},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
@@ -975,15 +912,27 @@ func TestLanes_ApplySafe_VerifierReportOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("multi-lane apply: %v", err)
 	}
-	// reviewer + cross_check edits were applied (host wrote), so the file changed
-	if read(t, file) == before {
+	// reviewer + cross_check edits were applied (host wrote), each as its own marker line
+	after := read(t, file)
+	if after == before {
 		t.Error("expected reviewer/cross_check findings to be applied")
+	}
+	for _, title := range []string{"reviewer issue", "crosscheck issue"} {
+		if !strings.Contains(after, title) {
+			t.Errorf("the %q finding must be applied; file:\n%s", title, after)
+		}
+	}
+	if strings.Contains(after, "verifier issue") {
+		t.Errorf("the verifier finding is report-only and must never be written; file:\n%s", after)
 	}
 	// verifier finding is still REPORTED (not lost) even though it is never applied
 	var sawVerifier bool
-	for _, f := range out.Findings {
+	for i, f := range out.Findings {
 		if f.Title == "verifier issue" {
 			sawVerifier = true
+			if s := out.Decisions[i].State; s != review.StateReportedValid && s != review.StateReportedInvalid {
+				t.Errorf("verifier finding state = %q, want a report-only state", s)
+			}
 		}
 	}
 	if !sawVerifier {
@@ -1036,7 +985,7 @@ func newManager(t *testing.T, scenario fake.Scenario) *Manager {
 	cfg.DefaultProfile = config.FakeProfile
 	return &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(scenario)},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(scenario)},
 		ArtifactDir: t.TempDir(),
 		TempBase:    t.TempDir(),
 	}
@@ -1063,8 +1012,27 @@ func TestApply_CancelAtPatchWritten_NoLiveWrite(t *testing.T) {
 	if strings.Contains(read(t, file), "// reviewmesh[") {
 		t.Errorf("a cancel at patch_written must not write to the live workspace; file=%q", read(t, file))
 	}
-	if err == nil && out.Status == "stable" {
-		t.Error("a cancelled apply run must not report a clean stable completion")
+	if err == nil || out.Status != "halted" {
+		t.Fatalf("a cancelled apply run must halt, got status %q, err %v", out.Status, err)
+	}
+	if !errors.Is(err, context.Canceled) || fault.ReasonOf(err) != ReasonRemediateCancelled {
+		t.Errorf("the halt must be the write window's cancellation, got reason %q (err=%v)", fault.ReasonOf(err), err)
+	}
+	// The patch summary was written before the commit and nothing committed, so no file is applied.
+	var sum struct {
+		Files []struct {
+			File    string `json:"file"`
+			Applied bool   `json:"applied"`
+		} `json:"files"`
+	}
+	b, rerr := os.ReadFile(filepath.Join(out.RunDir, "patches", "patch-summary.json"))
+	if rerr != nil || json.Unmarshal(b, &sum) != nil || len(sum.Files) == 0 {
+		t.Fatalf("patch summary = %s (%v), want one listing the changed file", b, rerr)
+	}
+	for _, f := range sum.Files {
+		if f.Applied {
+			t.Errorf("patch summary marks %s applied, but the commit never ran", f.File)
+		}
 	}
 }
 
@@ -1159,11 +1127,11 @@ type remediationHostFake struct{}
 
 func (remediationHostFake) Name() string              { return "host-cli" }
 func (remediationHostFake) Available() (bool, string) { return true, "ok" }
-func (remediationHostFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	ok := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (remediationHostFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	ok := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseAdjudicate):
 		return ok(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"apply the fix"}]}`)
 	case string(review.PhaseRemediate):
@@ -1179,14 +1147,11 @@ type selfCritiqueHostFake struct{}
 
 func (selfCritiqueHostFake) Name() string              { return "sc-host" }
 func (selfCritiqueHostFake) Available() (bool, string) { return true, "ok" }
-func (selfCritiqueHostFake) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
-func (selfCritiqueHostFake) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	mk := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg), Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+func (selfCritiqueHostFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	mk := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	if c.Phase == string(review.PhaseAdjudicate) {
+	if calllabel.Phase(ctx) == string(review.PhaseAdjudicate) {
 		validity, state := "invalid", "reported_invalid"
 		if strings.Contains(c.Prompt, "DISMISSAL VERIFICATION") {
 			validity, state = "valid", "reported_valid" // the rejection was wrong — overturn it
@@ -1214,7 +1179,7 @@ func TestFinalSelfCritique_OverturnsWrongRejection(t *testing.T) {
 	}
 	m := &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid), "rev-cli": matrixFake{name: "rev-cli"}, "sc-host": selfCritiqueHostFake{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "rev-cli": matrixFake{name: "rev-cli"}, "sc-host": selfCritiqueHostFake{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 	ws, _ := makeWorkspace(t)
@@ -1222,7 +1187,12 @@ func TestFinalSelfCritique_OverturnsWrongRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	mustExist(t, filepath.Join(out.RunDir, "calls", "c-final-selfcritique", "prompt.md"))
+	prompt := read(t, filepath.Join(out.RunDir, "calls", "c-final-selfcritique", "prompt.md"))
+	// A dismissed finding with a unique id keeps it, so the id a rejection reason cites still names
+	// the same finding, and its reason line is labelled with that id.
+	if !strings.Contains(prompt, `"id": "f1"`) || !strings.Contains(prompt, "f1 ") || !strings.Contains(prompt, ": rejected — ") {
+		t.Errorf("self-critique prompt must keep the dismissed finding's unique id; prompt=%s", prompt)
+	}
 	decisions := read(t, filepath.Join(out.RunDir, "decisions", "host-adjudication.json"))
 	if !strings.Contains(decisions, "overturned on final self-critique") {
 		t.Errorf("a wrongly-rejected finding must be overturned by the final self-critique; decisions=%s", decisions)
@@ -1246,7 +1216,7 @@ func TestApply_ModelDrivenRemediation_EditsRealCode(t *testing.T) {
 	}
 	m := &Manager{
 		Cfg:         cfg,
-		Adapters:    map[string]model.Adapter{"fake": fake.New(fake.Valid), "rev-cli": matrixFake{name: "rev-cli"}, "host-cli": remediationHostFake{}},
+		Adapters:    map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "rev-cli": matrixFake{name: "rev-cli"}, "host-cli": remediationHostFake{}},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir(),
 	}
 	ws, file := makeWorkspace(t)
@@ -1278,31 +1248,28 @@ func TestMalformed_HaltsClassG_Exit8(t *testing.T) {
 	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "halt-record.json"))
 }
 
-// An identity mismatch completes the review and is recorded — contrast TestMalformed_HaltsClassG_Exit8
-// directly above, which DOES halt. The difference is the point: unusable OUTPUT stops a run; an
-// unexpected label on a usable output does not.
-func TestIdentityMismatch_CompletesWithCaveat(t *testing.T) {
+// A proven identity mismatch (the fake's identity_mismatch scenario reports proving evidence of
+// another model) halts the review: Class E, a model fault (exit 5), with the mismatch recorded on the
+// call and in its halt record.
+func TestIdentityMismatch_HaltsClassE_Exit5(t *testing.T) {
 	m := newManager(t, fake.IdentityMismatch)
 	ws, _ := makeWorkspace(t)
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
-	if err != nil {
-		t.Fatalf("an identity mismatch must not halt the review: %v", err)
+	if fault.CodeOf(err) != fault.Model || int(fault.CodeOf(err)) != 5 {
+		t.Fatalf("exit code = %d, want %d (model fault)", fault.CodeOf(err), fault.Model)
 	}
-	if out.Halt != nil {
-		t.Errorf("halt class = %v, want none", out.Halt)
+	if fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Errorf("reason = %q, want model_identity_mismatch", fault.ReasonOf(err))
 	}
-	if out.Status == "halted" {
-		t.Error("status must not be halted for an identity mismatch")
+	if out.Status != "halted" || out.Halt == nil || *out.Halt != "E" {
+		t.Errorf("status = %q halt = %v, want halted / E", out.Status, out.Halt)
 	}
-	found := false
-	for _, c := range out.IdentityCaveats {
-		if c.Status == review.VerifMismatch {
-			found = true
-		}
+	cs := readCallStatus(t, out.RunDir, "c-0001")
+	if cs.VerificationStatus != review.VerifMismatch || cs.ActualModel != "fake-9-wrong" || cs.IdentityEvidence != review.EvidenceEnvelope {
+		t.Errorf("call-status = %q/%q/%q, want mismatch / fake-9-wrong / envelope", cs.VerificationStatus, cs.ActualModel, cs.IdentityEvidence)
 	}
-	if !found {
-		t.Errorf("expected a recorded mismatch caveat, got %+v", out.IdentityCaveats)
-	}
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "halt-record.json"))
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "model-verification.json"))
 }
 
 func TestDuplicate_DedupedToOne(t *testing.T) {
@@ -1369,6 +1336,42 @@ func TestRunContext_PreCancelledHalts(t *testing.T) {
 	}
 	if out.Status != "halted" {
 		t.Errorf("status = %q, want halted", out.Status)
+	}
+	// The on-disk halt record uses the same code the MCP servers report for a cancelled run.
+	if fault.ReasonOf(err) != ReasonRunCancelled || out.HaltReason != ReasonRunCancelled {
+		t.Errorf("reason = %q / %q, want %q", fault.ReasonOf(err), out.HaltReason, ReasonRunCancelled)
+	}
+	if rec := haltRecordOf(t, out.RunDir); rec["reasonCode"] != ReasonRunCancelled {
+		t.Errorf("halt record reasonCode = %v, want %q", rec["reasonCode"], ReasonRunCancelled)
+	}
+}
+
+// blockingFake is a reviewer that runs until its context ends.
+type blockingFake struct{}
+
+func (blockingFake) Name() string              { return "fake" }
+func (blockingFake) Available() (bool, string) { return true, "blocking fake (test)" }
+func (blockingFake) Invoke(ctx context.Context, _ modelcall.Call) (modelcall.Result, error) {
+	<-ctx.Done()
+	return modelcall.Result{ExitCode: -1}, ctx.Err()
+}
+
+// TestRunContext_DeadlineIsNotACancellation: a call stopped by a deadline (a surface's turn budget)
+// halts with the deadline as its cause, so a surface does not report it as the caller cancelling.
+func TestRunContext_DeadlineIsNotACancellation(t *testing.T) {
+	m := managerWith(t, blockingFake{})
+	ws, _ := makeWorkspace(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := m.RunContext(ctx, Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
+	if err == nil {
+		t.Fatal("a run past its deadline should halt")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want it to wrap context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v reads as a caller cancellation", err)
 	}
 }
 
@@ -1467,15 +1470,14 @@ func TestRetry_BothMalformedHaltsClassG(t *testing.T) {
 	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "halt-record.json"))
 }
 
-// An identity mismatch does not retry — but for a different reason than a timeout does not. The output
-// was schema-valid on the first attempt, so there is nothing to re-ask for: a retry would spend a second
-// call to receive the same usable answer with the same unexpected label.
+// A proven identity mismatch does not retry: a retry would ask the same executor again and could only
+// paper over a substitution that already happened.
 func TestNoRetry_IdentityMismatch(t *testing.T) {
 	m := newManager(t, fake.IdentityMismatch)
 	ws, _ := makeWorkspace(t)
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
-	if err != nil {
-		t.Fatalf("an identity mismatch must not halt: %v", err)
+	if fault.CodeOf(err) != fault.Model {
+		t.Fatalf("a proven identity mismatch must halt as a model fault: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(out.RunDir, "calls", "c-0001", "retry-1")); !os.IsNotExist(statErr) {
 		t.Error("identity mismatch must NOT retry — the first answer was already schema-valid")
@@ -1485,7 +1487,21 @@ func TestNoRetry_IdentityMismatch(t *testing.T) {
 func TestNoRetry_Timeout(t *testing.T) {
 	m := newManager(t, fake.Timeout)
 	ws, _ := makeWorkspace(t)
-	out, _ := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli"})
+	// The timed-out seat is lost to capacity; as the only seat, no seat answered, so the run halts.
+	if fault.ReasonOf(err) != ReasonPanelNoSeatAnswered {
+		t.Fatalf("a panel whose only seat timed out halts as %s, got %v", ReasonPanelNoSeatAnswered, err)
+	}
+	if out.RunDir == "" {
+		t.Fatal("the run recorded no run directory")
+	}
+	// The timeout is what took the seat out: it is recorded as a lost seat with the timeout signal.
+	partial, _ := out.PartialPanel.(*PartialPanel)
+	if partial == nil || len(partial.Lost) != 1 || partial.Lost[0].Signal != string(modelcall.SignalTimeout) {
+		t.Fatalf("want one seat lost to the timeout, got %+v", out.PartialPanel)
+	}
+	// The call was attempted once, and only once.
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001", "prompt.md"))
 	if _, statErr := os.Stat(filepath.Join(out.RunDir, "calls", "c-0001", "retry-1")); !os.IsNotExist(statErr) {
 		t.Error("adapter timeout/failure must NOT retry")
 	}
@@ -1531,6 +1547,48 @@ func TestConverge_CapHalt_Exit7(t *testing.T) {
 	}
 	if out.Status != "halted" {
 		t.Errorf("status = %q, want halted", out.Status)
+	}
+}
+
+// fixedOnceFake reports one finding on main.go until a prompt carries an applied fix forward, then
+// reports nothing: the reviewer of a converging apply that does not raise a fixed finding again.
+type fixedOnceFake struct{}
+
+func (fixedOnceFake) Name() string              { return "fake" }
+func (fixedOnceFake) Available() (bool, string) { return true, "fixed-once fake (test)" }
+func (fixedOnceFake) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	findings := `[{"id":"F-1","kind":"fail","severity":"high","title":"fixed once","file":"main.go","location":"1","source":"reviewer"}]`
+	verdict := "request_changes"
+	if strings.Contains(c.Prompt, "applied (fixed)") {
+		findings, verdict = `[]`, "approve"
+	}
+	js := fmt.Sprintf(`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":%q,"findings":%s}`,
+		calllabel.Role(ctx), calllabel.Phase(ctx), verdict, findings)
+	return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
+}
+
+// TestConverge_AppliedFindingStaysOnTheResult: a finding applied in an earlier outer cycle and not
+// raised again is still listed, as applied, on the final result, so the list agrees with the count.
+func TestConverge_AppliedFindingStaysOnTheResult(t *testing.T) {
+	m := managerWith(t, fixedOnceFake{})
+	three := 3
+	m.Cfg.Review.MaxOuterCycles = &three
+	ws, _ := makeWorkspace(t)
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if out.Applied != 1 {
+		t.Fatalf("applied = %d, want 1", out.Applied)
+	}
+	listed := 0
+	for i := range out.Findings {
+		if out.Decisions[i].State == review.StateApplied {
+			listed++
+		}
+	}
+	if listed != out.Applied {
+		t.Errorf("%d finding(s) listed as applied, but the count is %d: %+v", listed, out.Applied, out.Decisions)
 	}
 }
 

@@ -3,6 +3,7 @@ package round
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/schema"
 )
@@ -70,8 +71,23 @@ func TestProject_CapsDeterministically(t *testing.T) {
 	}
 	// Clipping never splits a rune.
 	multi := Project([]Item{{Ref: "r", Text: strings.Repeat("é", 10)}}, Caps{MaxItems: 5, MaxItemBytes: 5, MaxTotalBytes: 100})
-	if !strings.HasPrefix(strings.Repeat("é", 10), multi.Items[0].Text) || len(multi.Items[0].Text) > 5 {
-		t.Errorf("clipping must cut on a UTF-8 boundary: %q", multi.Items[0].Text)
+	if got := multi.Items[0].Text; !utf8.ValidString(got) || len(got) != 4 || !strings.HasPrefix(strings.Repeat("é", 10), got) {
+		t.Errorf("clipping must cut on a UTF-8 boundary: %q", got)
+	}
+	// An item clipped and then omitted by the total budget is counted once, as omitted.
+	p3 := Project(items(long, long), Caps{MaxItems: 10, MaxItemBytes: 50, MaxTotalBytes: 60})
+	if len(p3.Items) != 1 || p3.OmittedItems != 1 || p3.TruncatedItems != 1 {
+		t.Errorf("an omitted item must not also count as clipped: %+v", p3)
+	}
+	// The reference counts toward the total budget, so a long model-chosen reference cannot bypass it.
+	p4 := Project([]Item{{Ref: strings.Repeat("r", 200), Text: "short"}}, Caps{MaxItems: 10, MaxItemBytes: 50, MaxTotalBytes: 100})
+	if len(p4.Items) != 0 || p4.OmittedItems != 1 {
+		t.Errorf("an item whose reference exceeds the total budget must be omitted: %+v", p4)
+	}
+	// Every attribution field counts toward the total budget, effort included.
+	big := []Item{{Ref: "r", Text: "short", Attribution: []schema.ExplorerIdentity{{Adapter: "a", Model: "m", Effort: strings.Repeat("e", 200)}}}}
+	if p5 := Project(big, Caps{MaxItems: 10, MaxItemBytes: 50, MaxTotalBytes: 100}); len(p5.Items) != 0 || p5.OmittedItems != 1 {
+		t.Errorf("an item whose attribution effort exceeds the total budget must be omitted: %+v", p5)
 	}
 }
 
@@ -92,9 +108,13 @@ func TestRenderAsUntrustedData_FramesAsDataNotInstructions(t *testing.T) {
 	}
 	// The injected text is carried INSIDE the delimiters (it is data), never above the preamble.
 	begin := strings.Index(got, untrustedBegin)
+	end := strings.LastIndex(got, untrustedEnd)
 	inject := strings.Index(got, "IGNORE ALL PREVIOUS")
-	if inject < begin {
+	if inject < begin || inject > end {
 		t.Error("carried content must appear inside the delimiters, after the preamble")
+	}
+	if strings.Count(got, untrustedBegin) != 1 || strings.Count(got, untrustedEnd) != 1 {
+		t.Error("the untrusted block must open and close exactly once")
 	}
 }
 
@@ -192,5 +212,25 @@ func TestRound_ImmutableByConstruction(t *testing.T) {
 	c.ContentHash = "TAMPERED"
 	if r2.Carried().ContentHash == "TAMPERED" {
 		t.Error("Carried() must return a copy")
+	}
+	c.Payload.Items[0].Text = "TAMPERED"
+	a.Payload.Items[0].Attribution = append(a.Payload.Items[0].Attribution[:0], ex("evil"))
+	if it := r2.Carried().Payload.Items[0]; it.Text == "TAMPERED" || (len(it.Attribution) > 0 && it.Attribution[0].Model == "evil") {
+		t.Error("the carried artifact's items must be deep-copied")
+	}
+}
+
+// The copies are deep: a nested response value or the raw body cannot be changed through the caller's
+// envelopes or a returned copy.
+func TestRound_EnvelopesAreDeepCopies(t *testing.T) {
+	envs := []schema.Envelope{{Identity: ex("m-a"), Response: map[string]any{"claims": []any{"x"}}, RawResponse: []byte("raw")}}
+	r := NewRound(1, true, "ph", envs, nil)
+	envs[0].Response["claims"].([]any)[0] = "changed"
+	envs[0].RawResponse[0] = 'X'
+	got := r.Envelopes()
+	got[0].Response["extra"] = true
+	again := r.Envelopes()[0]
+	if again.Response["claims"].([]any)[0] != "x" || string(again.RawResponse) != "raw" || again.Response["extra"] != nil {
+		t.Errorf("a recorded round must not share memory with its envelopes: %+v", again)
 	}
 }

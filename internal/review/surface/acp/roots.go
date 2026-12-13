@@ -19,9 +19,9 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 // Reason codes for a --root refused at launch.
@@ -72,6 +72,13 @@ func ValidateRoot(raw string, o ValidateOptions) (abs, broad string, err error) 
 		return "", "", rootFault(ReasonRootUnusable, fmt.Sprintf("%s %q cannot be resolved", label, raw))
 	}
 	canon := canonicalRoot(a)
+	// filepath.Abs cleans `link/..` lexically, but the system resolves the link first and opens the
+	// link target's parent. When the two differ, the path judged here is not the path that would be
+	// read, so it is refused rather than guessed at.
+	if opened := openedRoot(r); opened != "" && !sameRootPath(opened, canon) {
+		return "", "", rootFault(ReasonRootUnusable, fmt.Sprintf(
+			"%s %q steps out of a symbolic link with `..`, so it names %q as written but the system opens %q; name the directory directly", label, raw, canon, opened))
+	}
 	fi, serr := os.Stat(canon)
 	if serr != nil {
 		return "", "", rootFault(ReasonRootUnusable, fmt.Sprintf("%s %q cannot be used: %v", label, raw, serr))
@@ -98,12 +105,14 @@ func ValidateRoot(raw string, o ValidateOptions) (abs, broad string, err error) 
 }
 
 // ExpandRoots expands each --root value with the path grammar --adapter paths use: %VAR% on
-// Windows, $VAR or ${VAR} elsewhere, and a leading ~. An undefined variable is an error.
+// Windows, $VAR or ${VAR} elsewhere, and a leading ~. An undefined variable is an error, and so is a
+// blank value or one that does not expand to an absolute path: an operator who passed --root asked
+// for a ceiling, and dropping the value would serve with none.
 func ExpandRoots(raw []string, env pathexpand.Env) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	for _, r := range raw {
 		if strings.TrimSpace(r) == "" {
-			continue
+			return nil, rootFault(ReasonRootUnusable, fmt.Sprintf("--root %q is blank; name an absolute directory", r))
 		}
 		p, err := pathexpand.Expand(strings.TrimSpace(r), env)
 		if err != nil {
@@ -115,13 +124,10 @@ func ExpandRoots(raw []string, env pathexpand.Env) ([]string, error) {
 }
 
 // ResolveCeiling validates the operator's --root directories into the ceiling every call's scope
-// must lie inside. With no --root it returns nil, meaning no ceiling.
+// must lie inside. With no --root it returns nil, meaning no ceiling; a blank value is refused.
 func ResolveCeiling(explicit []string, allowBroad bool, surface, home string) ([]string, error) {
 	var roots, broad []string
 	for _, raw := range explicit {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
 		abs, why, err := ValidateRoot(raw, ValidateOptions{Label: "--root", AllowBroad: allowBroad, Home: home})
 		if err != nil {
 			return nil, err
@@ -274,17 +280,53 @@ func canonicalRoot(p string) string {
 	return abs
 }
 
+// openedRoot resolves p as the system opens it: symbolic links are followed before any `..` is
+// applied, which filepath.Abs's lexical clean does not do. It returns "" when p cannot be resolved.
+func openedRoot(p string) string {
+	if !filepath.IsAbs(p) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return ""
+		}
+		switch {
+		case filepath.VolumeName(p) != "":
+			// A drive-relative path such as C:dir: Abs resolves it against that drive's directory.
+			if p, err = filepath.Abs(p); err != nil {
+				return ""
+			}
+		case os.IsPathSeparator(p[0]):
+			// Rooted without a volume (Windows `\dir`): it names the current drive's root, not the
+			// working directory.
+			p = filepath.VolumeName(cwd) + p
+		default:
+			p = cwd + string(filepath.Separator) + p
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return ""
+	}
+	return resolved
+}
+
 // windowsPaths enables case folding and volume-stripped matching. It is a variable rather than a
 // runtime.GOOS check so tests can exercise the Windows branch on any platform.
 var windowsPaths = runtime.GOOS == "windows"
 
-// sameRootPath compares two canonical paths, folding case only on Windows, as meshcore/scope does.
+// sameRootPath compares two canonical paths, folding case on Windows as internal/scope does. Elsewhere
+// it also compares by file identity, because EvalSymlinks keeps a component's spelling: on a
+// case-insensitive volume (the macOS default) /USERS names /Users without being spelled like it.
 func sameRootPath(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
 	if windowsPaths {
 		return strings.EqualFold(a, b)
 	}
-	return a == b
+	if a == b {
+		return true
+	}
+	fa, aerr := os.Stat(a)
+	fb, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(fa, fb)
 }
 
 // userHome returns injected, or the OS home directory, or "".

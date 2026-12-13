@@ -21,11 +21,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 // Reason codes for a refused fromRun turn.
@@ -40,14 +40,11 @@ const (
 
 // fromRunWrite applies a prior run's decision set. runAndRespond calls it after the mode ceiling,
 // the run-handle rule and the authority declaration check have passed.
-func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, workspace string,
+func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, workspace string,
 	ownedWorkspace bool, effective, requested review.Mode, degradeReason, sessionID string,
 	sel reviewmeshMeta, wt writeTurn, turn *scope.Resolver, f Framer) *rpcResponse {
 
 	refuse := func(msg string, reason string, extra map[string]any) *rpcResponse {
-		if notif {
-			return nil
-		}
 		data := map[string]any{"reasonCode": reason}
 		maps.Copy(data, extra)
 		return errResp(req.ID, codeInvalidParams, msg, data)
@@ -70,9 +67,13 @@ func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, w
 	if sel.VerifyReadiness {
 		named = append(named, "`verifyReadiness`")
 	}
+	// The file scope was settled by the source run, which reviewed only the files it selected.
+	if sel.hasFileScope() {
+		named = append(named, "`paths`/`changedSince`/`changedVs`")
+	}
 	if len(named) > 0 {
 		return refuse("invalid params: "+strings.Join(named, " and ")+
-			" cannot ride a `fromRun` turn — that turn APPLIES the accepted set an earlier `report` turn already produced, so the panel and the authority manifest are the source run's and are not re-decided here. "+
+			" cannot ride a `fromRun` turn — that turn APPLIES the accepted set an earlier `report` turn already produced, so the panel, the authority manifest and the file scope are the source run's and are not re-decided here. "+
 			"Nothing would be re-reviewed or re-judged, so the parameter is refused rather than ignored. Drop it, or run a fresh `report` turn with the panel and authority you want and apply THAT run.",
 			reasonFromRunArgsRefused, nil)
 	}
@@ -111,6 +112,12 @@ func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, w
 		return refuse("invalid params: "+ierr.Error(), fault.ReasonOf(ierr),
 			map[string]any{"sourceRunDir": sourceDir})
 	}
+	// The write uses the workspace overrides the source run reviewed under; a turn naming different ones
+	// is refused rather than ignored.
+	if oerr := run.CheckRecordedWorkspaceOverrides(set.Exclusions(), sel.WorkspaceOverrides); oerr != nil {
+		return refuse("invalid params: _meta.reviewmesh.workspaceOverrides: "+oerr.Error(), fault.ReasonOf(oerr),
+			map[string]any{"sourceRunDir": sourceDir})
+	}
 
 	rq := run.RemediateRequest{
 		// Write against the canonical workspace, which BindWorkspace just verified.
@@ -123,6 +130,9 @@ func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, w
 		Profile:       set.Profile,
 		ReviewerPanel: set.Panel,
 		ComposedRoles: set.Roles,
+		// The source run's per-role overrides, so the remediation lanes resolve as the run's did.
+		AdapterOverride: set.AdapterOverride,
+		ModelOverride:   set.ModelOverride,
 		// Re-gate the write against this turn's declared scope, which governedWrite enforces.
 		TrustedRoots: turn.Roots(),
 		SourceRunID:  set.RunID,
@@ -132,8 +142,15 @@ func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, w
 		Select:     wt.Select,
 		Shown:      set.ShownSet(),
 		BaseHashes: set.BaseHashes,
-		// The operator's launch waivers apply here as they do to any governed write.
-		AllowProtectedPaths: s.AllowProtectedPaths,
+		// The operator's launch waivers and verification commands apply here as they do to any
+		// governed write.
+		ProtectedWaivers: s.ProtectedWaivers,
+		VerifyCommands:   s.VerifyCommands,
+		VerifyTimeout:    s.VerifyTimeout,
+		// The source run's workspace overrides, so the write excludes what the review excluded.
+		WorkspaceOverrides: set.Exclusions(),
+		// The turn's per-call limit, which runAndRespond validated.
+		CallTimeout: sel.callTimeout,
 	}
 	if sessionID != "" {
 		// Forward progress while the run context is live, as the report path does.
@@ -152,9 +169,6 @@ func (s *Server) fromRunWrite(ctx context.Context, req rpcRequest, notif bool, w
 	runCtx, runCancel := context.WithTimeout(ctx, s.turnBudget())
 	defer runCancel()
 	out, rerr := s.Manager.Remediate(runCtx, rq)
-	if notif {
-		return nil // notification: ran for side effects, no response
-	}
 	return s.fromRunResponse(req, out, set, sourceDir, effective, requested, degradeReason, sessionID != "", rerr)
 }
 
@@ -192,6 +206,9 @@ func (s *Server) fromRunResponse(req rpcRequest, out run.RemediateOutcome, set *
 		if out.Selection.Selective() {
 			data["selection"] = selectionPayload(out.Selection)
 		}
+		if out.Verification != nil {
+			data["verification"] = out.Verification
+		}
 		return errResp(req.ID, codeReviewHalt, "remediation halted: "+rerr.Error(), data)
 	}
 
@@ -205,12 +222,15 @@ func (s *Server) fromRunResponse(req rpcRequest, out run.RemediateOutcome, set *
 		"sourceRunDir": sourceDir,
 		"fromRun":      true,
 		// The findings count is the source run's; this turn raised none.
-		"findings":      len(set.Findings),
-		"patchArtifact": out.RunDir + "/patches/changes.patch",
-		"outcome":       out.Outcome(),
-		"applied":       out.Applied(),
-		"refused":       out.Refused(),
+		"findings": len(set.Findings),
+		"outcome":  out.Outcome(),
+		"applied":  out.Applied(),
+		"refused":  out.Refused(),
 	})
+	// The receipt names the patch this write window recorded; it is empty when nothing changed.
+	if paths := patchPaths(out.RunDir, out.Receipt.PatchArtifact); len(paths) > 0 {
+		rm["patchArtifacts"] = paths
+	}
 	if out.Selection.Selective() {
 		rm["selection"] = selectionPayload(out.Selection)
 	}
@@ -222,6 +242,11 @@ func (s *Server) fromRunResponse(req rpcRequest, out run.RemediateOutcome, set *
 			})
 		}
 		rm["refusals"] = refusals
+	}
+	// The operator's verification commands run on fromRun writes too, so their record rides the response
+	// as it does on a full-cycle turn.
+	if out.Verification != nil {
+		rm["verification"] = out.Verification
 	}
 	if len(out.Withheld) > 0 {
 		withheld := make([]map[string]any, 0, len(out.Withheld))
@@ -255,4 +280,16 @@ func selectionPayload(s *review.ApplySelection) map[string]any {
 		"matched":   append([]string{}, s.Matched...),
 		"unmatched": append([]string{}, s.Unmatched...),
 	}
+}
+
+// patchPaths resolves receipt patch paths, which are run-relative and slash-separated, against the run
+// directory, in write order and skipping empty ones. Undoing the run reverse-applies them latest first.
+func patchPaths(runDir string, rel ...string) []string {
+	var out []string
+	for _, p := range rel {
+		if p != "" {
+			out = append(out, filepath.Join(runDir, filepath.FromSlash(p)))
+		}
+	}
+	return out
 }

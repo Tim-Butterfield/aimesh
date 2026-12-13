@@ -2,15 +2,16 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // initRecord is the --json shape for `aimesh init`.
@@ -29,8 +30,8 @@ func runInit(args []string, out, errw io.Writer) int {
 	requireRepo := fs.Bool("require-repo", false, "require a VCS repository; fail when there is none")
 	requireFolder := fs.Bool("require-folder", false, "require a non-repository directory; fail when inside a repository")
 	asJSON := fs.Bool("json", false, "print a machine-readable record instead of human-readable text")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.ParseNoOperands(fs, args, out, "aimesh init"); stop {
+		return exit
 	}
 	if *requireRepo && *requireFolder {
 		fmt.Fprintln(errw, "aimesh init: --require-repo and --require-folder contradict each other — pass at most one")
@@ -53,7 +54,10 @@ func runInit(args []string, out, errw io.Writer) int {
 	res, err := localstate.Init(cwd, mode)
 	if err != nil {
 		fmt.Fprintln(errw, "aimesh init:", err)
-		return int(fault.Usage)
+		if errors.Is(err, localstate.ErrRepoNotFound) || errors.Is(err, localstate.ErrInsideRepo) {
+			return int(fault.Usage)
+		}
+		return int(fault.Internal)
 	}
 
 	if *asJSON {
@@ -79,7 +83,7 @@ func runInit(args []string, out, errw io.Writer) int {
 type doctorRecord struct {
 	Ready      bool   `json:"ready"`
 	Root       string `json:"root"`
-	RootSource string `json:"rootSource"` // "vcs" | "cwd_no_marker"
+	RootSource string `json:"rootSource"` // "vcs" | "folder" | "cwd_no_marker"
 	Home       string `json:"home"`
 	HomeExists bool   `json:"homeExists"`
 	Adapters   string `json:"adaptersPath"`
@@ -87,16 +91,18 @@ type doctorRecord struct {
 }
 
 // runDoctor reports shared readiness: the state root, the .aimesh directory and the shared adapters
-// file. It creates nothing and exits 0 when not ready; --require-root makes a missing root fail.
-// Adapter readiness is reported by the domain doctors.
+// file. The root is the VCS root ("vcs"), or outside a repository the current directory when `aimesh
+// init` initialized it in folder mode ("folder"); otherwise the current directory stands in
+// ("cwd_no_marker"). It creates nothing and exits 0 when not ready; --require-root makes a missing root
+// fail. Adapter readiness is reported by the domain doctors.
 func runDoctor(args []string, out, errw io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(errw)
 	cliflags.Style(fs, "aimesh doctor")
-	requireRoot := fs.Bool("require-root", false, "require a state root; fail when there is none")
+	requireRoot := fs.Bool("require-root", false, "require a state root (a repository, or a directory `aimesh init` initialized in folder mode); fail when there is none")
 	asJSON := fs.Bool("json", false, "print a machine-readable record instead of human-readable text")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.ParseNoOperands(fs, args, out, "aimesh doctor"); stop {
+		return exit
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -107,6 +113,8 @@ func runDoctor(args []string, out, errw io.Writer) int {
 	rec := doctorRecord{Root: cwd, RootSource: "cwd_no_marker"}
 	if root, ok := localstate.FindRoot(cwd); ok {
 		rec.Root, rec.RootSource = root, "vcs"
+	} else if _, ok := localstate.ProjectHomeFor(cwd); ok {
+		rec.RootSource = "folder"
 	}
 	rec.Home = filepath.Join(rec.Root, localstate.HomeDirName)
 	if fi, serr := os.Stat(rec.Home); serr == nil && fi.IsDir() {

@@ -49,8 +49,8 @@
         "m": 3,
         "basis": "respondents"
       },
-      "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-      "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
       "rulesVersion": "exploremesh-governance-rules@v1",
       "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
       "baselineRoundId": "round-1",
@@ -65,6 +65,81 @@
       "query": "corroboration-over-blind-round-1@v1",
       "subject": "canon-1",
       "subjectLabel": "SQLite",
+      "value": 1,
+      "kOfPanel": {
+        "k": 1,
+        "m": 3,
+        "basis": "panel"
+      },
+      "kOfRespondents": {
+        "k": 1,
+        "m": 3,
+        "basis": "respondents"
+      },
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+      "rulesVersion": "exploremesh-governance-rules@v1",
+      "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+      "baselineRoundId": "round-1",
+      "contributingSourceIds": [
+        "envelope#0"
+      ],
+      "label": "single_source"
+    },
+    {
+      "query": "corroboration-over-blind-round-1@v1",
+      "subject": "canon-2",
+      "subjectLabel": "MySQL",
+      "value": 1,
+      "kOfPanel": {
+        "k": 1,
+        "m": 3,
+        "basis": "panel"
+      },
+      "kOfRespondents": {
+        "k": 1,
+        "m": 3,
+        "basis": "respondents"
+      },
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+      "rulesVersion": "exploremesh-governance-rules@v1",
+      "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+      "baselineRoundId": "round-1",
+      "contributingSourceIds": [
+        "envelope#1"
+      ],
+      "label": "single_source"
+    },
+    {
+      "query": "corroboration-over-blind-round-1@v1",
+      "subject": "canon-3",
+      "subjectLabel": "candidate-C",
+      "value": 1,
+      "kOfPanel": {
+        "k": 1,
+        "m": 3,
+        "basis": "panel"
+      },
+      "kOfRespondents": {
+        "k": 1,
+        "m": 3,
+        "basis": "respondents"
+      },
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
+      "rulesVersion": "exploremesh-governance-rules@v1",
+      "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
+      "baselineRoundId": "round-1",
+      "contributingSourceIds": [
+        "envelope#2"
+      ],
+      "label": "single_source"
+    },
+    {
+      "query": "ballot-over-confirmed-universe@v1",
+      "subject": "canon-3",
+      "subjectLabel": "candidate-C",
       "value": 3,
       "kOfPanel": {
         "k": 3,
@@ -76,17 +151,17 @@
         "m": 3,
         "basis": "respondents"
       },
-      "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-      "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
       "rulesVersion": "exploremesh-governance-rules@v1",
       "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
-      "baselineRoundId": "round-1",
+      "baselineRoundId": "round-2",
       "contributingSourceIds": [
-        "envelope#0",
-        "envelope#1",
-        "envelope#2"
+        "r2:envelope#0",
+        "r2:envelope#1",
+        "r2:envelope#2"
       ],
-      "label": "corroborated"
+      "label": "ranked"
     },
     {
       "query": "ballot-over-confirmed-universe@v1",
@@ -103,8 +178,8 @@
         "m": 3,
         "basis": "respondents"
       },
-      "formulationHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
-      "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+      "formulationHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
+      "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
       "rulesVersion": "exploremesh-governance-rules@v1",
       "policyHash": "120f1f9ca213913f2521802317185cf559c92276640b8e7896285e1177d3f8cf",
       "baselineRoundId": "round-2",
@@ -116,7 +191,7 @@
       "label": "ranked"
     }
   ],
-  "claimsHash": "ea14e420c5bf1b19bbef36c221aa01b02120ff94d831455fc23f65eb5bc8df89",
+  "claimsHash": "493d0cc7aa383c96f4b3e8dc0707221526a3144bdff59c5997b5053effed7f32",
   "collatorNarrative": [
     {
       "source": {
@@ -125,7 +200,16 @@
         "effort": "high"
       },
       "phase": "canonicalize",
-      "prose": "canonicalizer A: fake canonicalizer: clustered nominations by exact name match.\ncanonicalizer B: fake canonicalizer: clustered nominations by exact name match."
+      "prose": "fake canonicalizer: clustered nominations by exact name match."
+    },
+    {
+      "source": {
+        "adapter": "fake",
+        "model": "fake-a",
+        "effort": "high"
+      },
+      "phase": "canonicalize",
+      "prose": "fake canonicalizer: clustered nominations by exact name match."
     },
     {
       "source": {
@@ -143,7 +227,7 @@
         "effort": "medium"
       },
       "phase": "ballot",
-      "prose": "preference of voter A under the frozen criteria"
+      "prose": "preference of voter B under the frozen criteria"
     },
     {
       "source": {
@@ -152,7 +236,7 @@
         "effort": "low"
       },
       "phase": "ballot",
-      "prose": "preference of voter A under the frozen criteria"
+      "prose": "preference of voter C under the frozen criteria"
     }
   ]
 }

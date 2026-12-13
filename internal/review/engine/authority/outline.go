@@ -76,6 +76,8 @@ func outline(text string) []Section {
 	}
 	var headings []heading
 	shallowest := 0
+	// fence is the open code fence (``` or ~~~ run), or "" outside one; a `#` line inside is code.
+	fence := ""
 	for offset := 0; offset < len(text); {
 		end := strings.IndexByte(text[offset:], '\n')
 		lineEnd := len(text)
@@ -83,10 +85,20 @@ func outline(text string) []Section {
 			lineEnd = offset + end
 		}
 		line := text[offset:lineEnd]
-		if level, title, ok := atxHeading(line); ok {
-			headings = append(headings, heading{level: level, title: title, at: offset})
-			if shallowest == 0 || level < shallowest {
-				shallowest = level
+		marker, info, isFence := codeFence(line)
+		switch {
+		case isFence && fence == "":
+			fence = marker
+		case isFence && info == "" && marker[0] == fence[0] && len(marker) >= len(fence):
+			fence = ""
+		case fence != "":
+			// inside a code block: not a heading
+		default:
+			if level, title, ok := atxHeading(line); ok {
+				headings = append(headings, heading{level: level, title: title, at: offset})
+				if shallowest == 0 || level < shallowest {
+					shallowest = level
+				}
 			}
 		}
 		if end < 0 {
@@ -115,6 +127,23 @@ func outline(text string) []Section {
 		out = append(out, Section{Title: h.title, Start: h.at, End: end})
 	}
 	return out
+}
+
+// codeFence recognizes a fenced-code delimiter: three or more backticks or tildes after at most three
+// spaces. It returns the run and whatever follows it (the info string), trimmed.
+func codeFence(line string) (marker, info string, ok bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || trimmed == "" || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return "", "", false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == trimmed[0] {
+		n++
+	}
+	if n < 3 {
+		return "", "", false
+	}
+	return trimmed[:n], strings.TrimSpace(trimmed[n:]), true
 }
 
 // atxHeading recognizes `#` through `######` followed by a space, returning the level and title. A

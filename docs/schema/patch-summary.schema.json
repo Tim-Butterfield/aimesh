@@ -2,24 +2,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://reviewmesh.dev/schema/patch-summary.schema.json",
   "title": "PatchSummary",
-  "description": "Summary of the patch/apply output for a run; pairs with patches/changes.patch.",
+  "description": "Summary of one write window's patch/apply output; pairs with that window's changes.patch. The first window of a run writes patches/patch-summary.json beside patches/changes.patch; each later window of a converging apply writes its own under patches/cycle-<n>/. In apply mode it is written before the commit with every file applied:false and rewritten after a commit that succeeded.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "mode", "files"],
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
     "mode": { "type": "string", "enum": ["patch", "apply"] },
-    "patchArtifact": { "type": "string", "description": "e.g. patches/changes.patch" },
+    "patchArtifact": { "type": "string", "description": "the run-relative patch this window wrote: patches/changes.patch for the first window, patches/cycle-<n>/changes.patch for a later one" },
     "files": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["file", "editCount"],
+        "required": ["file", "applied"],
         "properties": {
-          "file": { "type": "string" },
-          "editCount": { "type": "integer", "minimum": 1 },
-          "applied": { "type": "boolean", "description": "true in apply mode after Commit; false in patch mode" }
+          "file": { "type": "string", "description": "workspace-relative path of a file the patch changes" },
+          "applied": { "type": "boolean", "description": "true only for a file a successful apply-mode commit wrote; false before the commit, after a commit that did not succeed, and in patch mode" }
         }
       }
     }

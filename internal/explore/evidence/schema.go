@@ -13,7 +13,7 @@ package evidence
 
 // ExportSchemaVersion is the version of the schema below, stored in `explorations` and as the database's
 // user_version.
-const ExportSchemaVersion = 1
+const ExportSchemaVersion = 2
 
 // schemaSQL is the complete DDL, executed once at export. The database is rebuilt from the run directory
 // rather than migrated, so there is no migration chain.
@@ -204,6 +204,10 @@ CREATE TABLE dropped_responses (
   full_sha256    TEXT NOT NULL,
   exit_code      INTEGER NOT NULL,
   stderr_excerpt TEXT NOT NULL,
+  -- The judged identity of a response that halted the run on a proven mismatch; empty otherwise.
+  identity_status   TEXT NOT NULL,
+  served_model      TEXT NOT NULL,
+  identity_evidence TEXT NOT NULL,
   PRIMARY KEY (exploration_id, seq),
   FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
 ) STRICT;
@@ -287,6 +291,44 @@ CREATE TABLE resolutions (
   FOREIGN KEY (exploration_id, challenge_seq) REFERENCES challenges(exploration_id, seq)
 ) STRICT;
 
+-- A challenge in a usable confirmation reply that failed validation and was not applied.
+CREATE TABLE rejected_challenges (
+  exploration_id     TEXT NOT NULL,
+  seq                INTEGER NOT NULL,
+  challenge_type     TEXT NOT NULL,
+  canonical_id       TEXT NOT NULL,
+  other_canonical_id TEXT NOT NULL,
+  raw_nomination     TEXT NOT NULL,
+  reason             TEXT NOT NULL,
+  participant_id     TEXT NOT NULL,
+  rejection_reason   TEXT NOT NULL,
+  PRIMARY KEY (exploration_id, seq),
+  FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
+) STRICT;
+
+-- A panel member that gave no usable confirmation reply: silence counted as no objection, kept apart
+-- from assent.
+CREATE TABLE confirmation_absences (
+  exploration_id TEXT NOT NULL,
+  seq            INTEGER NOT NULL,
+  participant_id TEXT NOT NULL,
+  reason         TEXT NOT NULL,
+  PRIMARY KEY (exploration_id, seq),
+  FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
+) STRICT;
+
+-- A usable confirmation reply whose identity evidence was weaker than verified.
+CREATE TABLE confirmation_identity_caveats (
+  exploration_id    TEXT NOT NULL,
+  seq               INTEGER NOT NULL,
+  participant_id    TEXT NOT NULL,
+  identity_status   TEXT NOT NULL,
+  identity_evidence TEXT NOT NULL,
+  caveat            TEXT NOT NULL,
+  PRIMARY KEY (exploration_id, seq),
+  FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
+) STRICT;
+
 CREATE TABLE contested_mappings (
   exploration_id TEXT NOT NULL,
   seq            INTEGER NOT NULL,
@@ -305,6 +347,32 @@ CREATE TABLE contested_mapping_entities (
   canonical_id   TEXT NOT NULL,
   PRIMARY KEY (exploration_id, seq, position),
   FOREIGN KEY (exploration_id, seq) REFERENCES contested_mappings(exploration_id, seq)
+) STRICT;
+
+-- The explorers whose challenges raised a contested mapping.
+CREATE TABLE contested_mapping_raisers (
+  exploration_id TEXT NOT NULL,
+  seq            INTEGER NOT NULL,
+  position       INTEGER NOT NULL,
+  participant_id TEXT NOT NULL,
+  PRIMARY KEY (exploration_id, seq, position),
+  FOREIGN KEY (exploration_id, seq) REFERENCES contested_mappings(exploration_id, seq),
+  FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
+) STRICT;
+
+-- The alternative partition of a contested mapping, one row per contribution to each alternative entity, so
+-- a sensitivity range can be re-derived from the database.
+CREATE TABLE contested_alternative_contributions (
+  exploration_id   TEXT NOT NULL,
+  seq              INTEGER NOT NULL,
+  entity_position  INTEGER NOT NULL,
+  entity_label     TEXT NOT NULL,
+  position         INTEGER NOT NULL,
+  participant_id   TEXT NOT NULL,
+  envelope_ref     TEXT NOT NULL,
+  PRIMARY KEY (exploration_id, seq, entity_position, position),
+  FOREIGN KEY (exploration_id, seq) REFERENCES contested_mappings(exploration_id, seq),
+  FOREIGN KEY (exploration_id, participant_id) REFERENCES participants(exploration_id, participant_id)
 ) STRICT;
 
 -- Criteria carry their ORIGIN + AGGREGATION METHOD and, for a fixed-space comparison, the DIRECTION,
@@ -525,8 +593,13 @@ var exportTables = []string{
 	"canonical_map_entries",
 	"challenges",
 	"resolutions",
+	"rejected_challenges",
+	"confirmation_absences",
+	"confirmation_identity_caveats",
 	"contested_mappings",
 	"contested_mapping_entities",
+	"contested_mapping_raisers",
+	"contested_alternative_contributions",
 	"criteria",
 	"criterion_authorizations",
 	"criterion_snapshots",

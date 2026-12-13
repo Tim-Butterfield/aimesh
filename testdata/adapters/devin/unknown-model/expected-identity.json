@@ -1,7 +1,0 @@
-{
-  "requestedModel": "claude-opus-4-8-medium",
-  "evidence": "self_report",
-  "expectedActual": "",
-  "expectedStatus": "unknown",
-  "fixtureKind": "synthetic"
-}

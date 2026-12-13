@@ -1,13 +1,13 @@
 package cli
 
-// This file maps an error to the process exit code. Errors carry their class from the shared meshcore
+// This file maps an error to the process exit code. Errors carry their class from the shared internal/fault
 // fault taxonomy (docs/architecture.md, "Halt taxonomy"), so a script can tell a missing binary from a
 // malformed profile from an internal bug.
 
 import (
 	"errors"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/manager"
 )

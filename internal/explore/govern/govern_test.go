@@ -163,6 +163,10 @@ func TestDenominators_DualWithAbstention(t *testing.T) {
 	if claim.Label != LabelWithheldBelowQuorum || claim.Label.Definitive() {
 		t.Errorf("below quorum must WITHHOLD the definitive label, got %q", claim.Label)
 	}
+	// The rendering states the respondent count, never the respondent count as the quorum.
+	if r := claim.Rendering(); !strings.Contains(r, "1 respondent(s), below the frozen quorum") || strings.Contains(r, "quorum of 1") {
+		t.Errorf("below-quorum rendering must not misstate the frozen quorum: %q", r)
+	}
 }
 
 // TestFreeze_HashesPolicyBeforeJudgments pins the freeze: membership is copied, the policy is hashed
@@ -251,13 +255,28 @@ func TestCorroboration_ContestedPartition_RangeAndWithheld(t *testing.T) {
 	if !strings.Contains(r, "CONTESTED PARTITION") || !strings.Contains(r, "WITHHELD") {
 		t.Errorf("a withheld claim's rendering must say so: %q", r)
 	}
-	// An UNCONTESTED entity in the same partition is unaffected — withholding is per-subject, not global.
-	other, _ := Corroboration(CountInput{
-		Baseline: base, Partition: partition("rev-2", pgA, pgB), Contested: contested,
-		CanonicalID: "pg-b", Panel: pan,
+	// The other subject the mapping names is withheld with a range too.
+	pgC := canon.Cluster{CanonicalID: "my", Name: "MySQL", SingleSource: true, Members: []canon.Member{member("my", "MySQL", ex("c"), "envelope#2")}}
+	named, err := Corroboration(CountInput{
+		Baseline: base, Partition: partition("rev-2", pgA, pgB, pgC), Contested: contested,
+		CanonicalID: "pg-b", Panel: pan, FormulationHash: "form-1",
 	})
-	if !other.Label.Definitive() && other.Sensitivity == nil {
-		t.Error("a subject named by the contested mapping is conditional; one that is not must be unaffected")
+	if err != nil {
+		t.Fatalf("corroboration of pg-b: %v", err)
+	}
+	if named.Label.Definitive() || named.Sensitivity == nil {
+		t.Errorf("a subject named by the contested mapping must be withheld with a range, got %q %+v", named.Label, named.Sensitivity)
+	}
+	// An UNCONTESTED entity in the same partition is unaffected — withholding is per-subject, not global.
+	other, err := Corroboration(CountInput{
+		Baseline: base, Partition: partition("rev-2", pgA, pgB, pgC), Contested: contested,
+		CanonicalID: "my", Panel: pan, FormulationHash: "form-1",
+	})
+	if err != nil {
+		t.Fatalf("corroboration of the uncontested entity: %v", err)
+	}
+	if !other.Label.Definitive() || other.Sensitivity != nil {
+		t.Errorf("an entity the contested mapping does not name must keep a definitive label and no range, got %q %+v", other.Label, other.Sensitivity)
 	}
 	// A separating alternative lowers the count instead of raising it.
 	merged := canon.Cluster{CanonicalID: "pg", Name: "Postgres", Members: []canon.Member{
@@ -278,6 +297,28 @@ func TestCorroboration_ContestedPartition_RangeAndWithheld(t *testing.T) {
 	}
 	if low.Sensitivity == nil || low.Sensitivity.Low != 1 || low.Sensitivity.High != 2 {
 		t.Errorf("a separating alternative must lower the range's floor to 1: %+v", low.Sensitivity)
+	}
+	// A join and a separation on one subject keep both bounds, in either order.
+	third := canon.Cluster{CanonicalID: "my", Name: "MySQL", Members: []canon.Member{member("my", "MySQL", ex("c"), "envelope#2")}}
+	joinMy := canon.ContestedMapping{
+		HeldCanonicalIDs: []string{"pg", "my"},
+		AlternativeEntities: []canon.AlternativeEntity{{Label: "pg+my", Contributions: []canon.Contribution{
+			{SourceExplorer: ex("a"), EnvelopeRef: "envelope#0"}, {SourceExplorer: ex("b"), EnvelopeRef: "envelope#1"},
+			{SourceExplorer: ex("c"), EnvelopeRef: "envelope#2"},
+		}}},
+		Direction: canon.DirectionAlternativeJoins, Source: canon.SourceWrongSplitChallenge, Reason: "same family",
+	}
+	for name, mappings := range map[string][]canon.ContestedMapping{
+		"separate then join": {sep[0], joinMy},
+		"join then separate": {joinMy, sep[0]},
+	} {
+		mixed, err := Corroboration(CountInput{Baseline: base, Partition: partition("rev-4", merged, third), Contested: mappings, CanonicalID: "pg", Panel: pan})
+		if err != nil {
+			t.Fatalf("corroboration: %v", err)
+		}
+		if s := mixed.Sensitivity; s == nil || s.Low != 1 || s.High != 3 || s.Direction != DirectionMixed {
+			t.Errorf("%s: mixed mappings must keep both bounds (1..3, mixed): %+v", name, s)
+		}
 	}
 }
 

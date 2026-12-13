@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -90,9 +91,62 @@ func TestDegrade_FixedSpace_RealRegister(t *testing.T) {
 	}
 	// An envelope missing the declared key is recorded under the empty key — never silently dropped.
 	missing := Degrade(FixedSpace, "compare", DegradedIdentityHalt, "", []Envelope{{Identity: id("m-c"), Order: 0, Response: map[string]any{"other": "x"}}}, "candidates")
-	if len(missing.Register) != 1 || missing.Register[0].Key != "" {
+	if len(missing.Register) != 1 || missing.Register[0].Key != "" || missing.Register[0].KeyType != KeyTypeMissing {
 		t.Errorf("an envelope without the key field must still appear: %+v", missing.Register)
 	}
+}
+
+// TestDegrade_FixedSpace_RegisterKeepsValueKinds pins the register's exactness: an empty array, a null, a
+// missing field and an empty string are four different rows, and the string "1" never shares a row with
+// the number 1. No envelope is dropped.
+func TestDegrade_FixedSpace_RegisterKeepsValueKinds(t *testing.T) {
+	resps := []map[string]any{
+		{"k": []any{}},
+		{"k": nil},
+		{"other": "x"},
+		{"k": ""},
+		{"k": "1"},
+		{"k": float64(1)},
+		{"k": []any{true, "1"}},
+	}
+	var es []Envelope
+	for i, r := range resps {
+		es = append(es, Envelope{Identity: id(fmt.Sprintf("m-%d", i)), Order: i, Response: r})
+	}
+	d := Degrade(FixedSpace, "compare", DegradedIdentityHalt, "", es, "k")
+	rows := map[string]int{}
+	seen := map[int]bool{}
+	for _, e := range d.Register {
+		rows[e.KeyType+":"+e.Key] = len(e.Positions)
+		for _, p := range e.Positions {
+			seen[mustOrder(t, p.EnvelopeRef)] = true
+		}
+	}
+	want := map[string]int{
+		KeyTypeEmptyArray + ":": 1, KeyTypeNull + ":": 1, KeyTypeMissing + ":": 1, ":": 1,
+		":1": 2, KeyTypeNumber + ":1": 1, KeyTypeBoolean + ":true": 1,
+	}
+	if len(rows) != len(want) {
+		t.Errorf("register rows = %v, want %v", rows, want)
+	}
+	for k, n := range want {
+		if rows[k] != n {
+			t.Errorf("row %q has %d position(s), want %d (all rows: %v)", k, rows[k], n, rows)
+		}
+	}
+	if len(seen) != len(resps) {
+		t.Errorf("every envelope must appear in the register: saw %d of %d", len(seen), len(resps))
+	}
+}
+
+// mustOrder returns the envelope order a round-1 ref names.
+func mustOrder(t *testing.T, ref string) int {
+	t.Helper()
+	var n int
+	if _, err := fmt.Sscanf(ref, "envelope#%d", &n); err != nil {
+		t.Fatalf("unexpected envelope ref %q: %v", ref, err)
+	}
+	return n
 }
 
 // TestEnvelopeRef_Round1Unqualified pins the ref scheme the anti-echo filter relies on: round 1 keeps the

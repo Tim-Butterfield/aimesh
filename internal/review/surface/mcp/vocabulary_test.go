@@ -3,11 +3,11 @@ package mcp_test
 import (
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
 )
 
-// Every published schema uses only keywords meshcore/jsonschema implements. The validator treats an
+// Every published schema uses only keywords internal/jsonschema implements. The validator treats an
 // unimplemented keyword as an annotation, so a schema using one (patternProperties, say) would let
 // --strict-schema pass payloads a compliant client rejects.
 func TestPublishedToolSchemas_UseOnlyTheValidatorsDeclaredVocabulary(t *testing.T) {
@@ -33,7 +33,7 @@ func TestPublishedToolSchemas_UseOnlyTheValidatorsDeclaredVocabulary(t *testing.
 				continue
 			}
 			if len(unsupported) > 0 {
-				t.Errorf("%s.%s declares %v, which meshcore/jsonschema does not implement — it would be silently ignored by our own strict check and ENFORCED by a compliant client, so the two would disagree about the same payload. Implement the keyword in the validator or drop it from the schema; do not leave the build green.",
+				t.Errorf("%s.%s declares %v, which internal/jsonschema does not implement — it would be silently ignored by our own strict check and ENFORCED by a compliant client, so the two would disagree about the same payload. Implement the keyword in the validator or drop it from the schema; do not leave the build green.",
 					tool.Name, sch.kind, unsupported)
 			}
 		}

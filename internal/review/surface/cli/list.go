@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/app"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/setup"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // list reports the configured adapters, model catalog and profiles from the setup manager's
@@ -25,6 +25,7 @@ type listAdapter struct {
 	Configured                 bool   `json:"configured"`
 	Path                       string `json:"path,omitempty"`
 	IsACP                      bool   `json:"isAcp"`
+	IsHTTP                     bool   `json:"isHttp,omitempty"`
 	IdentityEvidenceCapability string `json:"identityEvidenceCapability,omitempty"`
 	SpecOnly                   bool   `json:"specOnly,omitempty"`
 }
@@ -74,8 +75,8 @@ func runList(args []string, out, errw io.Writer) int {
 	fs.SetOutput(errw)
 	cliflags.Style(fs, "aimesh review list")
 	asJSON := fs.Bool("json", false, "emit a machine-readable projection (adapters + profiles) instead of a human summary")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, out); stop {
+		return exit
 	}
 	a, err := app.New(app.Options{})
 	if err != nil {
@@ -103,7 +104,7 @@ func buildListView(mgr *setup.Manager) listView {
 	for _, av := range mgr.AdapterViews() {
 		view.Adapters = append(view.Adapters, listAdapter{
 			Name: av.Name, DisplayName: av.DisplayName,
-			Configured: av.Configured, Path: av.Path, IsACP: av.IsACP,
+			Configured: av.Configured, Path: av.Path, IsACP: av.IsACP, IsHTTP: av.IsHTTP,
 			IdentityEvidenceCapability: av.ModelIdentity, SpecOnly: av.SpecOnly,
 		})
 	}
@@ -111,7 +112,7 @@ func buildListView(mgr *setup.Manager) listView {
 	// position. exploremesh's list gates it the same way.
 	if fake.Enabled() {
 		fakeRow := listAdapter{Name: "fake", DisplayName: setup.AdapterDisplayName("fake"), Configured: true,
-			IdentityEvidenceCapability: string(review.EvidenceInvocationTag)}
+			IdentityEvidenceCapability: string(review.EvidenceEnvelope)}
 		at := len(view.Adapters)
 		for i, a := range view.Adapters {
 			if a.Name > "fake" {
@@ -157,6 +158,8 @@ func printList(w io.Writer, view listView) {
 		switch {
 		case a.IsACP:
 			kind = "ACP"
+		case a.IsHTTP:
+			kind = "HTTP"
 		case a.Name == "fake":
 			kind = "fake"
 		}

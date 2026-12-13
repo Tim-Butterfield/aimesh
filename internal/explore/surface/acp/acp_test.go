@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	corefake "github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	corefake "github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/pipeline"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -28,6 +28,8 @@ import (
 type fakeExplorer struct {
 	block chan struct{}
 	err   error
+	// partial is the result returned with err, as the pipeline returns what it gathered before a halt.
+	partial pipeline.Result
 	// gotRaw captures the last RawTask the server handed it (so a test can assert criteria-via-_meta).
 	gotRaw *schema.RawTask
 	// gotPlan captures the last PANEL the server handed it (so a test can assert the composed panel ran).
@@ -35,6 +37,8 @@ type fakeExplorer struct {
 	// gotOpts captures the last Options — how a test proves a per-turn parameter was PLUMBED to the
 	// pipeline rather than merely accepted off the wire.
 	gotOpts pipeline.Options
+	// eventMsg, when set, replaces the progress event's message.
+	eventMsg string
 }
 
 func (f *fakeExplorer) Run(ctx context.Context, plan roster.Plan, raw schema.RawTask, opts pipeline.Options, onEvent func(audit.EventLine)) (pipeline.Result, error) {
@@ -53,7 +57,11 @@ func (f *fakeExplorer) Run(ctx context.Context, plan roster.Plan, raw schema.Raw
 		}}, nil
 	}
 	if onEvent != nil {
-		onEvent(audit.EventLine{Timestamp: "2026-01-01T00:00:00Z", Level: "info", EventType: "formulate_start", Message: "collator formulating"})
+		msg := "collator formulating"
+		if f.eventMsg != "" {
+			msg = f.eventMsg
+		}
+		onEvent(audit.EventLine{Timestamp: "2026-01-01T00:00:00Z", Level: "info", EventType: "formulate_start", Message: msg})
 	}
 	if f.block != nil {
 		select {
@@ -63,10 +71,10 @@ func (f *fakeExplorer) Run(ctx context.Context, plan roster.Plan, raw schema.Raw
 		}
 	}
 	if f.err != nil {
-		return pipeline.Result{}, f.err
+		return f.partial, f.err
 	}
 	return pipeline.Result{
-		Formulation:    schema.Formulation{Source: schema.FormulationFreeMap},
+		Formulation:    schema.Formulation{Source: schema.FormulationFreeSource},
 		CollatorStatus: schema.IdentityVerified,
 		Envelopes:      []schema.Envelope{{}, {}},
 		Output:         schema.CollatorOutput{SynthesisSummary: "synthesized", Findings: []schema.Finding{{Statement: "f1"}}},
@@ -208,6 +216,49 @@ func TestServer_HappyPath_PromptResponseAndProgress(t *testing.T) {
 	}
 }
 
+// Progress messages can embed drop reasons and errors, so they reach the client path-redacted; a halt
+// that left a degraded artifact carries it in the error data.
+func TestServer_ProgressIsRedactedAndHaltCarriesDegraded(t *testing.T) {
+	deg := schema.Degrade(schema.EmergentSpace, "map", schema.DegradedCollatorUnavailable, "gone", []schema.Envelope{{}}, "")
+	exp := &fakeExplorer{
+		eventMsg: `explorer dropped: exec "/Users/me/My Project/bin/cli" failed`,
+		err:      fault.New(fault.Adapter, "collator unavailable").WithReason("collator_unavailable"),
+		partial:  pipeline.Result{Degraded: &deg},
+	}
+	client, stop := serve(t, exp)
+	defer stop()
+	client.Call("initialize", map[string]any{"protocolVersion": 1})
+	sn, _ := client.Call("session/new", map[string]any{})
+	sid, _ := sn.Result["sessionId"].(string)
+	resp, notes, err := client.CallCollecting("session/prompt", map[string]any{
+		"sessionId": sid, "prompt": "explore X", "_meta": metaCriteria("c1"),
+	})
+	if err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	saw := false
+	for _, n := range notes {
+		if n.Method != "session/update" {
+			continue
+		}
+		saw = true
+		b, _ := json.Marshal(n.Params)
+		if strings.Contains(string(b), "/Users") || strings.Contains(string(b), "Project") {
+			t.Errorf("a progress update leaked a path: %s", b)
+		}
+	}
+	if !saw {
+		t.Fatal("expected a session/update progress notification")
+	}
+	if resp.Error == nil {
+		t.Fatal("a halt must be a JSON-RPC error")
+	}
+	b, _ := json.Marshal(resp.Error)
+	if !strings.Contains(string(b), `"degraded"`) {
+		t.Errorf("the halt data must carry the degraded artifact: %s", b)
+	}
+}
+
 func TestServer_PurposeOverrideFromMeta(t *testing.T) {
 	exp := &fakeExplorer{}
 	client, stop := serve(t, exp)
@@ -329,6 +380,47 @@ func TestServer_Halt_MapsToExploreHaltError(t *testing.T) {
 	}
 	if resp.Error.Data == nil || resp.Error.Data["haltClass"] == nil || resp.Error.Data["failure"] == nil {
 		t.Errorf("halt error data must carry haltClass + failure, got %v", resp.Error.Data)
+	}
+}
+
+// A halt carries what MCP's halt carries: the reason code to branch on, the executed panel with the
+// dropped explorers named, and the identity caveats with their round. No host path reaches the client.
+func TestServer_HaltDataMatchesMCPAndCarriesNoPaths(t *testing.T) {
+	weak := schema.Envelope{Identity: schema.ExplorerIdentity{Adapter: "fake", Model: "m1"}, IdentityStatus: schema.IdentityUnknown}
+	exp := &fakeExplorer{
+		err: fault.New(fault.Config, "cannot read /Users/someone/secret/run.json").WithReason("too_few_responses"),
+		partial: pipeline.Result{
+			Envelopes: []schema.Envelope{weak},
+			Dropped:   []pipeline.Dropped{{Explorer: schema.ExplorerIdentity{Adapter: "fake", Model: "m2"}, Reason: "exec /opt/tools/bin/m2 failed"}},
+		},
+	}
+	client, stop := serve(t, exp)
+	defer stop()
+	client.Call("initialize", map[string]any{"protocolVersion": 1})
+	sn, _ := client.Call("session/new", map[string]any{})
+	sid, _ := sn.Result["sessionId"].(string)
+	resp, err := client.Call("session/prompt", map[string]any{"sessionId": sid, "prompt": "x", "_meta": metaCriteria("c1")})
+	if err != nil || resp.Error == nil {
+		t.Fatalf("want a halt error, got %v / %v", resp, err)
+	}
+	data := resp.Error.Data
+	if data["reasonCode"] != "too_few_responses" {
+		t.Errorf("reasonCode = %v, want too_few_responses", data["reasonCode"])
+	}
+	panel, _ := data["panel"].(map[string]any)
+	dropped, _ := panel["droppedExplorers"].([]any)
+	if len(dropped) != 1 || dropped[0].(map[string]any)["model"] != "m2" {
+		t.Errorf("panel must name the dropped explorer: %v", panel)
+	}
+	caveats, _ := data["identityCaveats"].([]any)
+	if len(caveats) != 1 || caveats[0].(map[string]any)["round"] != float64(1) {
+		t.Errorf("identityCaveats = %v, want the weak round-1 explorer", caveats)
+	}
+	wire, _ := json.Marshal(resp.Error)
+	for _, leak := range []string{"/Users/someone", "/opt/tools"} {
+		if strings.Contains(string(wire), leak) {
+			t.Errorf("halt response carries host path %q: %s", leak, wire)
+		}
 	}
 }
 

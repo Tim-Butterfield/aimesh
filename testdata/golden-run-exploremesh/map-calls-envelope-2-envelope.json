@@ -1,31 +1,31 @@
 {
-  "id": "env-60414a7b990568b8",
+  "id": "env-540866b66e7907ce",
   "identity": {
     "adapter": "fake",
     "model": "fake-c",
     "effort": "low"
   },
   "identityStatus": "verified",
-  "identityEvidence": "invocation_tag",
+  "identityEvidence": "envelope",
   "order": 2,
-  "payloadHash": "bbf898a75e1c974b5fe5adb96c34d0d37f465904d3cac07fadefed2cf0ea8344",
+  "payloadHash": "e3cbe9639384a44b86bf7c3cae9f56b409b1619aa5d8c917dcc1439d6f1a07b4",
   "response": {
     "assumptions": [
-      "assumption-A"
+      "assumption-C"
     ],
     "claims": [
-      "claim from A"
+      "claim from C"
     ],
     "confidence": 0.75,
-    "evidence": "evidence from explorer A",
+    "evidence": "evidence from explorer C",
     "sources": [
-      "source-A"
+      "source-C"
     ],
     "tradeoffs": [
-      "tradeoff-A"
+      "tradeoff-C"
     ],
     "uncertainties": [
-      "open question from A"
+      "open question from C"
     ]
   }
 }

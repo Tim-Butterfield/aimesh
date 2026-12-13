@@ -108,8 +108,10 @@ type Caps struct {
 // DefaultCaps returns the default projection bounds.
 func DefaultCaps() Caps { return Caps{MaxItems: 200, MaxItemBytes: 512, MaxTotalBytes: 64 << 10} }
 
-// Project applies c to items in order and returns the payload with omission and truncation counts. A caps
-// value with any non-positive field is replaced by DefaultCaps.
+// Project applies c to items in order and returns the payload with omission and truncation counts. Only
+// item text is clipped; the total budget counts the text, the reference and the attribution, so no field
+// of a carried item is unbounded. An omitted item is never also counted as clipped. A caps value with any
+// non-positive field is replaced by DefaultCaps.
 func Project(items []Item, c Caps) Payload {
 	if c.MaxItems <= 0 || c.MaxItemBytes <= 0 || c.MaxTotalBytes <= 0 {
 		c = DefaultCaps()
@@ -122,17 +124,24 @@ func Project(items []Item, c Caps) Payload {
 			continue
 		}
 		text := it.Text
-		if len(text) > c.MaxItemBytes {
+		clipped := len(text) > c.MaxItemBytes
+		if clipped {
 			text = clipUTF8(text, c.MaxItemBytes)
-			it.Truncated = true
-			out.TruncatedItems++
 		}
-		if total+len(text) > c.MaxTotalBytes {
+		size := len(text) + len(it.Ref)
+		for _, a := range it.Attribution {
+			size += len(a.Adapter) + len(a.Model) + len(a.Effort)
+		}
+		if total+size > c.MaxTotalBytes {
 			out.OmittedItems++
 			continue
 		}
-		total += len(text)
+		total += size
 		it.Text = text
+		if clipped {
+			it.Truncated = true
+			out.TruncatedItems++
+		}
 		out.Items = append(out.Items, it)
 	}
 	return out
@@ -223,6 +232,36 @@ func (a Artifact) RenderAsUntrustedData() string {
 	return b.String()
 }
 
+// RenderUntrustedJSON renders model-authored content that is not a round artifact, such as nominations
+// shown to a canonicalizer or the provisional partition shown in the confirmation round: the preamble, then
+// label and body between the untrusted-data delimiters.
+func RenderUntrustedJSON(label string, body []byte) string {
+	var b strings.Builder
+	b.WriteString(UntrustedDataPreamble)
+	b.WriteString("\n\n")
+	b.WriteString(untrustedBegin)
+	b.WriteString("\n")
+	b.WriteString(label)
+	b.WriteString(":\n")
+	b.Write(body)
+	b.WriteString("\n")
+	b.WriteString(untrustedEnd)
+	b.WriteString("\n")
+	return b.String()
+}
+
+// MaxNominationPromptBytes bounds one nomination's raw text where a prompt shows it; longer text is clipped
+// on a UTF-8 boundary and marked.
+const MaxNominationPromptBytes = 512
+
+// ClipForPrompt returns s clipped to MaxNominationPromptBytes, with a marker when it was clipped.
+func ClipForPrompt(s string) string {
+	if len(s) <= MaxNominationPromptBytes {
+		return s
+	}
+	return clipUTF8(s, MaxNominationPromptBytes) + " [clipped by the host]"
+}
+
 // Accepts declares the artifacts a consuming round takes.
 type Accepts struct {
 	Kinds         []Kind `json:"kinds"`
@@ -306,13 +345,66 @@ func NewRound(index int, blind bool, payloadHash string, envelopes []schema.Enve
 	r := Round{
 		index: index, blind: blind, payloadHash: payloadHash,
 		id:        fmt.Sprintf("round-%d", index),
-		envelopes: append([]schema.Envelope(nil), envelopes...),
+		envelopes: cloneEnvelopes(envelopes),
 	}
-	if carried != nil {
-		c := *carried
-		r.carried = &c
-	}
+	r.carried = cloneArtifact(carried)
 	return r
+}
+
+// cloneEnvelopes deep-copies envelopes, including each decoded response and raw body, so a recorded
+// round shares no mutable memory with its caller.
+func cloneEnvelopes(envs []schema.Envelope) []schema.Envelope {
+	if envs == nil {
+		return nil
+	}
+	out := make([]schema.Envelope, len(envs))
+	for i, e := range envs {
+		e.RawResponse = slices.Clone(e.RawResponse)
+		e.Repairs = slices.Clone(e.Repairs)
+		if e.Response != nil {
+			e.Response = cloneJSON(e.Response).(map[string]any)
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// cloneJSON deep-copies a decoded JSON value; values of other types are returned as they are.
+func cloneJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(t))
+		for k, x := range t {
+			m[k] = cloneJSON(x)
+		}
+		return m
+	case []any:
+		s := make([]any, len(t))
+		for i, x := range t {
+			s[i] = cloneJSON(x)
+		}
+		return s
+	default:
+		return v
+	}
+}
+
+// cloneArtifact deep-copies a, or returns nil.
+func cloneArtifact(a *Artifact) *Artifact {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	c.SourceEnvelopeRefs = slices.Clone(a.SourceEnvelopeRefs)
+	c.Payload.Items = make([]Item, len(a.Payload.Items))
+	for i, it := range a.Payload.Items {
+		it.Attribution = slices.Clone(it.Attribution)
+		c.Payload.Items[i] = it
+	}
+	if a.Payload.Items == nil {
+		c.Payload.Items = nil
+	}
+	return &c
 }
 
 // Index returns the round's 1-based position.
@@ -327,21 +419,16 @@ func (r Round) ID() string { return r.id }
 // PayloadHash returns the hash of the payload every explorer in the round received.
 func (r Round) PayloadHash() string { return r.payloadHash }
 
-// Envelopes returns a copy of the round's envelopes in panel order.
+// Envelopes returns a deep copy of the round's envelopes in panel order.
 func (r Round) Envelopes() []schema.Envelope {
-	out := make([]schema.Envelope, len(r.envelopes))
-	copy(out, r.envelopes)
-	return out
+	if r.envelopes == nil {
+		return []schema.Envelope{}
+	}
+	return cloneEnvelopes(r.envelopes)
 }
 
-// Carried returns a copy of the artifact the round received, or nil.
-func (r Round) Carried() *Artifact {
-	if r.carried == nil {
-		return nil
-	}
-	c := *r.carried
-	return &c
-}
+// Carried returns a deep copy of the artifact the round received, or nil.
+func (r Round) Carried() *Artifact { return cloneArtifact(r.carried) }
 
 // MarshalJSON encodes the round's unexported fields.
 func (r Round) MarshalJSON() ([]byte, error) {
@@ -362,9 +449,20 @@ type Shown struct {
 	ContentHash string                  `json:"contentHash"`
 }
 
-// Mediation records one later round's carried artifact and the digest shown to each explorer.
+// Mediation records one later round's carried artifact, the digest shown to each explorer the prompt
+// reached, and how the panel took part in the round.
 type Mediation struct {
-	RoundIndex int      `json:"roundIndex"`
-	Artifact   Artifact `json:"artifact"`
-	ShownTo    []Shown  `json:"shownTo"`
+	RoundIndex    int            `json:"roundIndex"`
+	Artifact      Artifact       `json:"artifact"`
+	ShownTo       []Shown        `json:"shownTo"`
+	Participation *Participation `json:"participation,omitempty"`
+}
+
+// Participation is one later round's panel outcome, counted by the host: explorers dispatched, those
+// that answered with a position, those dropped, and those that deliberately abstained.
+type Participation struct {
+	Dispatched           int `json:"dispatched"`
+	Eligible             int `json:"eligible"`
+	TechnicalAbsence     int `json:"technicalAbsence"`
+	DeliberateAbstention int `json:"deliberateAbstention"`
 }

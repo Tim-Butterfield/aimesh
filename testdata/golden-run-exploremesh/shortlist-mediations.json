@@ -9,15 +9,26 @@
       },
       "schemaVersion": 1,
       "producerRoundId": "round-1",
-      "contentHash": "5a95cd020ccd0db6e2fe9cab38898c684e77102e3b107ce4b201ee3640bdda5f",
+      "contentHash": "7a1db6fe26483bcd2f90e99902a7345b9280000f3b6fa9015f59d6797054eca6",
       "sourceEnvelopeRefs": [
+        "envelope#2",
         "envelope#0",
-        "envelope#1",
-        "envelope#2"
+        "envelope#1"
       ],
       "trust": "host_derived",
       "payload": {
         "items": [
+          {
+            "ref": "canon-3",
+            "text": "candidate-C (nominated as: candidate-C)",
+            "attribution": [
+              {
+                "adapter": "fake",
+                "model": "fake-c",
+                "effort": "low"
+              }
+            ]
+          },
           {
             "ref": "canon-1",
             "text": "SQLite (nominated as: SQLite)",
@@ -26,16 +37,17 @@
                 "adapter": "fake",
                 "model": "fake-a",
                 "effort": "high"
-              },
+              }
+            ]
+          },
+          {
+            "ref": "canon-2",
+            "text": "MySQL (nominated as: MySQL)",
+            "attribution": [
               {
                 "adapter": "fake",
                 "model": "fake-b",
                 "effort": "medium"
-              },
-              {
-                "adapter": "fake",
-                "model": "fake-c",
-                "effort": "low"
               }
             ]
           },
@@ -71,7 +83,7 @@
           "effort": "high"
         },
         "roundIndex": 2,
-        "contentHash": "5a95cd020ccd0db6e2fe9cab38898c684e77102e3b107ce4b201ee3640bdda5f"
+        "contentHash": "7a1db6fe26483bcd2f90e99902a7345b9280000f3b6fa9015f59d6797054eca6"
       },
       {
         "explorer": {
@@ -80,7 +92,7 @@
           "effort": "medium"
         },
         "roundIndex": 2,
-        "contentHash": "5a95cd020ccd0db6e2fe9cab38898c684e77102e3b107ce4b201ee3640bdda5f"
+        "contentHash": "7a1db6fe26483bcd2f90e99902a7345b9280000f3b6fa9015f59d6797054eca6"
       },
       {
         "explorer": {
@@ -89,8 +101,14 @@
           "effort": "low"
         },
         "roundIndex": 2,
-        "contentHash": "5a95cd020ccd0db6e2fe9cab38898c684e77102e3b107ce4b201ee3640bdda5f"
+        "contentHash": "7a1db6fe26483bcd2f90e99902a7345b9280000f3b6fa9015f59d6797054eca6"
       }
-    ]
+    ],
+    "participation": {
+      "dispatched": 3,
+      "eligible": 3,
+      "technicalAbsence": 0,
+      "deliberateAbstention": 0
+    }
   }
 ]

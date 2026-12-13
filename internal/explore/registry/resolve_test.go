@@ -1,12 +1,17 @@
 package registry
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
+	"github.com/Tim-Butterfield/modelcall/shell"
 
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // planOf builds a validated plan from an explorer/collator triple set (2 explorers is the roster minimum).
@@ -120,32 +125,37 @@ func TestBuild_PathOverrideApplied(t *testing.T) {
 	}
 }
 
-// TestBuild_ACPInstanceWinsOverShellRecipe pins the PRECEDENCE when one name exists in both maps: Build
-// layers the user-defined ACP instances OVER the code-owned shell recipes, so a user who configures an
-// ACP instance under a recipe's name gets THEIR agent. The precedence is load-bearing (it is how a user
-// overrides a shipped recipe) and silent either way, so it is pinned rather than left to `maps.Copy`.
-func TestBuild_ACPInstanceWinsOverShellRecipe(t *testing.T) {
-	plan := planOf(t, roster.Roster{
-		Explorers: []roster.Explorer{
-			{Adapter: "codex-cli", Model: "m1", Effort: "high"},
-			{Adapter: FakeAdapter, Model: "m2", Effort: "high"},
-		},
-		Collator: roster.Collator{Adapter: FakeAdapter, Model: "mc", Effort: "high"},
-	})
-	insts := map[string]acpagent.Instance{
-		"codex-cli": {Name: "codex-cli", Detect: "codex", Path: "/opt/bin/codex-acp"},
+// TestResolveACPInstances_RefusesAShippedName: an ACP instance configured under a shipped adapter's
+// name would replace that adapter for every roster seat naming it, so loading the configuration is
+// refused, naming the file, the entry and the shipped adapter, rather than shadowing or dropping it.
+func TestResolveACPInstances_RefusesAShippedName(t *testing.T) {
+	shipped := adapterinfo.Shipped()[0]
+	home := t.TempDir()
+	t.Setenv(localstate.HomeEnvVar, home)
+	p := adapterlocations.FilePath(filepath.Join(home, localstate.HomeDirName))
+	if err := adapterlocations.Write(p, adapterlocations.Locations{ACPAdapters: map[string]adapterlocations.ACPInstance{
+		shipped:        {Path: "/opt/bin/other-acp"},
+		"my-acp-agent": {Path: "/opt/bin/my-agent"},
+	}}); err != nil {
+		t.Fatal(err)
 	}
-	// The shell path override for the SAME name is supplied too, so the test proves which map won rather
-	// than which map happened to be non-empty.
-	reg, unknown := Build(plan, map[string]string{"codex-cli": "/usr/bin/codex"}, insts, 0)
-	if len(unknown) != 0 {
-		t.Fatalf("unexpected unknown adapters: %v", unknown)
+	insts, err := ResolveACPInstances(t.TempDir())
+	if err == nil {
+		t.Fatalf("ResolveACPInstances = %v; want a refusal of the instance named %q", insts, shipped)
 	}
-	aa, ok := reg["codex-cli"].(*acpagent.Adapter)
-	if !ok {
-		t.Fatalf("codex-cli resolved to %T, want *acpagent.Adapter (the ACP instance must win)", reg["codex-cli"])
+	for _, want := range []string{p, "acpAdapters." + shipped, "shipped adapter \"" + shipped + "\""} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
 	}
-	if aa.Path != "/opt/bin/codex-acp" {
-		t.Errorf("the winning adapter carries Path %q, want the ACP instance's path", aa.Path)
+
+	// Without the clashing entry the same file loads.
+	if err := adapterlocations.Write(p, adapterlocations.Locations{ACPAdapters: map[string]adapterlocations.ACPInstance{
+		"my-acp-agent": {Path: "/opt/bin/my-agent"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if insts, err := ResolveACPInstances(t.TempDir()); err != nil || insts["my-acp-agent"].Path != "/opt/bin/my-agent" {
+		t.Errorf("ResolveACPInstances = %v, %v; want the non-clashing instance", insts, err)
 	}
 }

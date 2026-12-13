@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/surface/runview"
 )
 
 // This file holds the MCP server's tool input and output schemas and its initialize instructions. The
@@ -35,7 +38,7 @@ const slotSchema = `{
   "additionalProperties": false,
   "required": ["adapter", "model"],
   "properties": {
-    "adapter": {"type": "string", "description": "An adapter this server was launched with, as reported by the list tool. Never a path or a binary name."},
+    "adapter": {"type": "string", "description": "An adapter this server was launched with, as reported by the explore_list tool. Never a path or a binary name."},
     "model": {"type": "string", "description": "The exact model identifier this adapter's CLI accepts. Look it up for your adapter and the license it runs under; this server passes it through verbatim and does not validate it."},
     "effort": {"type": "string", "description": "Optional reasoning-effort label; a different effort is a genuinely different vantage, so it is part of the seat's identity."}
   }
@@ -46,7 +49,7 @@ var panelSchema = fmt.Sprintf(`{
   "type": "object",
   "additionalProperties": false,
   "required": ["explorers", "collator"],
-  "description": "Which explorers run. Required: every exploration composes its own panel from the adapters in the list tool.",
+  "description": "Which explorers run. Required: every exploration composes its own panel from the adapters the explore_list tool reports.",
   "properties": {
     "explorers": {"type": "array", "minItems": %d, "maxItems": %d, "items": %s, "description": "The ordered explorer seats. Duplicated (adapter, model, effort) triples are rejected: an identical triple adds no independent vantage."},
     "collator": %s
@@ -71,11 +74,13 @@ var commonProps = fmt.Sprintf(`
     "panel": %s,
     "canonicalizers": %s,
     "waitSeconds": {"type": "integer", "minimum": 1, "maximum": %d, "default": %d, "description": "How long to wait inline for the run to finish. If it finishes in time you get the full result; otherwise you get {runId, state:\"running\"} and poll explore_run_status / fetch explore_run_result."},
-    "maxParallel": {"type": "integer", "minimum": 1, "description": "How many explorers may invoke their model CLI AT ONCE. Omitted: the whole panel runs in parallel. Lower it when the machine cannot host that many provider CLIs at once (each is a real subprocess; a local model also loads weights) or to stay under a provider rate limit. It bounds PARALLELISM only — every explorer in the panel still answers, so the result is unchanged and only the wall clock moves."},
+    "maxParallel": {"type": "integer", "minimum": 0, "description": "How many explorers may invoke their model CLI AT ONCE. Omitted or 0: the whole panel runs in parallel. Lower it when the machine cannot host that many provider CLIs at once (each is a real subprocess; a local model also loads weights) or to stay under a provider rate limit. It bounds PARALLELISM only — every explorer in the panel still answers, so the result is unchanged and only the wall clock moves."},
+    "callTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": %d, "default": %d, "description": "The time limit, in seconds, for EACH single model call of the run. An explorer whose call runs past it is dropped. Raise it for a slow model at high effort. It must not exceed this server's whole-run budget (its --turn-timeout launch flag): a larger value is refused, because the run would be cut off by that budget first. Out-of-range values are refused, never clamped."},
     "dryRun": {"type": "boolean", "description": "Resolve everything and spend NOTHING. The panel convenes nobody: the task contract, the round contract, the terminal contract and the canonicalizer derivation all run, then the call stops before the identity pre-flight — an exploration's FIRST model call — and answers with 'dryRun': true and a 'shape' block: the panel, every stage that would be called, the exact model-call total, and the exact round-1 prompt every explorer would receive. Every configuration error a real run would raise is raised here too, for free, including a dual-canonicalizer plan that cannot yield two independent identities. Two things it does NOT do: it makes no claim that any adapter is reachable (proving that means calling it, which is what the pre-flight is), and it writes no run directory (there is no exploration to record)."},
     "verifyReadiness": {"type": "boolean", "description": "Before the run, ask every distinct adapter/model/effort the panel names whether it can do real work — one bounded one-token call each, which SPENDS. An agent blocked on login, folder trust or an identifier its license cannot use halts the run before the panel is paid for. With dryRun the calls are priced in shape and none is made."},
     "idempotencyKey": {"type": "string", "maxLength": 200, "description": "Optional caller-supplied key. Repeating a call with the same key returns the EXISTING run instead of spending again — use it when retrying."}`,
-	panelSchema, canonicalizersSchema, MaxWaitSeconds, DefaultWaitSeconds)
+	panelSchema, canonicalizersSchema, MaxWaitSeconds, DefaultWaitSeconds,
+	int(calltimeout.Max/time.Second), int(calltimeout.Default/time.Second))
 
 // exploreInputSchema is the input schema of the explore tool, which starts a run in any mode. mode is
 // required so the same call means the same thing on every install.
@@ -148,7 +153,7 @@ const governanceSchema = `{
 
 const identityCaveatsSchema = `{
     "type": "array",
-    "description": "Every seat whose model identity could NOT be verified, with the evidence tier behind it. ALWAYS present; an empty array is the positive statement that every seat was verified. Every listed seat PARTICIPATED FULLY — identity is recorded, never used to include or exclude a response, because an adapter can be asked to use a model but cannot be made to prove it did. Report these to the reader; do not down-weight or discard the findings they contributed to.",
+    "description": "Every seat whose model identity could NOT be verified on a call, with the evidence tier behind it; an explorer is listed once per round (and for its confirmation reply) whose call was weak. ALWAYS present; an empty array is the positive statement that every seat was verified. Every listed seat PARTICIPATED FULLY — identity is recorded, never used to include or exclude a response, because an adapter can be asked to use a model but cannot be made to prove it did. Report these to the reader; do not down-weight or discard the findings they contributed to.",
     "items": {
       "type": "object",
       "required": ["role", "identityStatus"],
@@ -157,7 +162,9 @@ const identityCaveatsSchema = `{
         "adapter": {"type": "string"},
         "model": {"type": "string"},
         "effort": {"type": "string"},
-        "identityStatus": {"type": "string", "enum": ["self_reported", "unknown", "mismatch"]},
+        "round": {"type": "integer", "description": "For an explorer: the round whose call carried this verdict (1 is the blind round)."},
+        "phase": {"type": "string", "description": "For an explorer's confirmation-round reply: confirm."},
+        "identityStatus": {"type": "string", "enum": ["self_reported", "unknown", "observed", "ambiguous", "accepted", "reported", "mismatch"]},
         "identityEvidence": {"type": "string"},
         "caveat": {"type": "string"}
       }
@@ -167,7 +174,7 @@ const identityCaveatsSchema = `{
 const panelEchoSchema = `{
     "type": "object",
     "required": ["requested", "executed"],
-    "description": "The panel as REQUESTED and as EXECUTED. ALWAYS present, and always both halves: a seat that was dropped is only visible by comparing them.",
+    "description": "The panel as REQUESTED and as EXECUTED. ALWAYS present, and always both halves: a seat that was dropped is named in executed.droppedExplorers.",
     "properties": {
       "requested": {
         "type": "object",
@@ -185,12 +192,14 @@ const panelEchoSchema = `{
         "properties": {
           "explorers": {"type": "array", "items": {"type": "object"}},
           "collator": {"type": "object"},
-          "canonicalizers": {"type": "array", "items": {"type": "object"}, "description": "The identities that proposed the canonicalization. Empty when the host derived them — canonicalizerSource says which."},
+          "canonicalizers": {"type": "array", "items": {"type": "object"}, "description": "The identities that proposed the canonicalization, in call order, a substitute in place of the call it replaced. Before canonicalization runs, or in a run without it, the requested identities, empty when the host derives them — canonicalizerSource says which."},
           "canonicalizerSource": {"type": "string", "enum": ["explicit", "derived"], "description": "WHO CHOSE the canonicalizers: explicit (the call or the profile named them) or derived (the host picked them — slot a the collator, slot b the first explorer by preference order that differs from it). ALWAYS present: two independent canonicalizers decide which merges hold, so which merges hold depends on who chose them, and a result that reported the identities without their provenance left that unanswerable."},
         "canonicalizerIndependence": {"type": "string", "enum": ["distinct_models", "shared_model"], "description": "WHAT THAT CHOICE BOUGHT, on a run that used two canonicalizers. distinct_models: the pair runs two different models, which is the evidence the merge-agreement rule was designed around. shared_model: both run the SAME model through different adapters — allowed, because a panel is configured deliberately, but every corroboration count in this result is then weaker evidence, since the two proposers share priors and their errors correlate. Report it alongside any count you surface; absent on a single-canonicalizer or non-canonicalizing mode."},
+          "canonicalizerSubstitutions": {"type": "array", "items": {"type": "object", "required": ["role", "phase", "original", "reason", "substitute"], "properties": {"role": {"type": "string"}, "phase": {"type": "string", "enum": ["preflight", "canonicalize"]}, "original": {"type": "object"}, "reason": {"type": "string", "description": "Why the original was unavailable: model_unavailable (the executor does not offer the model) or quota_exhausted (rate limit, usage window, credit or payment exhausted)."}, "detail": {"type": "string"}, "passedOver": {"type": "array", "items": {"type": "object"}, "description": "Candidates that were also unavailable before the substitute answered."}, "substitute": {"type": "object"}}}, "description": "Present only when the host replaced a canonicalizer-b IT DERIVED because its provider was unavailable: each entry names the original identity, why it failed, and the substitute — the next explorer in preference order whose adapter or model differs from the collator's — which then proposed in its place (ledger attribution names the substitute). An explicit pair is never replaced, and a proven identity mismatch is never substituted past. Report it alongside any count you surface."},
           "selected": {"type": "integer"},
           "configured": {"type": "integer"},
-          "dropped": {"type": "integer"}
+          "dropped": {"type": "integer"},
+          "droppedExplorers": {"type": "array", "items": {"type": "object"}, "description": "On a finished run: each explorer that did not contribute, with the host's reason. executed.explorers is the plan and still lists them."}
         }
       }
     }
@@ -202,7 +211,8 @@ const haltProps = `
       "exitCode": {"type": "integer", "description": "The shared aimesh halt taxonomy exit code (3 config, 4 adapter, 5 model/identity, 7 policy/cap, 8 internal)."},
       "haltClass": {"type": "string"},
       "reasonCode": {"type": "string", "description": "The stable machine reason code. Branch on this, never on the message."},
-      "failure": {"type": "object", "description": "The sanitized, capped breakdown: which seats were dropped and why."}`
+      "failure": {"type": "object", "description": "The sanitized, capped breakdown: which seats were dropped and why."},
+      "degraded": {"type": "object", "description": "Present only when the halt left a degraded artifact: the responses gathered before the halt, labelled as degraded (degradedClass, degradedReason, degradedDetail, label, envelopes, claimIndex, degradedRegister). It is NOT a result; report it as what was gathered before the run failed."}`
 
 // runResultSchema is the output schema of explore and explore_run_result: a oneOf with one branch per
 // state (running, complete, halted, cancelled), each with a const state so exactly one branch matches.
@@ -238,7 +248,8 @@ var runResultSchema = fmt.Sprintf(`{
         "panel": %s,
         "governance": %s,
         "identityCaveats": %s,
-        "result": {"type": "object", "description": "The mode's own terminal detail."},
+        "result": %s,
+        "narrativeUnavailable": {"type": "string", "description": "Present only when a fixed-space run (compare, forecast) completed WITHOUT the collator's narrative: the reason the narrative call or its parse failed. Every value in the result was computed by the host before that call, so the result is complete; only its explanation is missing. Report it alongside the result."},
         "dryRun": {"type": "boolean", "description": "Present and true ONLY when the call asked for dryRun. The CALL completed; the exploration did not happen. Do not read the empty result as a finding: nothing was explored because nothing was called. It is exploremesh's form of reviewmesh's status 'planned', and it always travels with 'shape'."},
         "shape": %s
       }
@@ -273,12 +284,97 @@ var runResultSchema = fmt.Sprintf(`{
       }
     }
   ]
-}`, panelEchoSchema, panelEchoSchema, governanceSchema, identityCaveatsSchema, runShapeSchema,
+}`, panelEchoSchema, panelEchoSchema, governanceSchema, identityCaveatsSchema, modeResultSchema, runShapeSchema,
 	panelEchoSchema, identityCaveatsSchema, haltProps,
 	panelEchoSchema, identityCaveatsSchema, haltProps)
 
+// inlineListSchema is a result list projected inline (see runview.InlineResult): the items, the total, and
+// an explicit truncation mark.
+var inlineListSchema = fmt.Sprintf(`{
+        "type": "object",
+        "required": ["items", "total", "truncated"],
+        "properties": {
+          "items": {"type": "array", "items": {"type": "object"}},
+          "total": {"type": "integer", "minimum": 0, "description": "How many items the result holds, whether or not all of them are inline."},
+          "truncated": {"type": "boolean", "description": "True when items holds only the first part of the list (at most %d items or %d KiB). Never assume a truncated list is the whole result."},
+          "note": {"type": "string", "description": "Present when truncated: where the complete list is."}
+        }
+      }`, runview.MaxInlineItems, runview.MaxInlineBytes>>10)
+
+// modeResultSchema is the complete branch's `result` block: the mode's terminal detail and, for the modes
+// whose result is a list, the list itself.
+var modeResultSchema = fmt.Sprintf(`{
+      "type": "object",
+      "description": "The mode's own terminal detail and its whole result: every list, in the same order and with the same host-computed values the CLI prints. A list key ending in List holds the items its count key (without the suffix) counts.",
+      "properties": {
+        "summary": {"type": "string"},
+        "findingList": %s,
+        "disagreementList": %s,
+        "rationale": {"type": "string", "description": "synthesize: the collator's account of the selection and the grafts. Model prose."},
+        "componentProvenanceList": %s,
+        "minorityReportList": %s,
+        "clusters": %s,
+        "proposedDimensions": {"type": "array", "items": {"type": "string"}, "description": "catalog: the distinguishing axes the canonicalizer proposed. Not decision criteria."},
+        "coverageNotes": {"type": "string", "description": "catalog: the canonicalizer's coverage notes. Model prose."},
+        "register": %s,
+        "survivingStrengthList": %s,
+        "ranking": %s,
+        "rejectList": %s,
+        "conditionalRanking": {"type": "object", "description": "shortlist: present when a contested mapping in the candidate universe makes the whole ranking conditional. No ranking entry then carries the definitive ranked label. Holds the count of contested mappings, the contested canonical ids and the host's note."},
+        "cells": %s,
+        "paretoEntries": %s,
+        "dominatedList": %s,
+        "excludedByFilterList": %s,
+        "incomparableList": %s,
+        "missingEvidenceList": %s,
+        "scalarOrder": %s,
+        "individualEstimates": %s,
+        "outlierList": %s,
+        "rejectedEstimateList": %s,
+        "assumptions": %s,
+        "degraded": {"type": "boolean", "description": "Present and true when the terminal stage could not run and the result is the DEGRADED artifact: raw attributed envelopes, not a collation. The run state is still complete."},
+        "degradedClass": {"type": "string"},
+        "degradedReason": {"type": "string"},
+        "degradedDetail": {"type": "string"},
+        "label": {"type": "string"},
+        "envelopes": %s,
+        "claimIndex": %s,
+        "degradedRegister": %s
+      }
+    }`,
+	describe(inlineListSchema, "map: the collated findings with their resolved citations."),
+	describe(inlineListSchema, "map: the disagreement register, each subject with every explorer's position."),
+	describe(inlineListSchema, "synthesize: each grafted component attributed to its explorer."),
+	describe(inlineListSchema, "synthesize: the rejected alternatives, each attributed, with why it was not chosen."),
+	describe(inlineListSchema, "catalog: the canonical entities, each with its attributed raw nominations and single-source flag."),
+	describe(inlineListSchema, "challenge and ai-collab: the finding register, most severe first, each entry with its host corroboration claim and attributed findings."),
+	describe(inlineListSchema, "challenge: findings cross-review refuted and no reviewer deepened."),
+	describe(inlineListSchema, "shortlist: the ranked candidates in tally order, each with its host tally (score, approvals, support) and ballot claim. A BALLOT, not a consensus. A candidate no ballot placed is never ranked, so this list can be shorter than the cut."),
+	describe(inlineListSchema, "shortlist: the candidates not shortlisted (below the cut, or placed on no ballot), each with the host's reason."),
+	describe(inlineListSchema, "compare: every declared cell with every attributed value."),
+	describe(inlineListSchema, "compare: the Pareto frontier after the filter gate. A set with no winner."),
+	describe(inlineListSchema, "compare: the dominated options, each with what dominates it."),
+	describe(inlineListSchema, "compare: the options a filter excluded, with the failing filter."),
+	describe(inlineListSchema, "compare: the options that could not be compared, with why."),
+	describe(inlineListSchema, "compare: the cells no explorer could judge."),
+	describe(inlineListSchema, "compare: the weighted scalar order, present only when the caller declared a weight on every scored axis. A view of the matrix under those weights, not a verdict."),
+	describe(inlineListSchema, "forecast: the attributed individual estimates the host pooled, outliers included."),
+	describe(inlineListSchema, "forecast: the flagged estimates with the host's reasoning. They remain in the aggregate."),
+	describe(inlineListSchema, "forecast: the responses that yielded no usable estimate, with the reason."),
+	describe(inlineListSchema, "forecast: the attributed assumptions the explorers stated."),
+	describe(inlineListSchema, "degraded: the raw attributed round-1 envelopes."),
+	describe(inlineListSchema, "degraded (emergent space): the mechanical claim index."),
+	describe(inlineListSchema, "degraded (fixed space): the host register."))
+
+// describe returns the object schema s with a description added.
+func describe(s, description string) string {
+	q, _ := json.Marshal(description)
+	return strings.Replace(s, `"type": "object",`, `"type": "object", "description": `+string(q)+`,`, 1)
+}
+
 // runShapeSchema describes a dry run's shape block. modelCalls is a single exact number because the mode
-// fixes the round count; only a halt lowers the real total.
+// fixes the round count; only a halt lowers the real total, and only a canonicalizer-b substitution raises
+// it, by at most maxSubstitutionCalls.
 const runShapeSchema = `{
     "type": "object",
     "required": ["mode", "explorers", "collator", "rounds", "policy", "modelCalls", "calls", "payload"],
@@ -293,7 +389,9 @@ const runShapeSchema = `{
       "rounds": {"type": "integer", "description": "Fixed by the mode contract."},
       "policy": {"type": "object", "description": "The mode's governance grade: dual, confirm, ballot, and which terminal contract it declares. These flags decide most of what the run costs."},
       "maxParallel": {"type": "integer", "description": "Bounds wall clock, never cost."},
-      "modelCalls": {"type": "integer", "description": "The EXACT total for a run that completes — not a range. Report it as given."},
+      "callTimeoutSeconds": {"type": "integer", "description": "The per-call limit, in seconds, each model call would run under."},
+      "modelCalls": {"type": "integer", "description": "The EXACT total for a run that completes — not a range. Report it as given, with maxSubstitutionCalls when present."},
+      "maxSubstitutionCalls": {"type": "integer", "description": "Present only for a host-derived dual canonicalizer pair: the most calls that replacing an unavailable canonicalizer-b could add to modelCalls (a pre-flight and a canonicalize call per fallback explorer tried)."},
       "calls": {"type": "array", "items": {"type": "object"}, "description": "The per-stage breakdown in execution order, including stages that cost nothing (a terminal collation the host composes in-process is listed with 0 calls, so it is visibly free rather than apparently forgotten)."},
       "payload": {"type": "object", "description": "What the blind round would carry: the exact prompt bytes every explorer receives, its length, the payload hash the run will record, and the response fields the app-owned schema requires. Rounds 2+ carry material derived from round 1 and cannot be shown — it does not exist yet."}
     }
@@ -327,7 +425,7 @@ const listOutputSchema = `{
         "required": ["name", "kind", "available"],
         "properties": {
           "name": {"type": "string"},
-          "kind": {"type": "string", "enum": ["shell", "fake"]},
+          "kind": {"type": "string", "enum": ["shell", "http", "fake"]},
           "available": {"type": "boolean"},
           "reason": {"type": "string"},
           "source": {"type": "string", "enum": ["flag", "env"], "description": "Where the operator named the adapter."},
@@ -336,7 +434,7 @@ const listOutputSchema = `{
       }
     },
     "modes": {"type": "array", "items": {"type": "string"}},
-    "limits": {"type": "object", "description": "The admission limits in force on this server."},
+    "limits": {"type": "object", "description": "Run counters (runsInFlight, runsStarted; informational, since the server bounds no number of runs) and the per-call bounds it enforces: panel size, wait time and argument size."},
     "note": {"type": "string"}
   }
 }`
@@ -420,7 +518,7 @@ func allowedFor(m string) map[string]bool {
 // modeBranches returns the oneOf branches for exploreInputSchema, generated from modeInputRules. Each branch
 // fixes mode to a const, requires that mode's parameters and forbids the other mode-specific ones.
 //
-// It uses oneOf, not and anyOf rather than if/then because meshcore/jsonschema does not implement if/then,
+// It uses oneOf, not and anyOf rather than if/then because internal/jsonschema does not implement if/then,
 // and vocabulary_test.go fails on keywords that validator would ignore.
 func modeBranches() string {
 	branches := make([]string, 0, len(allModes))
@@ -477,10 +575,10 @@ How the tools relate:
   A parameter belonging to a different mode is REFUSED, not ignored: passing an artifact to a map
   run fails rather than quietly running a map that never saw it.
 - Runs are JOB-SHAPED. If a run does not finish within waitSeconds you get {runId, state:"running"} — poll explore_run_status, then fetch explore_run_result. Do not re-issue the explore call: pass the same idempotencyKey and you will get the existing run back rather than paying twice.
-- list and doctor are read-only reporting. Call list FIRST to see which adapters this server was launched with.
+- explore_list and explore_doctor are read-only reporting. Call explore_list FIRST to see which adapters this server was launched with.
 
 Composing a panel:
-- Every explore call composes its own "panel": at least two explorers and a collator. Each seat names an adapter from list and the exact model identifier that adapter's CLI accepts. Look the identifier up for your adapter and the license it runs under; this server passes it through verbatim and does not validate it.
+- Every explore call composes its own "panel": at least two explorers and a collator. Each seat names an adapter from explore_list and the exact model identifier that adapter's CLI accepts. Look the identifier up for your adapter and the license it runs under; this server passes it through verbatim and does not validate it.
 - Use verifyReadiness to check that the panel's agents can do real work before a full run, and dryRun to price one.
 
 Rules that matter for how you report a result:
@@ -488,6 +586,8 @@ Rules that matter for how you report a result:
 - ALWAYS surface the governance block and the identity caveats. A claim count without its withheld tally presents a contested result as a settled one; a synthesis from an unverifiable model must not read like one from a verified model.
 - A shortlist is a BALLOT, not a consensus. A Pareto frontier has no winner. A forecast aggregate is host-pooled, not a model's answer. The result says which; say the same.
 - The panel echo carries what was REQUESTED and what was EXECUTED. If they differ, say so.
+- narrativeUnavailable on a compare or forecast result means the collator's explanation is missing while the host-computed result is complete. Report both.
+- A result list (any inline list in result, such as register, ranking or findingList) with truncated: true is partial; total is the full count. Never present it as the whole result.
 
 Reading a result on MCP 2026-07-28 and later:
 - resultType, state and task are THREE DIFFERENT THINGS and two of them are called "complete". resultType describes the REQUEST (the protocol's own field: "complete" means the response carries its final content); state describes the RUN (running / complete / halted / cancelled, inside structuredContent); a task, where one is offered, is a HANDLE to a run and not a state of one. A tool result carrying isError: true is still resultType "complete" — the request completed, the tool failed.

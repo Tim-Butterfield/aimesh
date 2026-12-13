@@ -3,7 +3,9 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
 )
@@ -31,18 +33,32 @@ const (
 // cannot drift. TestAuthoritySchemaBoundMatchesEngineCap checks the emitted schema.
 const MaxAuthorityDocs = authority.MaxDocs
 
-// seatSchema is one panel seat, named by identifier only. There is no path, args or binary property:
-// configuration is not accepted over MCP.
-const seatSchema = `{
+// seatAdapterModelProps are the properties every panel seat has, named by identifier only. There is no
+// path, args or binary property: configuration is not accepted over MCP.
+const seatAdapterModelProps = `
+    "adapter": {"type": "string", "description": "An adapter this server was launched with, as reported by the list tool. Never a path or a binary name."},
+    "model": {"type": "string", "description": "The exact model identifier this adapter's CLI accepts, passed to it VERBATIM and reported back with modelSource: 'passthrough'. Look the identifier up for your adapter and the license it runs under: this server does not validate it, so a name the provider does not recognise fails in the provider's words once the run starts. Ask verifyReadiness to check it before a full run."}`
+
+// seatSchema is one reviewers[] seat. Effort is part of a reviewer seat's identity.
+var seatSchema = fmt.Sprintf(`{
   "type": "object",
   "additionalProperties": false,
   "required": ["adapter", "model"],
-  "properties": {
-    "adapter": {"type": "string", "description": "An adapter this server was launched with, as reported by the list tool. Never a path or a binary name."},
-    "model": {"type": "string", "description": "The exact model identifier this adapter's CLI accepts, passed to it VERBATIM and reported back with modelSource: 'passthrough'. Look the identifier up for your adapter and the license it runs under: this server does not validate it, so a name the provider does not recognise fails in the provider's words once the run starts. Ask verifyReadiness to check it before a full run."},
-    "effort": {"type": "string", "description": "Optional reasoning-effort label. A different effort is a genuinely different vantage, so it is part of a reviewer seat's identity. Accepted on 'reviewers[]' only."}
+  "properties": {%s,
+    "effort": {"type": "string", "description": "Optional reasoning-effort label. A different effort is a genuinely different vantage, so it is part of a reviewer seat's identity."}
   }
-}`
+}`, seatAdapterModelProps)
+
+// roleSeatSchema is a single-role seat (cross_check, verifier, author_remediator). It has no effort
+// property: the server refuses one there, and an effort-bearing model identifier goes in model.
+var roleSeatSchema = fmt.Sprintf(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["adapter", "model"],
+  "description": "A single-role seat. It takes no separate effort (one is refused); name an effort-bearing model identifier in model instead.",
+  "properties": {%s
+  }
+}`, seatAdapterModelProps)
 
 // panelSchema is the panel every call composes. It must name author_remediator, the adjudicating seat
 // whose judgment becomes the accepted set.
@@ -50,14 +66,26 @@ var panelSchema = fmt.Sprintf(`{
   "type": "object",
   "additionalProperties": false,
   "required": ["reviewers", "author_remediator"],
-  "description": "The panel, composed per call from the adapters this server was launched with. reviewers and author_remediator are required; cross_check and verifier run only when named, and a run without them lists them in skippedSteps. Composing one persists nothing.",
+  "description": "The panel, composed per call from the adapters this server was launched with. reviewers and author_remediator are required; cross_check and verifier run only when named, and a run without them lists them in skippedSteps. remediation_worker is optional: when named, a patch or apply run remediates as a lead/worker team. Composing one persists nothing.",
   "properties": {
     "reviewers": {"type": "array", "minItems": 1, "maxItems": %d, "items": %s, "description": "The ORDERED blind primary seats. Every seat reviews blind and in parallel; agreement is computed BY THE HOST over which seats reported a finding. Two seats with an identical (adapter, model, effort) triple are refused — an identical seat adds no independent vantage and would double-count as agreement."},
     "cross_check": %s,
     "verifier": %s,
-    "author_remediator": %s
+    "author_remediator": %s,
+    "remediation_worker": %s
   }
-}`, review.MaxReviewerSeats, seatSchema, seatSchema, seatSchema, seatSchema)
+}`, review.MaxReviewerSeats, seatSchema, roleSeatSchema, roleSeatSchema, roleSeatSchema, remediationWorkerSeatSchema)
+
+// remediationWorkerSeatSchema is the optional remediation worker: a role seat that drafts each
+// remediation for author_remediator to check.
+var remediationWorkerSeatSchema = fmt.Sprintf(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["adapter", "model"],
+  "description": "Optional. A cheaper model that drafts each remediation of a patch or apply run; author_remediator checks every draft and does the fix itself when the worker cannot. It must differ from author_remediator in adapter or model (an identical seat is refused). A report run writes nothing, so it lists remediation_worker in skippedSteps. Like every role seat it takes no separate effort.",
+  "properties": {%s
+  }
+}`, seatAdapterModelProps)
 
 // authoritySchema is the authority manifest as a caller declares it: exactly one of path or content
 // per document, the same declaration as --authority-manifest and ACP's _meta.reviewmesh.authority.
@@ -71,7 +99,7 @@ var authoritySchema = fmt.Sprintf(`{
     "required": ["name"],
     "properties": {
       "name": {"type": "string", "minLength": 1, "description": "The stable label this document is referred to by, in the prompt and in the inclusion manifest. Unique within one request."},
-      "path": {"type": "string", "description": "A filesystem path, read root-scoped (a .env or key file is refused, inside a trusted root or not). Exactly one of path/content. Allowed in every mode."},
+      "path": {"type": "string", "description": "An ABSOLUTE filesystem path, read root-scoped (a .env or key file is refused, inside a trusted root or not). A relative path is refused (reasonCode scope_call_path_relative) before anything is read: this server shares no working directory with its caller. Exactly one of path/content. Allowed in every mode."},
       "content": {"type": "string", "description": "The document text supplied inline. Exactly one of path/content. REPORT MODE ONLY, and excluded from the host-adjudication prompt: otherwise a client model supplies the intent, its peers find deviations from it, and the host writes the result with no human artifact anywhere in the loop."},
       "mediaType": {"type": "string", "description": "Advisory type (e.g. text/markdown). Recorded in the manifest; never changes how bytes are handled."},
       "expectedHash": {"type": "string", "description": "Pins the document's FULL content (\"sha256:<hex>\"). A mismatch halts — this is what stops a path document changing between a report run and the remediation that acts on it."},
@@ -106,11 +134,32 @@ var commonReportProps = fmt.Sprintf(`
     "panel": %s,
     "authority": %s,
     "waitSeconds": {"type": "integer", "minimum": 1, "maximum": %d, "default": %d, "description": "How long to wait inline for the run. If it finishes in time you get the full result; otherwise you get {runId, state:\"running\"} and poll review_run_status / fetch review_run_result."},
-    "maxParallel": {"type": "integer", "minimum": 1, "description": "How many reviewer seats may invoke their model CLI AT ONCE. Omitted: the whole panel runs in parallel. Lower it when the machine cannot host that many provider CLIs at once (each is a real subprocess; a local model also loads weights) or to stay under a provider rate limit. It bounds PARALLELISM only — every seat still reviews, so the findings are unchanged and only the wall clock moves."},
+    "maxParallel": {"type": "integer", "minimum": 0, "description": "How many reviewer seats may invoke their model CLI AT ONCE. Omitted or 0: the whole panel runs in parallel. Lower it when the machine cannot host that many provider CLIs at once (each is a real subprocess; a local model also loads weights) or to stay under a provider rate limit. It bounds PARALLELISM only — every seat still reviews, so the findings are unchanged and only the wall clock moves."},
+    "callTimeoutSeconds": %s,
     "verifyReadiness": {"type": "boolean", "description": "Before dispatching anything, ask EVERY configured agent whether it can do real work: one bounded, one-token invocation per distinct adapter/model in a throwaway directory, all at once. It catches what a binary check cannot — a CLI that is installed but not logged in, blocked on folder trust, or handed a model the account cannot use — so a panel does not pay for its first seat's full prompt and then halt on its second. It SPENDS one call per agent, which is why it is opt-in; dryRun prices those calls and performs none of them. It cannot establish quota: a usage window can empty between the probe and the call, so quota is reported when it happens (signal 'quota_exhausted') rather than predicted."},
-    "dryRun": {"type": "boolean", "description": "Resolve the plan and spend NOTHING. The run convenes no reviewer: it resolves the panel, the authority documents and the static preflight, then stops before the first model call and answers with status 'planned' and a 'shape' object — the seats it would convene, the lanes it would call, and the minimum/maximum model calls it is bounded by. Every configuration error a real run would raise (an unresolvable seat, a duplicate panel identity, a missing binary, an oversized authority document) is raised here too, for free. Use it to price a large panel before committing to it. It finds nothing because it looks at nothing: 'findings' is empty for that reason, not because the code is clean."},
+    "dryRun": {"type": "boolean", "description": "Resolve the plan and spend NOTHING. The run convenes no reviewer: it resolves the panel, the authority documents and the static preflight, then stops before the first model call and answers with status 'planned' and a 'shape' object — the seats it would convene, the lanes it would call, and the minimum/maximum model calls it is bounded by. Every configuration error a real run would raise (an unresolvable seat, a duplicate panel identity, a missing binary, more authority documents than the limit) is raised here too, for free. Use it to price a large panel before committing to it. It finds nothing because it looks at nothing: 'findings' is empty for that reason, not because the code is clean."},
+    "includeHostReview": {"type": "boolean", "description": "Add a REPORT-ONLY host self-review pass: the author_remediator seat reviews the artifact too, and its findings carry source 'author_self_review'. They are reported and never written (applyable: false), including by a later review_remediate on this run. It spends at least one more model call; dryRun prices it. review_remediate refuses it (reasonCode host_self_review_mode_invalid)."},
+    "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Review only these WORKSPACE-RELATIVE paths or globs (the CLI's --path). A directory selects everything under it. An absolute path is refused (reasonCode scope_invalid); each path is judged against this call's roots and the read denylist. A selector that matches NO file is refused (reasonCode scope_selected_nothing) rather than falling back to the whole tree, and an empty array is refused the same way. Several selectors (paths, changedSince, changedVs) select the union of their files."},
+    "changedSince": {"type": "string", "description": "Review only files modified within this window (the CLI's --changed-since): a duration (\"2h\", \"90m\") or an RFC3339 timestamp. Works in any directory, including one under no version control. A touched but unchanged file is selected."},
+    "changedVs": {"type": "string", "description": "Review only files changed against a version-control baseline (the CLI's --changed-vs): diff (working tree vs HEAD, plus untracked files git does not ignore), staged (the index vs HEAD), or any ref or commit (plus untracked files). Requires a git repository; elsewhere it is refused (reasonCode scope_baseline_unavailable)."},
+    "workspaceOverrides": %s,
     "idempotencyKey": {"type": "string", "maxLength": 200, "description": "Optional caller-supplied key. Repeating a call with the same key returns the EXISTING run instead of spending again — use it when retrying after a dropped connection."}`,
-	rootsArgSchema, panelSchema, authoritySchema, MaxWaitSeconds, DefaultWaitSeconds)
+	rootsArgSchema, panelSchema, authoritySchema, MaxWaitSeconds, DefaultWaitSeconds, callTimeoutArgSchema, workspaceOverridesArgSchema)
+
+// workspaceOverridesArgSchema is the per-call form of the CLI's `workspace` configuration section.
+const workspaceOverridesArgSchema = `{
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "WORKSPACE-RELATIVE paths to re-include. Only a path excluded because a component is a generic build or dependency directory name (tmp, node_modules, vendor, dist, build, coverage, .cache) can be re-included, and only that path's subtree: 'internal/build' brings back that directory while a top-level 'build/' stays excluded. An entry naming or inside .git, .aimesh, agent or IDE configuration, an excluded file name or a read-denied path is refused (reasonCode workspace_include_protected)."},
+        "exclude": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "WORKSPACE-RELATIVE paths (directories or files) to exclude as well. It only narrows what reviewers are shown."}
+      },
+      "description": "Adjust which workspace paths this run excludes, as the CLI's 'workspace' configuration section does. An absolute or escaping entry, or the root itself, is refused (reasonCode workspace_override_path_invalid), and an entry that names nothing under the workspace is refused (reasonCode workspace_override_path_missing), all before any model call. A directory excluded below the workspace root by a generic name is reported in 'withheld' with the setting that brings it back. On review_remediate the source run's overrides always apply: omit this, or pass the same value (anything else is refused, reasonCode workspace_overrides_conflict)."
+    }`
+
+// callTimeoutArgSchema is the per-call time limit both review tools take.
+var callTimeoutArgSchema = fmt.Sprintf(`{"type": "integer", "minimum": 1, "maximum": %d, "default": %d, "description": "The time limit, in seconds, for EACH single model call of the run. A reviewer seat whose call runs past it is lost to the panel, and any other lane's halts the run; either way the message names this limit and the seat's effort. Raise it for a slow model at high effort. It must not exceed this server's whole-run budget (its --turn-timeout launch flag): a larger value is refused, because the run would be cut off by that budget first. Out-of-range values are refused, never clamped."}`,
+	int(calltimeout.Max/time.Second), int(calltimeout.Default/time.Second))
 
 // reportInputSchema is review_report's input. The top-level oneOf chooses workspace or inlineWorkspace,
 // re-enforced by the server; panel is required in both.
@@ -155,13 +204,15 @@ var remediateInputSchema = fmt.Sprintf(`{
     },
     "roots": %s,
     "waitSeconds": {"type": "integer", "minimum": 1, "maximum": %d, "default": %d},
+    "callTimeoutSeconds": %s,
+    "workspaceOverrides": %s,
     "idempotencyKey": {"type": "string", "maxLength": 200, "description": "Repeating a call with the same key returns the ORIGINAL receipt. A remediation is never applied twice for the same key, and never twice for the same fromRun."}
   },
   "oneOf": [
     {"properties": {"output": {"const": "patch"}}},
     {"required": ["allowWrite"], "properties": {"output": {"const": "apply"}, "allowWrite": {"const": true}}}
   ]
-}`, rootsArgSchema, MaxWaitSeconds, DefaultWaitSeconds)
+}`, rootsArgSchema, MaxWaitSeconds, DefaultWaitSeconds, callTimeoutArgSchema, workspaceOverridesArgSchema)
 
 const runIDInputSchema = `{
   "type": "object",
@@ -176,7 +227,8 @@ const emptyInputSchema = `{"type": "object", "additionalProperties": false, "pro
 
 // findingSchema is one adjudicated finding with per-seat provenance. supportingSeats, agreementCount
 // and dissentingSeats are computed by the host, not asserted by models. applyable: false marks a
-// quarantined finding (weak-identity support only, or authority text only), which is never written.
+// finding the write-path rule refused (for example one that traces only to authority text), which is
+// never written. A seat's identity tier is recorded and never makes a finding unwritable.
 const findingSchema = `{
     "type": "array",
     "description": "The adjudicated findings. 'disposition' is the host's DECISION — never infer \"this was fixed\" from a finding's presence.",
@@ -185,7 +237,9 @@ const findingSchema = `{
       "required": ["id", "fingerprint", "severity", "kind", "summary", "disposition"],
       "properties": {
         "id": {"type": "string", "description": "The finding's label. It is MODEL-AUTHORED and is renumbered by the run — never use it as a selector for review_remediate's 'select'. Use 'fingerprint'."},
-        "fingerprint": {"type": "string", "description": "The HOST-COMPUTED identity of this finding (file + normalized location, hashed; kind is EXCLUDED because it is model-authored and a model relabelling its own finding would otherwise split it in two). This is the value review_remediate's 'select' takes: a model can change what a fingerprint names only by proposing a different finding, in the open."},
+        "fingerprint": {"type": "string", "description": "The HOST-COMPUTED identity of this finding (the file and a location anchor, hashed; kind is EXCLUDED because it is model-authored and a model relabelling its own finding would otherwise split it in two). The host resolves each location to lines, a name through its one declaration in the file the seats were shown, and findings of one file whose lines overlap share the anchor, so seats that labelled one place differently support one finding. This is the value review_remediate's 'select' takes: a model can change what a fingerprint names only by proposing a different finding, in the open."},
+        "alsoReported": {"type": "array", "items": {"type": "string"}, "description": "Titles of other findings merged into this one because they share its fingerprint. Each may be a DIFFERENT problem at the same place: report them alongside the summary, never drop them."},
+        "remediation": {"type": "string", "enum": ["fix", "marker", "none"], "description": "What the write path produced for this finding on a patch or apply run: fix = a fix is in the written tree (or in the patch, on a patch run); marker = only a review marker comment, NOT a fix; none = nothing was written. Absent when the finding was not offered a write, as on a report run."},
         "severity": {"type": "string"},
         "kind": {"type": "string"},
         "file": {"type": "string"},
@@ -194,7 +248,7 @@ const findingSchema = `{
         "disposition": {"type": "string"},
         "sources": {"type": "array", "items": {"type": "string"}},
         "applyable": {"type": "boolean", "description": "Present, and false, ONLY when the write-path rule refused this finding. Its absence does not mean anything was written."},
-        "applyRefusalReason": {"type": "string", "enum": ["authority_only", "no_workspace_evidence", "protected_path"], "description": "Why the host will not write this finding. The first two describe a finding that was never eligible to be applied. protected_path is different in kind: the finding targets a path the non-overridable write denylist protects (.env, .git/, agent client config, .aimesh/), so it is recorded as refused, every other accepted finding is still applied, and the run reports itself as NOT cleanly successful."},
+        "applyRefusalReason": {"type": "string", "enum": ["authority_only", "no_workspace_evidence", "report_only_lane", "protected_path"], "description": "Why the host will not write this finding. The first three describe a finding that was never eligible to be applied; report_only_lane marks one raised or recovered by a report-only pass (the verifier lane, the host self-review, or the final self-critique), which is reported and never written, by this run or a later remediation of it. protected_path is different in kind: the finding targets a path the write denylist protects — either secrets (.env*, .ssh/, key material), .git/ or aimesh's state directory .aimesh/, which nothing unlocks, or agent and IDE client config such as .claude/ and .vscode/, which only an operator --allow-protected-path launch waiver naming that path unlocks and no call parameter can — so it is recorded as refused, every other accepted finding is still applied, and the run reports itself as NOT cleanly successful."},
         "supportingSeats": {
           "type": "array",
           "description": "Which blind seats reported this finding, with the identity tier the HOST verified for each.",
@@ -236,7 +290,8 @@ const panelEchoSchema = `{
           "reviewers": {"type": "array", "items": {"type": "object"}},
           "cross_check": {"type": "object"},
           "verifier": {"type": "object"},
-          "author_remediator": {"type": "object"}
+          "author_remediator": {"type": "object"},
+          "remediation_worker": {"type": "object"}
         }
       },
       "executed": {
@@ -310,19 +365,24 @@ const groundingSchema = `{
 // verificationSchema is the bounded-execution record, present only when the operator supplied commands
 // at launch. delta and note are required, because neither a pass nor a failure is a verdict on the
 // change or the findings.
-const verificationSchema = `{
+//
+// The per-command result is inlined at both positions rather than referenced: this object is embedded
+// in larger published schemas, where a "#/$defs/..." reference would resolve against their root.
+var verificationSchema = fmt.Sprintf(`{
     "type": "object",
     "required": ["commands", "delta", "note"],
-    "description": "What the PROJECT'S OWN build/test commands did, on the containment copy, before and after the accepted findings were applied to it. Nothing model-authored is ever executed and your working tree is never touched. IT GATES NOTHING: the second pass runs after the commit, so a failure structurally cannot have blocked anything, and no finding was dropped, downgraded or reordered by any of this.",
+    "description": "What the PROJECT'S OWN build/test commands did, on the containment copy, before and after the accepted findings were applied to it. The commands are the operator's own, but the second pass runs them on the edited copy, so they can execute model-authored code there (a remediated test, for example); your working tree is never touched by them. IT GATES NOTHING: the second pass runs after the commit, so a failure structurally cannot have blocked anything, and no finding was dropped, downgraded or reordered by any of this.",
     "properties": {
-      "commands": {"type": "array", "items": {"type": "string"}, "description": "The operator's command list, as given."},
-      "before": {"type": "array", "items": {"$ref": "#/$defs/verificationResult"}, "description": "The baseline pass, taken on the copy before any edit reached it."},
-      "after": {"type": "array", "items": {"$ref": "#/$defs/verificationResult"}, "description": "The second pass, with the edits applied. EMPTY on a report run, which writes nothing and so has no 'after'."},
+      "commands": {"type": "array", "items": {"type": "string"}, "description": "The operator's command list, as given, with host paths replaced by <path>."},
+      "before": {"type": "array", "items": %s, "description": "The baseline pass, taken on the copy before any edit reached it."},
+      "after": {"type": "array", "items": %s, "description": "The second pass, with the edits applied. EMPTY on a report run, which writes nothing and so has no 'after'."},
       "delta": {"type": "string", "enum": ["unchanged_pass", "unchanged_fail", "fixed", "broken", "baseline_only", "not_comparable"], "description": "READ THIS FIRST. Absolute green is not the signal: real repositories routinely have a red suite, so 'unchanged_fail' is an ORDINARY outcome meaning the change did not make things worse. 'broken' is the one worth surfacing — and it still is not a verdict on any finding. 'not_comparable' means a command timed out or could not start, which is a fact about the budget or the host, not about the code."},
       "note": {"type": "string", "description": "The fixed sentence stating both limits. Pass it on whenever you surface the delta."}
-    },
-    "$defs": {
-      "verificationResult": {
+    }
+  }`, verificationResultSchema, verificationResultSchema)
+
+// verificationResultSchema is one command's outcome in a verification pass.
+const verificationResultSchema = `{
         "type": "object",
         "required": ["command", "ok", "exitCode"],
         "properties": {
@@ -334,9 +394,7 @@ const verificationSchema = `{
           "durationMs": {"type": "integer"},
           "output": {"type": "string", "description": "The TAIL of the combined streams, bounded. The tail is kept because build tools print their banner first and their error last."}
         }
-      }
-    }
-  }`
+      }`
 
 // compositionSchema records what the panel was; it is present for any run with a blind panel. Its note
 // is required: shared models do not void agreement and distinct models do not prove it.
@@ -365,13 +423,14 @@ const reviewShapeSchema = `{
       "mode": {"type": "string", "description": "The mode that was PRICED — a dry run of an apply run prices an apply run and still writes nothing."},
       "surface": {"type": "string"},
       "seats": {"type": "array", "items": {"type": "object"}, "description": "The blind panel in REQUESTED order: seatId, adapter, model, effort. Every seat runs; maxParallel bounds only how many at once, so shortening this list is the only thing that removes a call."},
-      "lanes": {"type": "array", "items": {"type": "object"}, "description": "Every other resolved role. A role ABSENT here is a call this run will not make. An 'execution: host' lane runs in-process and costs no model call."},
-      "skippedSteps": {"type": "array", "items": {"type": "string", "enum": ["cross_check", "verifier"]}, "description": "The optional steps this run will not take because no seat was assigned to them. Report them with the result so a thinner review is not mistaken for a full one."},
+      "lanes": {"type": "array", "items": {"type": "object"}, "description": "Every other resolved role. A role ABSENT here is a call this run will not make. An 'execution: host' lane costs no model call only on the fake adapter; on any other adapter it calls that adapter to adjudicate and remediate."},
+      "skippedSteps": {"type": "array", "items": {"type": "string", "enum": ["cross_check", "verifier", "remediation_worker"]}, "description": "The optional steps this run will not take: cross_check and verifier because no seat was assigned to them, remediation_worker because it was named on a run that writes nothing. Report them with the result so a thinner review is not mistaken for a full one."},
       "maxParallel": {"type": "integer", "description": "Bounds wall clock, never cost."},
+      "callTimeoutSeconds": {"type": "integer", "description": "The per-call limit, in seconds, each model call would run under."},
       "outerCycles": {"type": "integer"},
       "panelRounds": {"type": "integer", "description": "The budget the panel SHARES for one cycle — never a per-seat figure."},
       "minModelCalls": {"type": "integer", "description": "The floor: a run that converges on its first cycle with nothing contested."},
-      "maxModelCalls": {"type": "integer", "description": "The ceiling: every configured cap multiplied out. Report the RANGE, not one end of it."},
+      "maxModelCalls": {"type": "integer", "description": "The ceiling: every configured cap multiplied out. Report the RANGE, not one end of it. Neither bound counts remediation, which adds one call per accepted finding (more with a remediation team)."},
       "readinessProbes": {"type": "integer", "description": "One-token readiness invocations before dispatch, counted in BOTH bounds because a run that enables them cannot make fewer. 0 unless asked for."},
       "writes": {"type": "boolean"},
       "deterministicHost": {"type": "boolean", "description": "The adjudication costs no model call."},
@@ -414,14 +473,14 @@ const partialPanelSchema = `{
 const scopeSchema = `{
     "type": "object",
     "required": ["selected", "available", "files", "note"],
-    "description": "This review was NARROWED: reviewers saw only the files listed here. It says NOTHING about the rest of the tree — the absence of a finding elsewhere means nobody looked, not that there is nothing there. Containment is unchanged; scope only decides what was shown.",
+    "description": "This review was NARROWED: reviewers were shown only the files selected here (any later withheld are listed as withheld). It says NOTHING about the rest of the tree — the absence of a finding elsewhere means nobody looked, not that there is nothing there. Containment is unchanged; scope only decides what was shown.",
     "properties": {
       "selected": {"type": "integer", "description": "Files the scope admitted — what was actually reviewed."},
       "available": {"type": "integer", "description": "Files the tree holds, so the ratio is visible rather than inferred."},
       "paths": {"type": "array", "items": {"type": "string"}, "description": "The explicit paths or globs, as given. Works in any directory."},
       "changedSince": {"type": "string", "description": "The time window, as given (a duration or an RFC3339 stamp). Works in ANY directory, including one under no version control."},
       "vcsRef": {"type": "string", "description": "The version-control baseline, as given (diff | staged | a ref). Available in a repository only — one baseline among several, not the organising idea."},
-      "files": {"type": "array", "items": {"type": "string"}, "description": "The selected set, sorted: exactly what a reviewer was shown."},
+      "files": {"type": "array", "items": {"type": "string"}, "description": "The selected set, sorted. A selected file that was then withheld (binary, oversized, hardlinked) is on the withheld list, not shown."},
       "note": {"type": "string", "description": "The fixed sentence stating what this review is silent about. Pass it on whenever you report the result."}
     }
   }`
@@ -458,12 +517,12 @@ var reportResultSchema = fmt.Sprintf(`{
   "oneOf": [
     {
       "type": "object",
-      "required": ["runId", "state", "panel"],
+      "required": ["runId", "state", "tool", "panel"],
       "description": "The run outlived the inline wait budget. Poll review_run_status, then fetch review_run_result.",
       "properties": {
         "runId": {"type": "string", "description": "Opaque. It names this server's run record; it is never a filesystem path."},
         "state": {"const": "running"},
-        "tool": {"type": "string"}, "mode": {"type": "string"},
+        "tool": {"const": "review_report"}, "mode": {"type": "string"},
         "waitedSeconds": {"type": "integer"},
         "panel": %s
       }
@@ -545,7 +604,7 @@ const (
     }`
 	refusalsSchema = `{
       "type": "array",
-      "description": "The findings refused for a protected path. NOTHING was written to any of these — the denylist is not overridable — and every other accepted finding was applied normally. Re-running the same remediation refuses them identically; it is not a retryable failure.",
+      "description": "The findings refused for a protected path. NOTHING was written to any of these — no call parameter can override the denylist — and every other accepted finding was applied normally. Re-running the same remediation refuses them identically; it is not a retryable failure.",
       "items": {
         "type": "object",
         "required": ["fingerprint", "file", "reason"],
@@ -576,10 +635,10 @@ var remediateResultSchema = fmt.Sprintf(`{
   "oneOf": [
     {
       "type": "object",
-      "required": ["runId", "state"],
+      "required": ["runId", "state", "tool"],
       "properties": {
         "runId": {"type": "string"}, "state": {"const": "running"},
-        "tool": {"type": "string"}, "mode": {"type": "string"}, "waitedSeconds": {"type": "integer"}
+        "tool": {"const": "review_remediate"}, "mode": {"type": "string"}, "waitedSeconds": {"type": "integer"}
       }
     },
     {
@@ -616,6 +675,7 @@ var remediateResultSchema = fmt.Sprintf(`{
             "committed": {"type": "boolean", "description": "Whether anything reached the LIVE workspace. Always false in patch mode, and always false for a cancelled call."}
           }
         },
+        "verification": %s,
         "withheld": %s
       }
     },
@@ -631,6 +691,7 @@ var remediateResultSchema = fmt.Sprintf(`{
         "counts": %s,
         "refusals": %s,
         "selection": %s,
+        "verification": %s,
         "receipt": {"type": "object", "description": "Present whenever the write window was reached."},%s
       }
     },
@@ -651,8 +712,8 @@ var remediateResultSchema = fmt.Sprintf(`{
     }
   ]
 }`,
-	applyOutcomeSchema, applyCountsSchema, refusalsSchema, selectionSchema, withheldSchema,
-	applyOutcomeSchema, applyCountsSchema, refusalsSchema, selectionSchema, haltProps,
+	applyOutcomeSchema, applyCountsSchema, refusalsSchema, selectionSchema, verificationSchema, withheldSchema,
+	applyOutcomeSchema, applyCountsSchema, refusalsSchema, selectionSchema, verificationSchema, haltProps,
 	panelEchoSchema, identityCaveatsSchema, haltProps)
 
 // runResultSchema is review_run_result's outputSchema. It is not reportResultSchema, because
@@ -693,7 +754,7 @@ const listOutputSchema = `{
         "required": ["name", "kind", "available"],
         "properties": {
           "name": {"type": "string"}, "displayName": {"type": "string"},
-          "kind": {"type": "string", "enum": ["shell", "fake"]},
+          "kind": {"type": "string", "enum": ["shell", "http", "fake"]},
           "available": {"type": "boolean"},
           "reason": {"type": "string"},
           "source": {"type": "string", "enum": ["flag", "env"], "description": "Where the operator named the adapter."},
@@ -702,7 +763,7 @@ const listOutputSchema = `{
       }
     },
     "modes": {"type": "array", "items": {"type": "string"}},
-    "limits": {"type": "object"},
+    "limits": {"type": "object", "description": "Run counters (runsInFlight, runsStarted; informational, since the server bounds no number of runs) and the per-call bounds it enforces: reviewer seats, authority documents, wait time, argument size and the per-turn timeout."},
     "remediation": {
       "type": "object",
       "required": ["writes", "diffAvailable"],
@@ -769,6 +830,7 @@ How the tools relate:
 
 Composing a panel:
 - Every review composes its own "panel": reviewers[] and author_remediator are required; cross_check and verifier run only when named, and a run without them lists them in skippedSteps. author_remediator is the seat whose adjudication becomes the accepted set, so it is never defaulted.
+- remediation_worker is optional: on a patch or apply run it drafts each fix and author_remediator checks it, doing the fix itself when the worker cannot. It must differ from author_remediator, and review_remediate uses the seats of the run it remediates.
 - Each seat names an adapter from list and the exact model identifier that adapter's CLI accepts. Look the identifier up for your adapter and the license it runs under; this server passes it through verbatim and does not validate it. Use verifyReadiness to check a model before a full run, and dryRun to price one.
 
 Scope:
@@ -777,7 +839,7 @@ Scope:
 Rules that matter for how you report a result:
 - AGREEMENT COUNTS ARE COMPUTED BY THE HOST over the blind seats. Report them as given. Never recount supportingSeats, and never restate a count in your own words.
 - ALWAYS surface the governance block: the per-finding supportingSeats/agreementCount, the identityCaveats, the authority inclusion manifest, the withheld files, and the requested-vs-executed panel. A finding from an unverifiable model must not read like one from a verified model, and a file nobody was shown is not a file nobody objected to.
-- A finding with applyable: false is REPORTABLE AND NEVER WRITABLE — it is supported only by weak-identity seats, or it traces only to authority text. Do not present it as a pending fix.
+- A finding with applyable: false is REPORTABLE AND NEVER WRITABLE — the write-path rule refused it (for example, it traces only to authority text). Do not present it as a pending fix. A seat's weak identity never makes a finding unwritable; it is reported in identityCaveats and supportingSeats.
 - The authority manifest is what the artifact was judged AGAINST. If an inclusion is incomplete, say so.
 
 Reading a result on MCP 2026-07-28 and later:

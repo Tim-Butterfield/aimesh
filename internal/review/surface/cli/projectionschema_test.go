@@ -5,11 +5,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/runview"
 	runmgr "github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
 )
 
 // A real review's JSON projection validates against docs/schema/review-projection.schema.json. A dry
@@ -88,7 +88,7 @@ func TestProjectionSchema_CoversEveryOptionalBlock(t *testing.T) {
 		Dissent: &review.DissentSummary{Panelled: 1, Unanimous: 0, Majority: 0, Contested: 1, Note: runmgr.DissentNote},
 		PartialPanel: &runmgr.PartialPanel{
 			Configured: 3, Answered: 2,
-			Lost: []runmgr.LostSeat{{SeatID: "reviewer-3", Adapter: "b", Model: "m2", Signal: "quota_exhausted", Detail: "out of quota"}},
+			Lost: []runmgr.LostSeat{{SeatID: "reviewer-3", Adapter: "b", Model: "m2", Signal: "quota_exhausted", Detail: "out of quota", Cycle: 1}},
 			Note: runmgr.PartialPanelNote,
 		},
 		Scope: &runmgr.ScopeSummary{

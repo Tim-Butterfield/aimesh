@@ -2,25 +2,26 @@
 
 **Governed, provider-diverse orchestration for multiple AI models — as a reusable library and two applications.**
 
-`aimesh` is a Go monorepo. At its center is **meshcore**, a headless library for running several AI models under governance — pluggable CLI adapters, verified model identity, filesystem containment, and a strict no-silent-fallback halt policy. Two applications are built on it:
+`aimesh` is a Go repository: two applications and the substrate they share (workspace containment, path confinement, the MCP and ACP transports, configuration, audit, a halt taxonomy), built over **modelcall**, a separately published library that invokes models and judges which model actually answered. Every adapter a modelcall release ships is available in aimesh with no aimesh change.
 
 | Component | What it is |
 |---|---|
-| **[`meshcore/`](meshcore/)** | A headless, domain-agnostic library for **governed multi-model operations**: CLI model adapters, model-identity verification, workspace containment, config storage, readiness (doctor), an ACP JSON-RPC transport, a halt/fault taxonomy, and audit plumbing. No UI, no product opinions. |
+| **[modelcall](https://github.com/Tim-Butterfield/modelcall)** (dependency) | A zero-dependency library module (`github.com/Tim-Butterfield/modelcall`): one call contract over provider CLIs, OpenAI-compatible HTTP servers and ACP agents, with an identity judge that never claims more than the evidence shows. See [modelcall README](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md). |
+| **[modelteam](https://github.com/Tim-Butterfield/modelteam)** (dependency) | A library module (`github.com/Tim-Butterfield/modelteam`) built only on the standard library and modelcall: it runs one brief through a lead model and worker models. aimesh uses it for the optional review remediation team; every policy stays in aimesh's hooks. |
 | **[`internal/review/`](internal/review/)** | A **provider-diverse, governed AI review orchestrator**. One or more reviewer models — through any adapter — review an artifact against its intent (code, a design or architecture doc, a spec, a README, a changeset); a single host authority adjudicates the findings; then it **reports**, **patches**, or **applies** the accepted changes. Reviewers stay read-only; only the host writes. |
 | **[`internal/explore/`](internal/explore/)** | An **exploration / research orchestrator**. N independent *explorers* answer the same app-formulated task blind and in parallel; one *collator* synthesizes the responses under a mode-specific contract (findings + disagreement register, catalog, shortlist, comparison, forecast, …) — with any count or ranking computed by the host, never asserted by a model. |
 | **[`cmd/aimesh/`](cmd/aimesh/)** | The single binary. Both domains are reached as subcommands of it (`aimesh review …`, `aimesh explore …`); there is no separate per-domain executable and no web UI. |
 
-The two domains are deliberately separate — they share meshcore's governance substrate instead of forking it, but keep their own domain models (review lanes vs. explorer panels) and surfaces (CLI, ACP, MCP).
+The two domains are deliberately separate — they share one governance substrate (`internal/…`) instead of forking it, but keep their own domain models (review lanes vs. explorer panels) and surfaces (CLI, ACP, MCP).
 
 ## Why it exists
 
-Running one model and trusting the result is easy. Running *several* models — different providers, at different reasoning depths — and combining their output **without silently trusting the wrong model, leaking a workspace, or fabricating agreement** is the hard part. meshcore is the substrate that makes that safe and repeatable; reviewmesh and exploremesh are two products that need it.
+Running one model and trusting the result is easy. Running *several* models — different providers, at different reasoning depths — and combining their output **without silently trusting the wrong model, leaking a workspace, or fabricating agreement** is the hard part. The shared substrate and modelcall make that safe and repeatable; reviewmesh and exploremesh are two products that need it.
 
 Governance guarantees that hold across every component:
 
-- **Honest model identity — recorded, never enforced.** Every model call is classified by evidence tier (`verified` / `self_reported` / `unknown` / `mismatch`) and reported on every surface, so an unverifiable seat never reads like a verified one. It never decides anything: a model can be *asked* to use a model but cannot be made to *prove* it did, so findings are judged on their content. See [docs/model-identity.md](docs/model-identity.md).
-- **Containment.** Models operate on isolated, read-only copies of a workspace; only the host applies changes, and any out-of-band mutation is caught (M5).
+- **Honest model identity.** Every model call's identity is judged from the evidence its executor returns and recorded with its evidence tier and status (`verified`, `observed`, `ambiguous`, `accepted`, `reported`, `self_reported`, `unknown`, `mismatch`) on every surface, so an unverifiable seat never reads like a verified one. Only a **proven** mismatch — proving evidence that a model other than the requested one served the call — fails the call and halts the run; every weaker identity is a recorded caveat, and findings are judged on their content. See [docs/model-identity.md](docs/model-identity.md).
+- **Containment.** Review runs each model in a writable, isolated copy of the workspace and halts (M5) if the model mutates it; explore runs models in an empty temporary directory. Read-only CLI modes are requested where a CLI offers them, not enforced. Only the host applies changes to your files.
 - **A closed halt taxonomy.** Every failure maps to a documented class with a deterministic exit code — no ambiguous states.
 
 See **[docs/architecture.md](docs/architecture.md)** for how these are enforced across the monorepo.
@@ -30,31 +31,33 @@ See **[docs/architecture.md](docs/architecture.md)** for how these are enforced 
 ```
 aimesh/                      module: github.com/Tim-Butterfield/aimesh  (the application)
 ├── go.work                  # workspace tying the modules together
-├── cmd/                     # the shipped binaries
+├── cmd/aimesh/              # the single aimesh binary
 ├── internal/
 │   ├── review/              # the review domain
-│   └── explore/             # the explore domain
-├── meshcore/                # module: .../aimesh/meshcore  (the library — separately extractable)
+│   ├── explore/             # the explore domain
+│   ├── cli/                 # the root CLI: shared commands, dispatch to the domains
+│   └── …                    # the shared substrate: workspace, scope, mcp, acp, config, identity, fault, audit, …
 ├── scripts/                 # module: .../aimesh/scripts   (repo tooling: boundary check)
 ├── docs/                    # architecture, configuration, adapters, security, glossary, schemas
-├── testdata/                # fixtures shared by meshcore + the app tests
+├── testdata/                # fixtures for the root module's tests
 └── Makefile                 # build/test/gate targets
 ```
 
-**meshcore is a separate Go module; the two domains are not.** A module is a unit of versioning and
-distribution, not organization — meshcore is meant to be published on its own, while `review` and
-`explore` are never released independently and have exactly one consumer. They are therefore internal
-packages of the one application, which is also why refactoring across them costs nothing.
+**modelcall is a separate Go module; the two domains are not.** A module is a unit of versioning and
+distribution, not organization — modelcall is published on its own (the root module
+requires a released version of it), while `review` and `explore` are never
+released independently and have exactly one consumer. They are therefore internal packages of the one
+application, which is also why refactoring across them costs nothing.
 
 The dependency direction is one-way and enforced by `make boundary-check` (part of the standard gate,
-which CI runs on every push and pull request): **the domains import meshcore; meshcore imports neither; the two domains never
-import each other.** Inside one module the static check is the only thing holding that last rule,
-which is why it is not optional (see
-[CONTRIBUTING.md](CONTRIBUTING.md#the-meshcore-boundary)).
+which CI runs on every push to `main` and every pull request): **aimesh imports modelcall; modelcall imports nothing
+from aimesh and nothing outside the standard library; the two domains never import each other.** Inside
+one module the static check is the only thing holding that last rule, which is why it is not optional
+(see [CONTRIBUTING.md](CONTRIBUTING.md#the-modelcall-boundary)).
 
 ## Quick start
 
-Requires **Go 1.26+** .
+Requires **Go 1.26+**.
 
 Both domains run real model CLIs you have installed and authenticated yourself (Claude Code, Codex,
 Ollama, …); there is no demo adapter. A shell adapter finds its CLI on `PATH` by name and needs no
@@ -169,7 +172,7 @@ aimesh explore run --purpose "evaluate approach X" --criteria "correctness,risk"
 
 - **review** — `aimesh review run|list|doctor|setup|config|acp|mcp` — see **[docs/review.md](docs/review.md)**
 - **explore** — `aimesh explore run|export|list|doctor|setup|acp|mcp` — see **[docs/explore.md](docs/explore.md)**
-- **shared** — `aimesh init`, `aimesh doctor`, `aimesh agents-md`
+- **shared** — `aimesh init`, `aimesh doctor`, `aimesh agents-md`, `aimesh clean` (remove prior run artifacts; see [docs/security.md](docs/security.md#audit-artifact-sensitivity)), `aimesh mcp`
 
 ### CLI vs MCP/ACP configuration
 
@@ -188,18 +191,18 @@ and how to read agreement, identity and scope honestly.
 
 ## Development
 
-The workspace spans several Go modules, so build/test go through workspace-aware `make` targets rather than a single root `go build ./...`:
+The workspace spans two Go modules (the application and `scripts/`), so build/test go through workspace-aware `make` targets rather than a single root `go build ./...`:
 
 ```bash
 make gate         # fmt + vet + staticcheck + build-all + test-all + race-all + boundary-check + both golden runs
 ```
 
-Individual targets: `make build-all`, `make test-all`, `make boundary-check` (enforces the meshcore import boundary), `make golden-run` / `make golden-run-exploremesh` (assert each domain's behavior is unchanged against a golden fixture), `make windows-build` (cross-compile for `GOOS=windows`; not part of the gate). See **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+Individual targets: `make build-all`, `make test-all`, `make boundary-check` (enforces the modelcall import boundary), `make golden-run` / `make golden-run-exploremesh` (assert each domain's behavior is unchanged against a golden fixture), `make windows-build` (cross-compile for `GOOS=windows`; not part of the gate). See **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
 ## Documentation
 
 - **[docs/README.md](docs/README.md)** — the documentation index
-- **[docs/architecture.md](docs/architecture.md)** — components, the meshcore boundary, layering, halt taxonomy, exit codes
+- **[docs/architecture.md](docs/architecture.md)** — components, the modelcall boundary, layering, halt taxonomy, exit codes
 - **[docs/configuration.md](docs/configuration.md)** — config files, precedence, adapters/models, per-app profiles, surface ceilings, environment variables
 - **[docs/adapters.md](docs/adapters.md)** — the adapter contract, per-provider recipes, and how to add one
 - **[docs/model-identity.md](docs/model-identity.md)** — evidence tiers and identity capture
@@ -208,14 +211,15 @@ Individual targets: `make build-all`, `make test-all`, `make boundary-check` (en
 - **[docs/prompts.md](docs/prompts.md)** — reviewmesh's prompt and result contracts, and the authority/context block
 - **[docs/security.md](docs/security.md)** — what leaves the machine, containment, remediation gating
 - **[docs/glossary.md](docs/glossary.md)** — terminology
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — build/gate workflow and the meshcore boundary in practice
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — build/gate workflow and the modelcall boundary in practice
 - **[AGENTS.md](AGENTS.md)** — orientation + task runbooks for AI coding agents working *on* this repository (e.g. adding an adapter)
 - **`aimesh agents-md`** ([source](internal/agentguide/AGENTS.md)) — the guide for an agent *driving* aimesh: composing panels per call, dry runs, reading results honestly
+- **[modelcall README](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md)** — the model-invocation library: identity statuses, what each built-in adapter can establish, authority boundaries
 - Go API reference: `go doc ./...` in any module.
 
 ## Status
 
-meshcore is intentionally **not published** as a standalone module yet: its only consumers are the two in-repo apps, so its import path stays internal to the monorepo until there is a concrete external consumer and a stable API. Both apps ship three surfaces: a CLI, an **ACP server** (`aimesh review acp` / `aimesh explore acp`, so an ACP-capable IDE can drive runs over stdio), and an **MCP server** (`aimesh mcp`, or `aimesh review mcp` / `aimesh explore mcp`, so an MCP-speaking agent can drive runs as tools — see **[docs/mcp.md](docs/mcp.md)**). They are held to a **surface-parity invariant**: every run-forming capability is expressible on all of them with identical fail-closed semantics. The deliberate differences are transport mechanics and the **configuration source** — saved configuration for the CLI, launch arguments for MCP/ACP. On the CLI, write authority is bounded by config-visible per-surface **ceilings** (`cli: apply`, `ci: report`, raised by the `allowRemediate` capability); on MCP/ACP it is the `--allow-writes` launch grant. **A run that names no mode reports and writes nothing on every surface** — `cli: apply` means `--apply` is permitted there, not that a plain `aimesh review run .` writes.
+modelcall and modelteam are **separately published** modules: both are v0 with unstable APIs, and the root module requires each at a released version. Both apps ship three surfaces: a CLI, an **ACP server** (`aimesh review acp` / `aimesh explore acp`, so an ACP-capable IDE can drive runs over stdio), and an **MCP server** (`aimesh mcp`, or `aimesh review mcp` / `aimesh explore mcp`, so an MCP-speaking agent can drive runs as tools — see **[docs/mcp.md](docs/mcp.md)**). They are held to a **surface-parity invariant**: every run-forming capability is to be expressible on all of them with identical fail-closed semantics; the capabilities not yet on every surface are listed in [docs/mcp.md → Surface parity](docs/mcp.md#surface-parity). The deliberate differences are transport mechanics and the **configuration source** — saved configuration for the CLI, launch arguments for MCP/ACP. On the CLI, write authority is bounded by config-visible per-surface **ceilings** (`cli: apply`, `ci: report`; `--ci` with a write mode is a usage error); on MCP/ACP it is the `--allow-writes` launch grant. **A run that names no mode reports and writes nothing on every surface** — `cli: apply` means `--apply` is permitted there, not that a plain `aimesh review run .` writes.
 
 ### Pointing an MCP or ACP host at it
 
@@ -262,9 +266,9 @@ stdio spec permits a host to discard a server's stderr, so a message printed at 
 
 reviewmesh runs an ordered **blind reviewer panel** (1..16 seats, host-computed agreement), judges an artifact against declared **authority documents**, and confines every path to the roots a call declares or a person types. exploremesh has app-owned **exploration modes** selected with `--mode`, and on the CLI, named **profiles** (ordered explorers + a collator + a default mode, with `--profile` / `--count` subset selection). Adapter binary paths and user-defined ACP instances are shared between the apps through `~/.aimesh/adapters.yaml`.
 
-**Stated limitations.** CI is minimal on purpose: one workflow runs `make gate` on every push and pull request, and the release workflow runs it again before cutting artifacts — the same command contributors run locally, so the two cannot drift. Nothing runs on a Windows or macOS runner. Windows support is coded for (drive-letter-agnostic root rules, reparse-point detection, NTFS stream stripping) and there is a `make windows-build` cross-compile target, but **Windows is untested against real CLIs and against a real filesystem**: it is not part of the standard gate, no adapter has been exercised against a real CLI there, and no containment assertion on this page or in [docs/security.md](docs/security.md) has ever been executed on a real NTFS volume. The Windows-conditional code paths are exercised *as branches* on any platform (by substituting the variable that selects them), which tests the decision the code makes — not the answer the filesystem gives it. Two guarantees are genuinely **weaker or absent** there rather than merely untested: the hardlink rule does not fire (Windows cannot report a link count through the API used), and there is no `O_NOFOLLOW` equivalent, so no-follow rests on the reparse-point checks alone. [docs/security.md → Platform matrix](docs/security.md#7-platform-matrix--where-each-guarantee-actually-holds) gives the per-guarantee answer. The per-adapter status legend in [docs/adapters.md](docs/adapters.md#status-legend) says which adapters are confirmed against a real CLI and which are not; [docs/security.md](docs/security.md) states plainly what containment does and does not stop.
+**Stated limitations.** CI is minimal on purpose: one workflow runs `make gate` on every push to `main` and every pull request, and the release workflow runs it again before cutting artifacts — the same command contributors run locally, so the two cannot drift. Nothing runs on a Windows or macOS runner. Windows support is coded for (drive-letter-agnostic root rules, reparse-point detection, NTFS stream stripping) and there is a `make windows-build` cross-compile target, but **Windows is untested against real CLIs and against a real filesystem**: it is not part of the standard gate, no adapter has been exercised against a real CLI there, and no containment assertion on this page or in [docs/security.md](docs/security.md) has ever been executed on a real NTFS volume. The Windows-conditional code paths are exercised *as branches* on any platform (by substituting the variable that selects them), which tests the decision the code makes — not the answer the filesystem gives it. Two guarantees are genuinely **weaker or absent** there rather than merely untested: the hardlink rule does not fire (Windows cannot report a link count through the API used), and there is no `O_NOFOLLOW` equivalent, so no-follow rests on the reparse-point checks alone. [docs/security.md → Platform matrix](docs/security.md#7-platform-matrix--where-each-guarantee-actually-holds) gives the per-guarantee answer. The per-adapter status legend in [docs/adapters.md](docs/adapters.md#status-legend) says which adapters are confirmed against a real CLI and which are not; [docs/security.md](docs/security.md) states plainly what containment does and does not stop.
 
-A generic **ACP adapter** (`meshcore/model/acpagent`) additionally drives any [ACP](https://agentclientprotocol.com/)-capable model CLI (`cursor-agent`, `devin`, `gemini`, `copilot`, `opencode`, `qwen`, …) over one protocol — reporting the agent's active model as a **verified** identity where the protocol exposes it. There is **no fixed ACP catalog**: each ACP adapter is a user-defined instance under `acpAdapters` in `~/.aimesh/adapters.yaml`, added by hand or with `setup --acp add`. See [meshcore/README.md](meshcore/README.md#extending--adding-an-adapter) and [docs/adapters.md](docs/adapters.md).
+A generic, experimental **ACP adapter** (`modelcall/acpagent`) additionally drives any [ACP](https://agentclientprotocol.com/)-capable model CLI (`devin`, `gemini`, `copilot`, `opencode`, `qwen`, …) over one protocol. A requested model the agent does not offer is refused before the prompt is sent; a selection the agent confirms is recorded as `accepted` (it echoes our own choice, so it is never `verified`). There is **no fixed ACP catalog**: each ACP adapter is a user-defined instance under `acpAdapters` in `~/.aimesh/adapters.yaml`, added by hand or with `setup --acp add` (CLI only). See [modelcall README](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md#what-each-built-in-adapter-can-establish) and [docs/adapters.md](docs/adapters.md).
 
 ## License
 

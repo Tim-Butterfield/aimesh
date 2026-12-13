@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
 )
 
 // These tests run the legacy roots/list round trip over the wire. A declared path must lie inside the
@@ -33,7 +33,33 @@ type rootedClient struct {
 	waiters map[int]chan *response
 	asked   int
 	roots   []string // the paths this client currently declares
+	// uris, when set, are answered verbatim instead of roots, for URIs that are not local paths.
+	uris []string
+
+	// diag is the server's diagnostic stream, which records each roots answer it installs.
+	diag *diagSink
 }
+
+// diagSink collects a server's diagnostic lines.
+type diagSink struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (d *diagSink) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.buf.Write(p)
+}
+
+func (d *diagSink) count(substr string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return strings.Count(d.buf.String(), substr)
+}
+
+// installed reports how many roots answers the server has installed.
+func (c *rootedClient) installed() int { return c.diag.count("client declared") }
 
 func (c *rootedClient) setRoots(paths []string) {
 	c.mu.Lock()
@@ -127,13 +153,17 @@ func (c *rootedClient) readLoop(answer bool) {
 			c.mu.Lock()
 			c.asked++
 			roots := append([]string(nil), c.roots...)
+			uris := append([]string(nil), c.uris...)
 			c.mu.Unlock()
 			if !answer {
 				continue // the client that never answers
 			}
-			rows := make([]any, 0, len(roots))
+			rows := make([]any, 0, len(roots)+len(uris))
 			for _, p := range roots {
 				rows = append(rows, map[string]any{"uri": pathURI(p), "name": filepath.Base(p)})
+			}
+			for _, u := range uris {
+				rows = append(rows, map[string]any{"uri": u})
 			}
 			out := map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(probe.ID), "result": map[string]any{"roots": rows}}
 			// Answer off the read loop: over a synchronous pipe an inline write could deadlock with the server.
@@ -166,19 +196,23 @@ func pathURI(p string) string {
 }
 
 // serveRooted starts the server and completes the handshake with a client that declares the roots
-// capability (unless declare is false) and answers with roots (unless answer is false).
-func serveRooted(t *testing.T, s *mcp.Server, declare, answer bool, roots []string) *rootedClient {
+// capability (unless declare is false) and answers with roots (unless answer is false). uris, when
+// given, are answered beside roots verbatim.
+func serveRooted(t *testing.T, s *mcp.Server, declare, answer bool, roots []string, uris ...string) *rootedClient {
 	t.Helper()
+	diag := &diagSink{}
+	s.Diagnostics = diag
 	sr, cw := io.Pipe()
 	cr, sw := io.Pipe()
 	done := make(chan struct{})
 	go func() { _ = s.Serve(sr, sw); close(done) }()
 	t.Cleanup(func() {
 		_ = cw.Close()
+		_ = cr.Close() // a disconnected client reads nothing more
 		<-done
 		_ = sw.Close()
 	})
-	c := &rootedClient{f: proto.NewFramer(proto.FramingNewline, cr, cw), roots: roots}
+	c := &rootedClient{f: proto.NewFramer(proto.FramingNewline, cr, cw), roots: roots, uris: uris, diag: diag}
 	go c.readLoop(answer)
 	caps := map[string]any{}
 	if declare {
@@ -208,13 +242,12 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// settleRoots waits until the server has asked at least n times and installed the answer. It does not
-// poll with a tool call, which would start a run.
+// settleRoots waits until the server has asked at least n times and installed n answers, which its
+// diagnostic stream records. It does not poll with a tool call, which would start a run.
 func settleRoots(t *testing.T, c *rootedClient, n int) {
 	t.Helper()
 	eventually(t, "the server to have issued roots/list", func() bool { return c.asks() >= n })
-	// Both sides are in-process, so a short settle suffices.
-	time.Sleep(250 * time.Millisecond)
+	eventually(t, "the server to have installed the client's roots", func() bool { return c.installed() >= n })
 }
 
 func mkdirs(t *testing.T, dirs ...string) {
@@ -324,10 +357,11 @@ func TestLiveRoots_AClientDeclaringNoCapabilityChangesNothing(t *testing.T) {
 	// The client would declare a narrower root, but never declares the capability.
 	c := serveRooted(t, newServer(t, rv, func(s *mcp.Server) { s.Ceiling = []string{parent} }), false, true, []string{sub})
 	c.call(t, "tools/list", map[string]any{})
+	// Absence cannot be awaited: a bounded wait gives a misbehaving server time to ask.
 	time.Sleep(150 * time.Millisecond)
 
-	if c.asks() != 0 {
-		t.Fatalf("the server asked an undeclaring client %d time(s)", c.asks())
+	if c.asks() != 0 || c.installed() != 0 {
+		t.Fatalf("the server asked an undeclaring client %d time(s) and installed %d answer(s)", c.asks(), c.installed())
 	}
 	if res := c.tool(t, "review_report", map[string]any{"workspace": parent}); res.isError {
 		t.Fatalf("the launch-time roots must stand unchanged: %+v", res.structured)
@@ -355,71 +389,22 @@ func TestLiveRoots_AClientThatNeverAnswersLeavesTheServerUnchangedAndServing(t *
 	}
 }
 
-// A non-file root URI is ignored, which is not the same as declaring nothing.
-func TestLiveRoots_ANonFileRootURIIsIgnoredAndTheIntersectionStaysClosed(t *testing.T) {
+// A root URI that is not a local file:// path is ignored, so a client declaring only such roots
+// narrows nothing: the operator's ceiling still bounds every path, and nothing is widened.
+func TestLiveRoots_ANonFileRootURIIsIgnoredAndNarrowsNothing(t *testing.T) {
 	root := t.TempDir()
+	elsewhere := t.TempDir()
 	rv := &fakeReviewer{}
-	sr, cw := io.Pipe()
-	cr, sw := io.Pipe()
-	s := newServer(t, rv, func(s *mcp.Server) { s.Ceiling = []string{root} })
-	done := make(chan struct{})
-	go func() { _ = s.Serve(sr, sw); close(done) }()
-	t.Cleanup(func() { _ = cw.Close(); <-done; _ = sw.Close() })
-
-	c := &rootedClient{f: proto.NewFramer(proto.FramingNewline, cr, cw)}
-	// A remote root: valid in the protocol, but not a local directory.
-	c.setRoots(nil)
-	go func() {
-		for {
-			raw, err := c.f.ReadMessage()
-			if err != nil {
-				return
-			}
-			var probe struct {
-				ID     json.RawMessage `json:"id"`
-				Method string          `json:"method"`
-			}
-			if json.Unmarshal(raw, &probe) != nil {
-				continue
-			}
-			if probe.Method != "" && len(probe.ID) > 0 {
-				c.mu.Lock()
-				c.asked++
-				c.mu.Unlock()
-				out := map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(probe.ID),
-					"result": map[string]any{"roots": []any{map[string]any{"uri": "https://example.com/repo"}}}}
-				go c.write(out)
-				continue
-			}
-			if len(probe.ID) == 0 {
-				continue
-			}
-			var got int
-			var resp response
-			if json.Unmarshal(raw, &resp) != nil || json.Unmarshal(probe.ID, &got) != nil {
-				continue
-			}
-			c.mu.Lock()
-			ch := c.waiters[got]
-			delete(c.waiters, got)
-			c.mu.Unlock()
-			if ch != nil {
-				ch <- &resp
-			}
-		}
-	}()
-	resp := c.call(t, "initialize", map[string]any{
-		"protocolVersion": proto.LatestProtocolVersion,
-		"clientInfo":      map[string]any{"name": "remote-root-client", "version": "1"},
-		"capabilities":    map[string]any{"roots": map[string]any{}},
-	})
-	if resp.Error != nil {
-		t.Fatalf("initialize: %+v", resp.Error)
-	}
-	c.notify("notifications/initialized", nil)
+	c := serveRooted(t, newServer(t, rv, func(s *mcp.Server) { s.Ceiling = []string{root} }),
+		true, true, nil, "https://example.com/repo")
 	settleRoots(t, c, 1)
-	// No usable client root arrived, so nothing narrowed and nothing widened.
+	if c.diag.count("1 not a local file:// path, ignored") != 1 {
+		t.Fatal("the server did not record the remote root as ignored")
+	}
 	if res := c.tool(t, "review_report", map[string]any{"workspace": root}); res.isError {
-		t.Fatalf("an unusable root URI must leave the operator's own roots in force: %+v", res.structured)
+		t.Fatalf("an ignored root URI must leave the operator's own roots in force: %+v", res.structured)
+	}
+	if res := c.tool(t, "review_report", map[string]any{"workspace": elsewhere}); !res.isError {
+		t.Fatal("an ignored root URI widened the server beyond its ceiling")
 	}
 }

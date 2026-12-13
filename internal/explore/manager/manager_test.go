@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -184,23 +184,5 @@ func TestRemoveAdapter_BlockedWhenUsed(t *testing.T) {
 	}
 	if len(be.UsedBy) == 0 || be.UsedBy[0].Ref != "explorer-0" {
 		t.Fatalf("blocked usedBy = %+v, want the explorer-0 slot", be.UsedBy)
-	}
-}
-
-// The fallback display name drops a trailing `cli` word, which is not part of a product name.
-func TestTitleCaseKey(t *testing.T) {
-	cases := map[string]string{
-		"new-vendor-cli": "New Vendor",
-		"opencode-cli":   "Opencode",
-		"single":         "Single",
-		"under_score":    "Under Score",
-		"":               "",
-		"some-code":      "Some Code", // only `cli` is dropped
-		"cli":            "Cli",       // the only word is kept
-	}
-	for key, want := range cases {
-		if got := titleCaseKey(key); got != want {
-			t.Errorf("titleCaseKey(%q) = %q, want %q", key, got, want)
-		}
 	}
 }

@@ -39,6 +39,42 @@ func TestValidate_RejectsDuplicateTriple(t *testing.T) {
 	}
 }
 
+// A devin-cli seat is checked at load: a slug with a separate effort and an unrenderable display name
+// are refused, on explorers, the collator and canonicalizers alike.
+func TestValidate_DevinSeats(t *testing.T) {
+	for _, tc := range []struct {
+		model, effort string
+		ok            bool
+	}{
+		{"gpt-5.4-medium", "", true},
+		{"composer-2", "", true},
+		{"Claude Opus 4.8", "medium", true},
+		{"gpt-5.4-medium", "high", false},
+		{"Opus 4.8", "medium", false},
+	} {
+		r := twoValid()
+		r.Explorers = append(r.Explorers, Explorer{Adapter: "devin-cli", Model: tc.model, Effort: tc.effort})
+		if err := r.Validate(); (err == nil) != tc.ok {
+			t.Errorf("explorer devin %q/%q: err %v, want ok=%v", tc.model, tc.effort, err, tc.ok)
+		}
+		r = twoValid()
+		r.Collator = Collator{Adapter: "devin-cli", Model: tc.model, Effort: tc.effort}
+		if err := r.Validate(); (err == nil) != tc.ok {
+			t.Errorf("collator devin %q/%q: err %v, want ok=%v", tc.model, tc.effort, err, tc.ok)
+		}
+	}
+	r := twoValid()
+	r.Canonicalizers = []Explorer{{Adapter: "claude-code", Model: "opus"}, {Adapter: "devin-cli", Model: "gpt-5.4-medium", Effort: "high"}}
+	if err := r.Validate(); err == nil {
+		t.Error("a devin canonicalizer slug with a separate effort must be refused")
+	}
+	// Per-call canonicalizers are attached after the plan is built and checked by ValidateCanonicalizers
+	// alone, so the seat check must live there too.
+	if err := ValidateCanonicalizers(r.Canonicalizers); err == nil {
+		t.Error("ValidateCanonicalizers must refuse a devin canonicalizer seat that cannot run as named")
+	}
+}
+
 func TestValidate_EffortDiffIsNotDuplicate(t *testing.T) {
 	r := twoValid()
 	// same adapter+model, different effort — a genuine second vantage (Opus-high vs Opus-low).
@@ -209,8 +245,9 @@ func TestSelectTopN_FullSetEqualsPlan(t *testing.T) {
 // TestSelectTopN_ValidatesFirst: an invalid roster is rejected before any selection happens, so a
 // --count can never "select around" a duplicate triple or an empty field.
 func TestSelectTopN_ValidatesFirst(t *testing.T) {
+	// The duplicate sits in the unselected tail, so only whole-roster validation can see it.
 	dup := four()
-	dup.Explorers[1] = dup.Explorers[0] // exact duplicate triple
+	dup.Explorers[3] = dup.Explorers[2] // exact duplicate triple at preferences 3 and 4
 	if _, err := dup.SelectTopN(2); err == nil {
 		t.Error("SelectTopN must validate the whole roster before selecting")
 	}

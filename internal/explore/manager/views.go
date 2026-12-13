@@ -5,10 +5,16 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+
+	"github.com/Tim-Butterfield/aimesh/internal/httpident"
+	"github.com/Tim-Butterfield/aimesh/internal/identity"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/registry"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
 )
 
 // This file holds read-only views of the roster and adapter configuration, returned as plain DTOs.
@@ -50,8 +56,8 @@ type AdapterViewDTO struct {
 	Name            string          `json:"name"`        // stable key
 	DisplayName     string          `json:"displayName"` // product name for display
 	Provider        string          `json:"provider,omitempty"`
-	Implemented     bool            `json:"implemented"` // a shell recipe, a configured ACP instance, or `fake`
-	Configured      bool            `json:"configured"`  // `fake`, a recorded path, or an ACP instance
+	Implemented     bool            `json:"implemented"` // a shell or hosted-API recipe, a configured ACP instance, or `fake`
+	Configured      bool            `json:"configured"`  // `fake`, a recorded path, an ACP instance, or a hosted API whose key is set
 	Used            bool            `json:"used"`        // referenced by at least one roster slot
 	UsedBy          []AdapterUseDTO `json:"usedBy"`
 	Path            string          `json:"path,omitempty"`
@@ -59,36 +65,16 @@ type AdapterViewDTO struct {
 	SpecOnly        bool            `json:"specOnly"` // never verified against the real CLI
 	RemovableConfig bool            `json:"removableConfig"`
 	IsACP           bool            `json:"isAcp"`
+	IsHTTP          bool            `json:"isHttp"` // a hosted API reached over HTTP: no binary, a key in the environment
 	ACPArgs         []string        `json:"acpArgs,omitempty"`
-}
-
-// adapterDisplayNames maps adapter keys to product display names.
-var adapterDisplayNames = map[string]string{
-	"codex-cli":          "Codex",
-	"claude-code":        "Claude Code",
-	"agy-cli":            "Antigravity",
-	"devin-cli":          "Devin",
-	"gemini-cli":         "Gemini",
-	"cursor-cli":         "Cursor",
-	"ollama":             "Ollama",
-	registry.FakeAdapter: "Fake",
-}
-
-// adapterProviders maps shell recipes to provider names, for display only.
-var adapterProviders = map[string]string{
-	"codex-cli":   "OpenAI",
-	"claude-code": "Anthropic",
-	"gemini-cli":  "Google",
-	"devin-cli":   "Cognition",
-	"cursor-cli":  "Cursor",
 }
 
 // specOnlyAdapters lists shell recipes not yet verified against their real CLI; they are refused. Every
 // shipped recipe is verified (see docs/adapters.md), so the set is empty. Add a new unverified recipe here.
 var specOnlyAdapters = map[string]bool{}
 
-// adapterDisplay returns an adapter's label: an ACP instance's configured title (or "ACP: <name>"), a
-// known display name, or a title-cased form of the key.
+// adapterDisplay returns an adapter's label: an ACP instance's configured title (or "ACP: <name>"),
+// else adapterinfo.Display.
 func (m *Manager) adapterDisplay(name string) string {
 	if _, ok := m.acpInstances[name]; ok {
 		if t := m.acpTitle(name); t != "" {
@@ -96,10 +82,7 @@ func (m *Manager) adapterDisplay(name string) string {
 		}
 		return "ACP: " + name
 	}
-	if d, ok := adapterDisplayNames[name]; ok {
-		return d
-	}
-	return titleCaseKey(name)
+	return adapterinfo.Display(name)
 }
 
 // acpTitle returns an ACP instance's title from the shared adapters.yaml, or "" if unavailable.
@@ -112,25 +95,6 @@ func (m *Manager) acpTitle(name string) string {
 		return strings.TrimSpace(inst.Title)
 	}
 	return ""
-}
-
-// titleCaseKey turns an adapter key into a label: hyphens and underscores become spaces and each word is
-// capitalized. A trailing `cli` word is dropped unless it is the only word, since it is not part of the
-// product name.
-func titleCaseKey(key string) string {
-	if key == "" {
-		return ""
-	}
-	words := strings.FieldsFunc(key, func(r rune) bool { return r == '-' || r == '_' })
-	if len(words) > 1 && strings.EqualFold(words[len(words)-1], "cli") {
-		words = words[:len(words)-1]
-	}
-	for i, w := range words {
-		if w != "" {
-			words[i] = strings.ToUpper(w[:1]) + w[1:]
-		}
-	}
-	return strings.Join(words, " ")
 }
 
 // RosterView returns the default profile's roster.
@@ -181,6 +145,32 @@ func (m *Manager) adapterUsageLocked() map[string][]AdapterUseDTO {
 	return uses
 }
 
+// removalUsageLocked returns the slots that block removing an adapter: the default profile's slots, as
+// adapterUsageLocked reports them, then one entry for each other profile that names it, sorted by
+// profile name. The caller holds m.mu.
+func (m *Manager) removalUsageLocked(name string) []AdapterUseDTO {
+	uses := m.adapterUsageLocked()[name]
+	var others []string
+	for pname, p := range m.profiles.Profiles {
+		if pname == m.profiles.DefaultProfile {
+			continue
+		}
+		r := p.Roster()
+		named := r.Collator.Adapter == name
+		for _, e := range append(append([]roster.Explorer(nil), r.Explorers...), r.Canonicalizers...) {
+			named = named || e.Adapter == name
+		}
+		if named {
+			others = append(others, pname)
+		}
+	}
+	sort.Strings(others)
+	for _, pname := range others {
+		uses = append(uses, AdapterUseDTO{Ref: "profile-" + pname, Role: "profile " + pname})
+	}
+	return uses
+}
+
 // userLayerAdaptersLocked returns the adapters with a saved path in the user-scope adapters.yaml, the only
 // layer removal can clear. An unreadable file yields none.
 func (m *Manager) userLayerAdaptersLocked() map[string]bool {
@@ -195,8 +185,8 @@ func (m *Manager) userLayerAdaptersLocked() map[string]bool {
 	return out
 }
 
-// AdapterViews returns every shell recipe and configured ACP instance, sorted by name. The `fake` test
-// adapter is not listed.
+// AdapterViews returns every shell and hosted-API recipe and configured ACP instance, sorted by name.
+// The `fake` test adapter is not listed.
 func (m *Manager) AdapterViews() []AdapterViewDTO {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -207,6 +197,9 @@ func (m *Manager) AdapterViews() []AdapterViewDTO {
 
 	nameSet := map[string]bool{}
 	for n := range recipes {
+		nameSet[n] = true
+	}
+	for _, n := range httpapi.Names() {
 		nameSet[n] = true
 	}
 	for n := range m.acpInstances {
@@ -222,13 +215,15 @@ func (m *Manager) AdapterViews() []AdapterViewDTO {
 	for _, name := range names {
 		inst, isACP := m.acpInstances[name]
 		recipe, isRecipe := recipes[name]
+		hosted, isHTTP := httpapi.Recipes()[name]
 		isFake := name == registry.FakeAdapter
 
 		v := AdapterViewDTO{
 			Name:            name,
 			DisplayName:     m.adapterDisplay(name),
-			Provider:        adapterProviders[name],
-			Implemented:     isRecipe || isACP || isFake,
+			Provider:        adapterinfo.Provider(name),
+			Implemented:     isRecipe || isHTTP || isACP || isFake,
+			IsHTTP:          isHTTP,
 			Used:            len(usage[name]) > 0,
 			UsedBy:          usage[name],
 			SpecOnly:        specOnlyAdapters[name],
@@ -247,13 +242,17 @@ func (m *Manager) AdapterViews() []AdapterViewDTO {
 			p, hasPath := m.adapterPaths[name]
 			v.Configured = hasPath
 			v.Path = p
-			v.ModelIdentity = string(recipe.Identity)
+			v.ModelIdentity = string(identity.TierOf(recipe.Evidence))
+		case isHTTP:
+			// A hosted API has no path; it is configured when its key is set.
+			v.Configured, _ = httpapi.New(hosted, 0, httpident.Options()...).Available()
+			v.ModelIdentity = string(identity.TierOf(hosted.Evidence))
 		}
 		out = append(out, v)
 	}
 	return out
 }
 
-// acpEvidence is the identity-evidence tier reported for ACP adapters, which can report their active
-// model.
-const acpEvidence = "cli_status"
+// acpEvidence is the identity-evidence tier an ACP adapter records when it selects the requested
+// model: the agent accepted the selection.
+const acpEvidence = identity.TierInvocationTag

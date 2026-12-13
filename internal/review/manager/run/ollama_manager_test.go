@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 const validReviewerResult = `{"schemaVersion":1,"role":"reviewer","phase":"semantic_iterate","summary":"one issue","verdict":"request_changes","findings":[{"id":"F-1","kind":"fail","severity":"high","title":"Example","file":"main.go","location":"1","source":"reviewer"}]}`
@@ -39,14 +39,15 @@ func fakeOllamaBin(t *testing.T, body string) string {
 
 // fakeOllamaTwoCall writes a /bin/sh that returns hostJSON for an adjudication prompt
 // (the prompt contains "HOST ADJUDICATOR") and reviewerJSON otherwise — so one binary
-// serves both the reviewer and host-adjudication calls of the local two-call path.
+// serves both the reviewer and host-adjudication calls of the local two-call path. The
+// ollama recipe delivers the prompt on stdin, so the script reads it from there.
 func fakeOllamaTwoCall(t *testing.T, reviewerJSON, hostJSON string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake POSIX ollama binary; the real adapter path is verify-on-windows")
 	}
 	p := filepath.Join(t.TempDir(), "ollama")
-	script := "#!/bin/sh\ncase \"$*\" in\n  *'HOST ADJUDICATOR'*) cat <<'HOSTJSON'\n" + hostJSON + "\nHOSTJSON\n  ;;\n  *) cat <<'REVJSON'\n" + reviewerJSON + "\nREVJSON\n  ;;\nesac\n"
+	script := "#!/bin/sh\nprompt=$(cat)\ncase \"$prompt\" in\n  *'HOST ADJUDICATOR'*) cat <<'HOSTJSON'\n" + hostJSON + "\nHOSTJSON\n  ;;\n  *) cat <<'REVJSON'\n" + reviewerJSON + "\nREVJSON\n  ;;\nesac\n"
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func ollamaManager(t *testing.T, recipe shell.Recipe, binPath, tag string) *Mana
 	t.Helper()
 	return &Manager{
 		Cfg: config.WithOllamaModel(config.WithExampleProfiles(config.Default()), tag),
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake":   fake.New(fake.Valid),
 			"ollama": shell.New(recipe, binPath, time.Minute),
 		},
@@ -92,6 +93,129 @@ func TestOllamaManagerPath_FakeBinaryReportSucceeds(t *testing.T) {
 	}
 }
 
+// TestHostAdjudication_SeesOnlyTheSelectedFiles: a scoped run shows the host adjudicator the same
+// files the reviewers saw, not the whole workspace copy. Unselected content never leaves the machine,
+// and the adjudication prompt stays the size of the reviewed set.
+func TestHostAdjudication_SeesOnlyTheSelectedFiles(t *testing.T) {
+	bin := fakeOllamaTwoCall(t, validReviewerResult, validHostAdjudication)
+	m := ollamaManager(t, shell.Recipes()["ollama"], bin, "stub-model:tag")
+	ws, _ := makeWorkspace(t)
+	mustWrite(t, filepath.Join(ws, "notes", "private.md"), "out-of-scope-marker\n")
+
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli",
+		Profile: "fully-local-ollama", Scope: Scope{Paths: []string{"main.go"}}})
+	if err != nil {
+		t.Fatalf("scoped report failed: %v", err)
+	}
+	prompt := readFileT(t, filepath.Join(out.RunDir, "calls", "c-0001-host", "prompt.md"))
+	if !strings.Contains(prompt, `"main.go" ===`+"\npackage main\n\nfunc main() {}\n") {
+		t.Error("the host adjudication prompt omits the selected file")
+	}
+	if strings.Contains(prompt, "out-of-scope-marker") {
+		t.Error("the host adjudication prompt carries a file the scope did not select")
+	}
+}
+
+// TestHostAdjudication_CannotRaiseSeverityOrClaimApplied: the host model's answer is checked, not
+// copied. It may lower a reviewer's severity but never raise it, and a finding it judged invalid is
+// invalid whatever state it named.
+func TestHostAdjudication_CannotRaiseSeverityOrClaimApplied(t *testing.T) {
+	cases := []struct {
+		name, host string
+		check      func(t *testing.T, d review.Decision)
+	}{
+		{"a raise is ignored",
+			`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"reported_valid","severityAdjusted":"critical","reasoning":"r"}]}`,
+			func(t *testing.T, d review.Decision) {
+				if d.SeverityAdjusted != review.SeverityHigh {
+					t.Errorf("severityAdjusted = %q, want the reviewer's high to stand", d.SeverityAdjusted)
+				}
+			}},
+		{"a lowering is kept",
+			`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"reported_valid","severityAdjusted":"low","reasoning":"r"}]}`,
+			func(t *testing.T, d review.Decision) {
+				if d.SeverityAdjusted != review.SeverityLow {
+					t.Errorf("severityAdjusted = %q, want low", d.SeverityAdjusted)
+				}
+			}},
+		{"invalid but applied is invalid",
+			`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"invalid","decisionState":"applied","reasoning":"r"}]}`,
+			func(t *testing.T, d review.Decision) {
+				if d.Valid || d.State == review.StateApplied {
+					t.Errorf("decision = valid %v, state %q; an invalid finding must not be recorded as applied", d.Valid, d.State)
+				}
+			}},
+		// A report run writes nothing, so a valid finding the host calls applied is reported, not
+		// recorded as an edit.
+		{"valid but applied is reported",
+			`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"r"}]}`,
+			func(t *testing.T, d review.Decision) {
+				if !d.Valid || d.State != review.StateReportedValid {
+					t.Errorf("decision = valid %v, state %q; want valid reported_valid", d.Valid, d.State)
+				}
+			}},
+		// already_addressed is the run's own record of earlier cycles, never the host's to claim.
+		{"valid but already addressed is reported",
+			`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"already_addressed","reasoning":"r"}]}`,
+			func(t *testing.T, d review.Decision) {
+				if !d.Valid || d.State != review.StateReportedValid {
+					t.Errorf("decision = valid %v, state %q; want valid reported_valid", d.Valid, d.State)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := fakeOllamaTwoCall(t, validReviewerResult, tc.host)
+			m := ollamaManager(t, shell.Recipes()["ollama"], bin, "stub-model:tag")
+			ws, file := makeWorkspace(t)
+			before := read(t, file)
+			out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "fully-local-ollama"})
+			if err != nil {
+				t.Fatalf("report failed: %v", err)
+			}
+			if len(out.Decisions) != 1 {
+				t.Fatalf("decisions = %d, want 1", len(out.Decisions))
+			}
+			if out.Applied != 0 || read(t, file) != before {
+				t.Errorf("a report run recorded or made an edit: applied %d", out.Applied)
+			}
+			tc.check(t, out.Decisions[0])
+		})
+	}
+}
+
+// TestHostAdjudication_ValidButAppliedIsNotFedForward: in an apply run, a valid finding the host
+// calls `applied` goes through the write path like any accepted finding; the host's word alone never
+// records it as applied or carries it forward as fixed. Narrowing the write to another fingerprint
+// leaves it unwritten, and it must not then be recorded as applied.
+func TestHostAdjudication_ValidButAppliedIsNotFedForward(t *testing.T) {
+	host := `{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[{"findingId":"f1","validity":"valid","decisionState":"applied","reasoning":"r"}]}`
+	bin := fakeOllamaTwoCall(t, validReviewerResult, host)
+	m := ollamaManager(t, shell.Recipes()["ollama"], bin, "stub-model:tag")
+	one := 1
+	m.Cfg.Review.MaxOuterCycles = &one
+	ws, file := makeWorkspace(t)
+	before := read(t, file)
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli", Profile: "fully-local-ollama",
+		Select: []string{"sha256:does-not-name-the-finding"}})
+	// The selection names nothing, so the write window refuses it, after adjudication.
+	if got := fault.ReasonOf(err); got != ReasonSelectionMatchedNothing {
+		t.Fatalf("reasonCode = %q, want %q (err=%v)", got, ReasonSelectionMatchedNothing, err)
+	}
+	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001-host", "call-status.json"))
+	if len(out.Decisions) != 1 || !out.Decisions[0].Valid {
+		t.Fatalf("the host's valid adjudication of the fixture finding must be on the outcome, got %+v", out.Decisions)
+	}
+	for i, d := range out.Decisions {
+		if d.State == review.StateApplied {
+			t.Errorf("finding %s recorded as applied though nothing wrote it", out.Findings[i].ID)
+		}
+	}
+	if read(t, file) != before {
+		t.Error("an unselected finding was written")
+	}
+}
+
 // hostModelManager wires reviewer→fake and author_remediator→ollama(shell) so the
 // host-adjudication model call is exercised deterministically via a fake binary.
 func hostModelManager(t *testing.T, hostRecipe shell.Recipe, hostBin string, reviewerScenario fake.Scenario) *Manager {
@@ -105,7 +229,7 @@ func hostModelManager(t *testing.T, hostRecipe shell.Recipe, hostBin string, rev
 	}
 	return &Manager{
 		Cfg: cfg,
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake":   fake.New(reviewerScenario),
 			"ollama": shell.New(hostRecipe, hostBin, time.Minute),
 		},
@@ -160,27 +284,41 @@ func TestHostAdjudication_MissingHaltsClassG(t *testing.T) {
 	mustExist(t, filepath.Join(out.RunDir, "calls", "c-0001-host", "retry-1", "prompt.md")) // host retried
 }
 
-// The adjudicating host decides which findings are valid, and even there a mismatched identity only
-// produces a caveat.
-func TestHostAdjudication_IdentityMismatchIsACaveat(t *testing.T) {
+// provingOther is the ollama recipe changed to report proving evidence that another model served
+// every call: a real substitution, as a CLI with a usage envelope would show it.
+func provingOther(served string) shell.Recipe {
 	recipe := shell.Recipes()["ollama"]
-	recipe.ParseIdentity = func(_, _ []byte, _ model.Call) string { return "wrong-host-model" }
+	recipe.Evidence = modelcall.EvidenceProving
+	recipe.ParseIdentity = func(_, _ []byte, _ modelcall.Call) []modelcall.Candidate {
+		return []modelcall.Candidate{{Model: served}}
+	}
+	return recipe
+}
+
+// assertMismatchHaltE checks a run halted on a proven identity mismatch: a model fault (exit 5), Class
+// E, with the mismatch recorded on the call.
+func assertMismatchHaltE(t *testing.T, out review.RunOutcome, err error, callID, served string) {
+	t.Helper()
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a proven mismatch must halt as a model fault, got code %d reason %q: %v", fault.CodeOf(err), fault.ReasonOf(err), err)
+	}
+	if out.Halt == nil || *out.Halt != "E" || out.Status != "halted" {
+		t.Fatalf("the run must halt with Class E, got status %q halt %v", out.Status, out.Halt)
+	}
+	cs := readCallStatus(t, out.RunDir, callID)
+	if cs.VerificationStatus != review.VerifMismatch || cs.ActualModel != served || cs.HaltClass == nil || *cs.HaltClass != "E" {
+		t.Errorf("call-status must record the mismatch: status %q actual %q halt %v", cs.VerificationStatus, cs.ActualModel, cs.HaltClass)
+	}
+}
+
+// The adjudicating host decides which findings are valid, so proof that another model is adjudicating
+// halts the run.
+func TestHostAdjudication_IdentityMismatchHalts(t *testing.T) {
 	bin := fakeOllamaBin(t, validHostAdjudication)
-	m := hostModelManager(t, recipe, bin, fake.Valid)
+	m := hostModelManager(t, provingOther("wrong-host-model"), bin, fake.Valid)
 	ws, _ := makeWorkspace(t)
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "host-test"})
-	if err != nil {
-		t.Fatalf("a mismatched host-adjudication identity must not halt: %v", err)
-	}
-	found := false
-	for _, c := range out.IdentityCaveats {
-		if c.Status == review.VerifMismatch {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("the host lane's mismatch must be recorded, got %+v", out.IdentityCaveats)
-	}
+	assertMismatchHaltE(t, out, err, "c-0001-host", "wrong-host-model")
 }
 
 func TestHostAdjudication_NoFindingsSkipsHostCall(t *testing.T) {
@@ -213,7 +351,7 @@ func TestOllamaTwoCall_RealHostSmoke(t *testing.T) {
 	}
 	m := &Manager{
 		Cfg: cfg,
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake":   fake.New(fake.Valid),
 			"ollama": shell.New(shell.Recipes()["ollama"], "", 3*time.Minute), // real ollama on PATH
 		},
@@ -249,7 +387,7 @@ func TestPreflight_AllLanesChecked(t *testing.T) {
 	}
 	m := &Manager{
 		Cfg: cfg,
-		Adapters: map[string]model.Adapter{
+		Adapters: map[string]modelcall.Adapter{
 			"fake":   fake.New(fake.Valid),
 			"ollama": shell.New(shell.Recipes()["ollama"], "/no/such/ollama", time.Minute),
 		},
@@ -266,26 +404,32 @@ func TestPreflight_AllLanesChecked(t *testing.T) {
 	}
 }
 
-func TestOllamaShell_IdentityMismatchIsACaveat(t *testing.T) {
-	// Two-call: the mismatch does not stop the run, so it proceeds through host adjudication.
+func TestOllamaShell_IdentityMismatchHalts(t *testing.T) {
 	bin := fakeOllamaTwoCall(t, validReviewerResult, validHostAdjudication)
-	// a recipe whose identity extraction reports a different model than requested
-	recipe := shell.Recipes()["ollama"]
-	recipe.ParseIdentity = func(_, _ []byte, _ model.Call) string { return "some-other-model" }
-	m := ollamaManager(t, recipe, bin, "stub-model:tag")
+	m := ollamaManager(t, provingOther("some-other-model"), bin, "stub-model:tag")
+	ws, _ := makeWorkspace(t)
+	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "fully-local-ollama"})
+	assertMismatchHaltE(t, out, err, "c-0001", "some-other-model")
+}
+
+// The ollama recipe records that the CLI accepted our tag and nothing more, so its calls carry an
+// "accepted" caveat and are never verified by our own argument.
+func TestOllamaShell_AcceptedIsACaveat(t *testing.T) {
+	bin := fakeOllamaTwoCall(t, validReviewerResult, validHostAdjudication)
+	m := ollamaManager(t, shell.Recipes()["ollama"], bin, "stub-model:tag")
 	ws, _ := makeWorkspace(t)
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "fully-local-ollama"})
 	if err != nil {
-		t.Fatalf("an identity mismatch must not halt the shell path: %v", err)
+		t.Fatalf("report: %v", err)
 	}
 	found := false
 	for _, c := range out.IdentityCaveats {
-		if c.Status == review.VerifMismatch && c.ReportedModel == "some-other-model" {
+		if c.Status == review.VerifAccepted && c.ReportedModel == "" && c.Evidence == review.EvidenceInvocationTag {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("the caveat must carry the model the adapter actually reported, got %+v", out.IdentityCaveats)
+		t.Errorf("an accepted ollama tag must be an accepted caveat with no reported model, got %+v", out.IdentityCaveats)
 	}
 }
 
@@ -295,7 +439,7 @@ func TestOllamaShell_IdentityMismatchIsACaveat(t *testing.T) {
 // template (deferred). Run with:
 //
 //	REVIEWMESH_OLLAMA_MODEL=<tag> REVIEWMESH_RUN_REAL_OLLAMA_MANAGER_SMOKE=1 \
-//	  go test ./internal/manager/review -run OllamaManagerPath_RealSmoke -v
+//	  go test ./internal/review/manager/run -run OllamaManagerPath_RealSmoke -v
 func TestOllamaManagerPath_RealSmoke(t *testing.T) {
 	if os.Getenv("REVIEWMESH_RUN_REAL_OLLAMA_MANAGER_SMOKE") == "" || os.Getenv("REVIEWMESH_OLLAMA_MODEL") == "" {
 		t.Skip("gated: set REVIEWMESH_RUN_REAL_OLLAMA_MANAGER_SMOKE=1 and REVIEWMESH_OLLAMA_MODEL=<tag>")

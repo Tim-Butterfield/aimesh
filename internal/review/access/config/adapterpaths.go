@@ -1,9 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"sort"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
 )
 
 // This file writes the shared `.aimesh/adapters.yaml`, the only place adapter binary paths and ACP
@@ -20,6 +21,32 @@ func SetACPInstance(locPath, name string, inst ACPInstance) error {
 	})
 }
 
+// MergeACPInstance writes the instance fn builds from the one saved under name (ok is false when
+// there is none), in one atomic read-modify-write.
+func MergeACPInstance(locPath, name string, fn func(prev ACPInstance, ok bool) ACPInstance) error {
+	return adapterlocations.Update(locPath, func(loc *adapterlocations.Locations) {
+		prev, ok := loc.ACPAdapters[name]
+		loc.ACPAdapters[name] = fn(prev, ok)
+	})
+}
+
+// AddACPInstance saves inst under the first free name of base, base-2, base-3, ..., chosen inside the
+// same atomic read-modify-write, so two concurrent adds never pick one name. It returns the name.
+func AddACPInstance(locPath, base string, inst ACPInstance) (string, error) {
+	var name string
+	err := adapterlocations.Update(locPath, func(loc *adapterlocations.Locations) {
+		name = base
+		for i := 2; ; i++ {
+			if _, taken := loc.ACPAdapters[name]; !taken {
+				break
+			}
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		loc.ACPAdapters[name] = inst
+	})
+	return name, err
+}
+
 // DeleteACPInstance removes an ACP adapter instance from the adapters.yaml at locPath and reports
 // whether it was present.
 func DeleteACPInstance(locPath, name string) (removed bool, err error) {
@@ -31,21 +58,6 @@ func DeleteACPInstance(locPath, name string) (removed bool, err error) {
 		}
 	})
 	return removed, err
-}
-
-// ACPInstanceNames returns the sorted ACP instance names at locPath, or nil when the file is missing
-// or malformed.
-func ACPInstanceNames(locPath string) []string {
-	loc, err := adapterlocations.Load(locPath)
-	if err != nil {
-		return nil
-	}
-	names := make([]string, 0, len(loc.ACPAdapters))
-	for n := range loc.ACPAdapters {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
 }
 
 // SharedUserLocationsPath returns the user-scope adapters.yaml path, anchored at AIMESH_HOME.

@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 func TestLaunchMode_OnlyNamedAdaptersExist(t *testing.T) {
@@ -23,9 +23,6 @@ func TestLaunchMode_OnlyNamedAdaptersExist(t *testing.T) {
 	}
 	if len(a.Cfg.Adapters) != 1 || a.Cfg.Adapters["codex-cli"].Path != "/opt/codex" {
 		t.Fatalf("config adapters = %+v, want exactly the named adapter with its launch path", a.Cfg.Adapters)
-	}
-	if a.Cfg.Adapters["codex-cli"].ModelIdentity == "" {
-		t.Fatal("a named adapter keeps its shipped identity-evidence declaration")
 	}
 }
 

@@ -12,15 +12,17 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/Tim-Butterfield/aimesh/internal/adapterinfo"
+	store "github.com/Tim-Butterfield/aimesh/internal/config"
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	store "github.com/Tim-Butterfield/aimesh/meshcore/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/config/adapterlocations"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 	"gopkg.in/yaml.v3"
 )
 
-// ConfigPatch and SetOp re-export meshcore's domain-free config store types. The store implements
+// ConfigPatch and SetOp re-export internal/config's domain-free store types. The store implements
 // patch apply, atomic write and validated load; this package supplies the typed schema and validator.
 type (
 	ConfigPatch = store.Patch
@@ -34,9 +36,10 @@ type Config struct {
 	Profiles       map[string]Profile      `json:"profiles"`
 	ModelCatalog   map[string]CatalogEntry `json:"modelCatalog"`
 	Adapters       map[string]Adapter      `json:"adapters"`
-	Defaults       Defaults                `json:"defaults"`
 	Surfaces       Surfaces                `json:"surfaces"`
 	Review         Review                  `json:"review"`
+	// Workspace adjusts which workspace paths a review excludes. It is absent unless a layer sets it.
+	Workspace *Workspace `json:"workspace,omitempty"`
 	// This struct is the whole accepted schema. Strict parsing rejects anything else, so a setting
 	// is never accepted and ignored; add a section only together with the code that reads it.
 }
@@ -50,6 +53,24 @@ type Review struct {
 	// seats. Unset means maxInnerIterations rounds per seat, capped in code. A value below the seat
 	// count is a configuration error, because every requested seat must run at least one round.
 	MaxPanelRounds *int `json:"maxPanelRounds,omitempty"`
+}
+
+// Workspace holds the workspace exclusion overrides, as workspace-relative paths. Include re-includes a
+// path excluded only by a generic build or dependency directory name (tmp, node_modules, vendor, dist,
+// build, coverage, .cache); Exclude adds exclusions. Each list merges as a whole: a higher layer's
+// list, including an empty one, replaces a lower layer's. A run refuses an entry that does not exist
+// under its workspace.
+type Workspace struct {
+	Include []string `json:"include,omitempty"`
+	Exclude []string `json:"exclude,omitempty"`
+}
+
+// Overrides returns the section as workspace overrides; a nil section is the zero value.
+func (w *Workspace) Overrides() workspace.Overrides {
+	if w == nil {
+		return workspace.Overrides{}
+	}
+	return workspace.Overrides{Include: w.Include, Exclude: w.Exclude}
 }
 
 // Profile is a runtime profile: a named bundle of lane assignments.
@@ -120,12 +141,15 @@ type AdapterModel struct {
 }
 
 // Adapter is per-adapter capability metadata. The runnable half of an adapter (binary name, argv,
-// identity extraction, effort handling) is owned by code in a meshcore shell recipe or the generic
+// identity extraction, effort handling) is owned by code in a modelcall shell recipe or the generic
 // ACP adapter, so configuration carries only what it can change.
 type Adapter struct {
 	// Path is the adapter binary location. It comes only from the shared `.aimesh/adapters.yaml`
 	// layers; LoadLayered clears any path a config layer carried.
-	Path          string `json:"path,omitempty"`
+	Path string `json:"path,omitempty"`
+	// ModelIdentity is accepted for compatibility and not read: every surface derives an adapter's
+	// identity-evidence capability from its code (identity.AdapterTier, or identity.TierACP for an
+	// ACP instance). The shipped defaults leave it empty.
 	ModelIdentity string `json:"modelIdentity"`
 	Enabled       *bool  `json:"enabled,omitempty"` // nil = enabled
 }
@@ -133,35 +157,17 @@ type Adapter struct {
 // IsEnabled reports whether the adapter is enabled (default true).
 func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
-// Defaults holds resolution defaults, consulted only when `defaultProfile` is empty.
-type Defaults struct {
-	AdapterPreference []string          `json:"adapterPreference"`
-	ProfileForAdapter map[string]string `json:"profileForAdapter"`
-}
-
-// Surfaces holds per-surface mode defaults and per-surface policy capabilities for the CLI surfaces
-// (`cli`, `ci`). The MCP and ACP servers read no configuration: they gate writes with their own
-// `--allow-writes` launch grant, so entries for them here have no effect.
+// Surfaces holds per-surface mode ceilings for the CLI surfaces (`cli`, `ci`). The MCP and ACP servers
+// read no configuration: they gate writes with their own `--allow-writes` launch grant, so entries for
+// them here have no effect.
 type Surfaces struct {
-	DefaultModeBySurface map[string]string `json:"defaultModeBySurface"`
-	// CapabilitiesBySurface grants named policy capabilities to a surface. A capability raises the
-	// surface's write ceiling (see SurfaceCeiling). The only capability is CapabilityAllowRemediate.
-	CapabilitiesBySurface      map[string][]string `json:"capabilitiesBySurface,omitempty"`
-	DegradeWhenModeUnavailable *bool               `json:"degradeWhenModeUnavailable,omitempty"` // *bool: merge-safe
+	DefaultModeBySurface       map[string]string `json:"defaultModeBySurface"`
+	DegradeWhenModeUnavailable *bool             `json:"degradeWhenModeUnavailable,omitempty"` // *bool: merge-safe
 }
 
-// CapabilityAllowRemediate raises a surface's write ceiling to `apply`. Without it, a surface whose
-// configured mode is `report` (the shipped `ci` entry) cannot reach patch or apply.
-const CapabilityAllowRemediate = "allowRemediate"
-
-// HasCapability reports whether `surface` has been granted `capability`.
-func (s Surfaces) HasCapability(surface, capability string) bool {
-	return slices.Contains(s.CapabilitiesBySurface[surface], capability)
-}
-
-// SurfaceCeiling returns the write ceiling for a surface: its configured mode, raised to `apply` when
-// the surface holds CapabilityAllowRemediate. A surface with no entry resolves to `apply`; `ci` ships
-// with an explicit `report` entry.
+// SurfaceCeiling returns the write ceiling for a surface: its configured mode. A surface with no entry
+// resolves to `apply`; `ci` ships with an explicit `report` entry, and the CLI refuses a write mode
+// with --ci before resolution.
 //
 // The agent surfaces (`acp`, `mcp`) always resolve to `apply` and ignore configuration; they gate
 // writes with their `--allow-writes` launch grant. Resolution, the surfaces and remediation all read
@@ -170,34 +176,15 @@ func (c Config) SurfaceCeiling(surface string) review.Mode {
 	if IsAgentSurface(surface) {
 		return review.ModeApply
 	}
-	ceiling := review.ModeApply
 	if m, ok := c.Surfaces.DefaultModeBySurface[surface]; ok && m != "" {
-		ceiling = review.Mode(m)
+		return review.Mode(m)
 	}
-	if c.Surfaces.HasCapability(surface, CapabilityAllowRemediate) {
-		ceiling = maxMode(ceiling, review.ModeApply)
-	}
-	return ceiling
+	return review.ModeApply
 }
 
 // IsAgentSurface reports whether surface is one of the agent-driven servers (`acp`, `mcp`), whose write
 // authority comes from their launch arguments rather than from configuration.
 func IsAgentSurface(surface string) bool { return surface == "acp" || surface == "mcp" }
-
-// WithSurfaceCapability returns a copy of c with capability granted to surface. The capability map
-// is copied so the grant cannot leak into a shared config snapshot.
-func WithSurfaceCapability(c Config, surface, capability string) Config {
-	if c.Surfaces.HasCapability(surface, capability) {
-		return c
-	}
-	next := make(map[string][]string, len(c.Surfaces.CapabilitiesBySurface))
-	for k, v := range c.Surfaces.CapabilitiesBySurface {
-		next[k] = append([]string(nil), v...)
-	}
-	next[surface] = append(next[surface], capability)
-	c.Surfaces.CapabilitiesBySurface = next
-	return c
-}
 
 // ExampleProfiles returns opt-in and smoke profile definitions that are not part of the shipped seed.
 // A user creates one by copying or editing `default`; `fully-local-ollama` can also be seeded into a
@@ -373,34 +360,26 @@ func Default() Config {
 				Provider: "google", CanonicalModel: "gemini-3-pro", DisplayName: "Gemini 3 Pro",
 				Authoritative: new(true), AdapterDefault: new(true), Adapters: map[string]AdapterModel{"agy-cli": {ModelArg: "gemini-3-pro"}},
 			},
+			// grok-cli takes the base model id and a separate effort (`--reasoning-effort`); modelcall
+			// refuses an effort-suffixed id such as "grok-4.7-high", and the reported name must be the
+			// requested one under modelcall's grok naming rule, never a different model.
+			"grok-cli-default": {
+				Provider: "xai", CanonicalModel: "grok-4.7", DisplayName: "Grok 4.7",
+				Authoritative: new(true), AdapterDefault: new(true), Adapters: map[string]AdapterModel{"grok-cli": {ModelArg: "grok-4.7"}},
+			},
 			"devin-cli-default": {
 				Provider: "devin", CanonicalModel: "devin", DisplayName: "Devin gateway",
-				// devin-cli takes a display name plus a separate effort; the resolver renders the
-				// final slug (e.g. "claude-opus-4-8-medium") with RenderDevinModelArg.
+				// devin-cli takes a display name plus a separate effort; the recipe renders the
+				// final slug (e.g. "claude-opus-4-8-medium") with shell.RenderDevinModel.
 				Authoritative: new(true), AdapterDefault: new(true), Adapters: map[string]AdapterModel{"devin-cli": {ModelArg: "Claude Opus 4.8", Effort: "medium"}},
 			},
 			// ACP adapters are user-defined instances, added at load by synthesizeACPInstances.
 		},
-		Adapters: map[string]Adapter{
-			"fake": {ModelIdentity: "self_report"},
-			// Shell adapters a profile may select. None is in a default AdapterPreference, so none
-			// is chosen automatically.
-			"ollama":      {ModelIdentity: "self_report"},
-			"devin-cli":   {ModelIdentity: "self_report"},
-			"claude-code": {ModelIdentity: "envelope"},
-			"codex-cli":   {ModelIdentity: "trace"},
-			"agy-cli":     {ModelIdentity: "self_report"},
-			"gemini-cli":  {ModelIdentity: "envelope"},
-			"cursor-cli":  {ModelIdentity: "self_report"},
-		},
-		Defaults: Defaults{
-			AdapterPreference: []string{"fake"},
-			ProfileForAdapter: map[string]string{"*": "default"},
-		},
+		Adapters: shippedAdapters(),
 		Surfaces: Surfaces{
 			// Write ceilings for the CLI surfaces, not defaults: a run that names no mode is a report
-			// on every surface (see Resolve). `ci` writes only when granted allowRemediate. The ACP
-			// and MCP servers have no entry (see SurfaceCeiling).
+			// on every surface (see Resolve). `ci` never writes. The ACP and MCP servers have no entry
+			// (see SurfaceCeiling).
 			DefaultModeBySurface: map[string]string{
 				"cli": "apply", "ci": "report",
 			},
@@ -408,6 +387,17 @@ func Default() Config {
 		},
 		Review: Review{MaxInnerIterations: new(4), MaxOuterCycles: new(3)},
 	}
+}
+
+// shippedAdapters returns the adapters a profile may select: the fake adapter and every recipe
+// modelcall ships. None is in a default AdapterPreference, so none is chosen automatically. A hosted
+// API has no binary path; its key comes from the environment.
+func shippedAdapters() map[string]Adapter {
+	out := map[string]Adapter{"fake": {}}
+	for _, name := range adapterinfo.Shipped() {
+		out[name] = Adapter{}
+	}
+	return out
 }
 
 // WithOllamaModel returns a copy of c with tag applied to the `ollama-local` catalog entry's
@@ -472,16 +462,56 @@ func parseConfigBytes(path string, b []byte) (Config, error) {
 	if err := validateProfileSpelling(override); err != nil {
 		return override, fault.Wrap(fault.Config, fmt.Sprintf("parse config %q", path), err)
 	}
+	if err := validateSurfaces(override.Surfaces); err != nil {
+		return override, fault.Wrap(fault.Config, fmt.Sprintf("parse config %q", path), err)
+	}
+	if err := validateWorkspace(override.Workspace); err != nil {
+		return override, fault.Wrap(fault.Config, fmt.Sprintf("parse config %q", path), err).WithReason(fault.ReasonOf(err))
+	}
 	return override, nil
 }
 
+// validateWorkspace refuses a workspace override entry whose form is invalid or that would re-include a
+// protected path. Existence is checked by each run, which knows its workspace.
+func validateWorkspace(w *Workspace) error {
+	if _, err := workspace.NormalizeOverrides(w.Overrides()); err != nil {
+		reason := workspace.ReasonOverridePathInvalid
+		if oe, ok := workspace.AsOverrideError(err); ok {
+			reason = oe.Reason
+		}
+		return fault.Wrap(fault.Config, "workspace", err).WithReason(reason)
+	}
+	return nil
+}
+
+// validateSurfaces refuses a surface mode other than report, patch or apply, which would otherwise be
+// accepted and then misread.
+func validateSurfaces(s Surfaces) error {
+	for _, surface := range slices.Sorted(maps.Keys(s.DefaultModeBySurface)) {
+		switch review.Mode(s.DefaultModeBySurface[surface]) {
+		case review.ModeReport, review.ModePatch, review.ModeApply:
+		default:
+			return fault.New(fault.Config, fmt.Sprintf("surfaces.defaultModeBySurface.%s is %q; it must be %s, %s or %s",
+				surface, s.DefaultModeBySurface[surface], review.ModeReport, review.ModePatch, review.ModeApply)).
+				WithReason("surface_mode_invalid")
+		}
+	}
+	return nil
+}
+
 // validateProfileSpelling refuses a layer whose profile names both `reviewers` and
-// `lanes.reviewer`, rather than silently picking one.
+// `lanes.reviewer`, rather than silently picking one, and a profile whose `reviewers` list is present
+// but empty: a zero-seat panel is not a panel, and treating it as omitted would run inherited seats.
 func validateProfileSpelling(c Config) error {
 	for _, name := range sortedProfileNames(c.Profiles) {
 		p := c.Profiles[name]
-		if len(p.Reviewers) == 0 {
+		if p.Reviewers == nil {
 			continue
+		}
+		if len(p.Reviewers) == 0 {
+			return fault.New(fault.Config, fmt.Sprintf(
+				"profile %q names an empty `reviewers` list — a panel needs 1..%d seats; omit `reviewers` to keep the inherited panel, or list the seats",
+				name, review.MaxReviewerSeats)).WithReason("panel_empty")
 		}
 		if _, ok := p.Lanes[string(review.RoleReviewer)]; ok {
 			return fault.New(fault.Config, fmt.Sprintf(
@@ -528,6 +558,16 @@ func DiscoverProjectConfig(base string) string {
 		}
 	}
 	return ""
+}
+
+// ProjectBase returns the directory the project config lives under for a command run from cwd: the
+// repository root found by walking up from cwd (the same root the project adapters.yaml is anchored
+// at), or cwd itself when cwd is inside no repository.
+func ProjectBase(cwd string) string {
+	if root, ok := localstate.FindRoot(cwd); ok {
+		return root
+	}
+	return cwd
 }
 
 // HomeDir returns the base directory for user config, honoring localstate.HomeEnvVar.
@@ -578,6 +618,9 @@ type Layers struct {
 
 	// ACPInstances is the effective set of user-defined ACP adapter instances from the shared layers.
 	ACPInstances map[string]adapterlocations.ACPInstance
+	// ACPCatalogKept lists `<name>-default` catalog keys a config layer already defined for an ACP
+	// instance, kept in place of the synthesized entry (sorted; nil when none).
+	ACPCatalogKept []string
 }
 
 // Adapter-path provenance labels, in precedence order user < project.
@@ -587,12 +630,25 @@ const (
 )
 
 // LoadLayered composes the effective configuration, lowest precedence first: shipped defaults, user
-// (~/.aimesh/review), project (<repo-root>/.aimesh/review), explicit (--config).
+// (~/.aimesh/review), project (<ProjectBase(cwd)>/.aimesh/review: the repository root, or cwd outside a
+// repository), explicit (--config).
 //
 // Adapter binary paths come only from the shared `.aimesh/adapters.yaml` layers (user, then project),
 // applied after clearing any path a config layer carried. Missing layers are skipped; a malformed
-// layer, or an unreadable explicit path, is an error. Path provenance is recorded in Layers.
+// layer, an unreadable explicit path, or a shared layer's ACP instance under a reserved adapter name
+// (adapterlocations.CheckACPNames), is an error. Path provenance is recorded in Layers.
 func LoadLayered(cwd, explicitPath string) (Config, Layers, error) {
+	return loadLayered(cwd, explicitPath, "")
+}
+
+// LoadLayeredForACPRemoval is LoadLayered for a command that removes the ACP instance named removing:
+// a reserved-name entry under that name is neither refused nor loaded, so the removal can repair the
+// file (adapterlocations.CheckACPNamesForRemoval). Every other reserved-name entry is still refused.
+func LoadLayeredForACPRemoval(cwd, explicitPath, removing string) (Config, Layers, error) {
+	return loadLayered(cwd, explicitPath, removing)
+}
+
+func loadLayered(cwd, explicitPath, removing string) (Config, Layers, error) {
 	cfg := Default()
 	var ly Layers
 	prov := map[string]string{}
@@ -608,7 +664,7 @@ func LoadLayered(cwd, explicitPath string) (Config, Layers, error) {
 		ly.UserLoaded = true
 	}
 	if cwd != "" {
-		ly.ProjectPath = DiscoverProjectConfig(cwd)
+		ly.ProjectPath = DiscoverProjectConfig(ProjectBase(cwd))
 	}
 	if ly.ProjectPath != "" {
 		over, err := loadOverride(ly.ProjectPath)
@@ -636,7 +692,10 @@ func LoadLayered(cwd, explicitPath string) (Config, Layers, error) {
 		if err != nil {
 			return cfg, ly, err
 		}
-		ly.SharedUserLoaded = len(loc.Adapters) > 0
+		if err := adapterlocations.CheckACPNamesForRemoval(sp, &loc, removing); err != nil {
+			return cfg, ly, err
+		}
+		ly.SharedUserLoaded = len(loc.Adapters) > 0 || len(loc.ACPAdapters) > 0
 		applySharedPaths(&cfg, loc, adapterPathSourceUserShared, prov, shadowed)
 		sharedLocs = append(sharedLocs, loc)
 	}
@@ -647,13 +706,16 @@ func LoadLayered(cwd, explicitPath string) (Config, Layers, error) {
 			if err != nil {
 				return cfg, ly, err
 			}
-			ly.SharedProjectLoaded = len(loc.Adapters) > 0
+			if err := adapterlocations.CheckACPNamesForRemoval(pp, &loc, removing); err != nil {
+				return cfg, ly, err
+			}
+			ly.SharedProjectLoaded = len(loc.Adapters) > 0 || len(loc.ACPAdapters) > 0
 			applySharedPaths(&cfg, loc, adapterPathSourceProjectShared, prov, shadowed)
 			sharedLocs = append(sharedLocs, loc)
 		}
 	}
 	ly.ACPInstances = adapterlocations.ACPInstances(sharedLocs...)
-	synthesizeACPInstances(&cfg, ly.ACPInstances)
+	ly.ACPCatalogKept = synthesizeACPInstances(&cfg, ly.ACPInstances)
 
 	if len(prov) > 0 {
 		ly.AdapterPathSource = prov
@@ -675,12 +737,21 @@ func clearAdapterPaths(cfg *Config) {
 	}
 }
 
-// synthesizeACPInstances adds each user-defined ACP instance as an adapter (identity cli_status,
-// since an ACP session reports its active model) and a `<name>-default` catalog entry a lane can
-// reference.
-func synthesizeACPInstances(cfg *Config, instances map[string]adapterlocations.ACPInstance) {
+// ReservedAdapterName reports whether name belongs to the built-in `fake` adapter or to an adapter
+// modelcall ships, so a user-defined ACP instance may not use it.
+func ReservedAdapterName(name string) bool {
+	_, reserved := adapterlocations.ReservedACPName(name)
+	return reserved
+}
+
+// synthesizeACPInstances adds each user-defined ACP instance as an adapter and a `<name>-default`
+// catalog entry a lane can reference. A config layer's settings win: an `adapters.<name>` entry keeps
+// its fields (an `enabled: false` stays disabled) and only gains the instance's path, and a
+// `<name>-default` catalog entry the configuration already defines is kept rather than replaced. The
+// kept catalog keys are returned (sorted) so the load can report them.
+func synthesizeACPInstances(cfg *Config, instances map[string]adapterlocations.ACPInstance) (keptCatalog []string) {
 	if len(instances) == 0 {
-		return
+		return nil
 	}
 	if cfg.Adapters == nil {
 		cfg.Adapters = map[string]Adapter{}
@@ -689,18 +760,21 @@ func synthesizeACPInstances(cfg *Config, instances map[string]adapterlocations.A
 		cfg.ModelCatalog = map[string]CatalogEntry{}
 	}
 	for name, inst := range instances {
-		ad := Adapter{ModelIdentity: "cli_status"}
-		if inst.Path != "" {
-			ad.Path = inst.Path
-		}
+		ad := cfg.Adapters[name]
+		ad.Path = inst.Path
 		cfg.Adapters[name] = ad
+		key := name + "-default"
+		if _, defined := cfg.ModelCatalog[key]; defined {
+			keptCatalog = append(keptCatalog, key)
+			continue
+		}
 		title := inst.Title
 		if title == "" {
 			title = "ACP: " + name
 		}
-		// The expected model is the one the session reported at validation, so identity verification
-		// halts only on drift. An unvalidated instance has an empty modelArg, which resolution refuses.
-		cfg.ModelCatalog[name+"-default"] = CatalogEntry{
+		// The default model is the one the session reported at validation; the adapter selects it per
+		// call. An unvalidated instance has an empty modelArg, which resolution refuses.
+		cfg.ModelCatalog[key] = CatalogEntry{
 			DisplayName:    title,
 			CanonicalModel: inst.Model,
 			Authoritative:  new(true),
@@ -708,6 +782,8 @@ func synthesizeACPInstances(cfg *Config, instances map[string]adapterlocations.A
 			Adapters:       map[string]AdapterModel{name: {ModelArg: inst.Model}},
 		}
 	}
+	slices.Sort(keptCatalog)
+	return keptCatalog
 }
 
 // applySharedPaths overlays a shared adapters.yaml layer's path entries onto cfg. A nil path is no
@@ -789,19 +865,7 @@ func merge(base, over Config) Config {
 		}
 		base.Adapters[k] = mergeAdapter(base.Adapters[k], ov)
 	}
-	if over.Defaults.AdapterPreference != nil {
-		base.Defaults.AdapterPreference = over.Defaults.AdapterPreference
-	}
-	base.Defaults.ProfileForAdapter = mergeStringMap(base.Defaults.ProfileForAdapter, over.Defaults.ProfileForAdapter)
 	base.Surfaces.DefaultModeBySurface = mergeStringMap(base.Surfaces.DefaultModeBySurface, over.Surfaces.DefaultModeBySurface)
-	// A capability list replaces the lower layer's list, so a higher layer can revoke a grant by
-	// naming an empty list.
-	for surface, caps := range over.Surfaces.CapabilitiesBySurface {
-		if base.Surfaces.CapabilitiesBySurface == nil {
-			base.Surfaces.CapabilitiesBySurface = map[string][]string{}
-		}
-		base.Surfaces.CapabilitiesBySurface[surface] = append([]string(nil), caps...)
-	}
 	if over.Surfaces.DegradeWhenModeUnavailable != nil {
 		base.Surfaces.DegradeWhenModeUnavailable = over.Surfaces.DegradeWhenModeUnavailable
 	}
@@ -813,6 +877,19 @@ func merge(base, over Config) Config {
 	}
 	if over.Review.MaxPanelRounds != nil {
 		base.Review.MaxPanelRounds = over.Review.MaxPanelRounds
+	}
+	if over.Workspace != nil {
+		w := Workspace{}
+		if base.Workspace != nil {
+			w = *base.Workspace
+		}
+		if over.Workspace.Include != nil {
+			w.Include = slices.Clone(over.Workspace.Include)
+		}
+		if over.Workspace.Exclude != nil {
+			w.Exclude = slices.Clone(over.Workspace.Exclude)
+		}
+		base.Workspace = &w
 	}
 	return base
 }
@@ -940,6 +1017,13 @@ func (c Config) WriteJSONFile(path string) error {
 // existing file is refused and left unchanged.
 func ApplyPatchToFile(path string, patch ConfigPatch) error {
 	return store.ApplyPatchToFile(path, patch, validateConfigBytes)
+}
+
+// CreateFromPatch creates a config file holding only the patch's values, so the layers below it (the
+// shipped seed especially) keep supplying everything else. It refuses when the file already exists,
+// including one created concurrently; the refusal wraps fs.ErrExist.
+func CreateFromPatch(path string, patch ConfigPatch) error {
+	return store.CreateFromPatch(path, patch, validateConfigBytes)
 }
 
 func mergeStringMap(b, o map[string]string) map[string]string {

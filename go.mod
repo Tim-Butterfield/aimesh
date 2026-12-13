@@ -3,7 +3,8 @@ module github.com/Tim-Butterfield/aimesh
 go 1.26
 
 require (
-	github.com/Tim-Butterfield/aimesh/meshcore v0.0.0
+	github.com/Tim-Butterfield/modelcall v0.2.0
+	github.com/Tim-Butterfield/modelteam v0.1.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -14,7 +15,7 @@ require modernc.org/sqlite v1.54.0
 
 // github.com/modelcontextprotocol/go-sdk is a TEST-ONLY dependency: the official MCP SDK's CLIENT
 // drives the conformance harness AND the real-binary stdout-purity test for the MCP surfaces. The
-// servers themselves are hand-rolled over meshcore/mcp and import none of it — `go build ./...` pulls
+// servers themselves are hand-rolled over internal/mcp and import none of it — `go build ./...` pulls
 // no part of it, so the shipped binary's dependency set is unchanged (verify with
 // `GOWORK=off go list -deps ./cmd/...`).
 //
@@ -39,10 +40,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
-// The sibling meshcore module is unpublished, so it is resolved from the working tree. This `replace`
-// is IGNORED in workspace mode — go.work's `use` directives win — so it does not affect the normal
-// build; it exists because `go mod tidy` and a standalone `GOWORK=off go build` do NOT consult go.work,
-// and without it they would reach for the (nonexistent) remote repo. The pinned v0.0.0 is a placeholder
-// the replace always satisfies; it is never fetched.
-replace github.com/Tim-Butterfield/aimesh/meshcore => ./meshcore

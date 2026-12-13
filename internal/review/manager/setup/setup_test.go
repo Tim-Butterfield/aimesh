@@ -2,46 +2,65 @@ package setup
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/config/adapterlocations"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/utility/doctor"
 	"github.com/Tim-Butterfield/aimesh/internal/review/utility/prompt"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 	"gopkg.in/yaml.v3"
 )
 
 func TestRepair_MissingAdapterGuidanceIncludesSetupCommand(t *testing.T) {
 	var buf bytes.Buffer
-	m := &Manager{Adapters: map[string]model.Adapter{"claude-code": fake.New(fake.Valid)}, Out: &buf}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"claude-code": fake.New(fake.Valid)}, Out: &buf}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{
 		{Name: "adapter: claude-code", OK: false, Detail: `binary "claude" not found on PATH`},
 	}}
 	m.Repair(t.TempDir(), rep, nil)
-	if !strings.Contains(buf.String(), "reviewmesh setup --adapter claude-code --path") {
+	if !strings.Contains(buf.String(), "aimesh review setup --adapter claude-code --path") {
 		t.Errorf("repair should print the exact setup command:\n%s", buf.String())
 	}
 }
 
 func mgr() *Manager {
-	return &Manager{Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid)}, Out: io.Discard}
+	return &Manager{Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}, Out: io.Discard}
 }
 
 // mgrWithAdapters registers configurable adapter names (backed by fakes) so the
 // name-validation in SetAdapterPath accepts them.
 func mgrWithAdapters() *Manager {
-	return &Manager{Adapters: map[string]model.Adapter{
+	return &Manager{Adapters: map[string]modelcall.Adapter{
 		"fake":        fake.New(fake.Valid),
 		"claude-code": fake.New(fake.Valid),
 		"codex-cli":   fake.New(fake.Valid),
 	}, Out: io.Discard}
+}
+
+// isolatedShared points AIMESH_HOME at a fresh temp dir for this test and returns the user-scope shared
+// adapters.yaml path there, so a test can assert what was (or was not) written to it.
+func isolatedShared(t *testing.T) string {
+	t.Helper()
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	return userSharedPath(t)
+}
+
+// assertNoSharedPath fails when the shared adapters.yaml at shared records a path for name.
+func assertNoSharedPath(t *testing.T, shared, name string) {
+	t.Helper()
+	if got := sharedAdapterPath(t, shared, name); got != nil {
+		t.Errorf("adapters.%s.path = %q was recorded in %s; want none", name, *got, shared)
+	}
 }
 
 func execFile(t *testing.T, name string) string {
@@ -144,6 +163,7 @@ func loadCfgT(t *testing.T, path string) config.Config {
 }
 
 func TestSetAdapterPath_RejectsUnknownAndFake(t *testing.T) {
+	shared := isolatedShared(t)
 	base := t.TempDir()
 	bin := execFile(t, "x")
 	if _, err := mgrWithAdapters().SetAdapterPath(base, "bogus", bin); err == nil {
@@ -152,12 +172,22 @@ func TestSetAdapterPath_RejectsUnknownAndFake(t *testing.T) {
 	if _, err := mgrWithAdapters().SetAdapterPath(base, "fake", bin); err == nil {
 		t.Error("fake should not be path-configurable")
 	}
+	// Binary paths are written only to the shared adapters.yaml, so that is the file that must be absent.
+	if _, err := os.Stat(shared); !os.IsNotExist(err) {
+		t.Errorf("the shared adapters file was written on a validation failure (stat err=%v)", err)
+	}
 	if _, err := os.Stat(config.ProjectConfigPath(base)); !os.IsNotExist(err) {
 		t.Error("no config should be written on validation failure")
 	}
 }
 
 func TestSetAdapterPath_RejectsBadPaths(t *testing.T) {
+	shared := isolatedShared(t)
+	defer func() {
+		if _, err := os.Stat(shared); !os.IsNotExist(err) {
+			t.Errorf("a rejected path wrote the shared adapters file (stat err=%v)", err)
+		}
+	}()
 	base := t.TempDir()
 	if _, err := mgrWithAdapters().SetAdapterPath(base, "claude-code", ""); err == nil {
 		t.Error("empty path should be rejected")
@@ -179,7 +209,17 @@ func TestSetAdapterPath_RejectsBadPaths(t *testing.T) {
 	}
 }
 
+// A failed update leaves the shared adapters.yaml, the file SetAdapterPath writes, byte-for-byte as it
+// was, and config.yaml untouched too.
 func TestSetAdapterPath_NoPartialCorruption(t *testing.T) {
+	shared := isolatedShared(t)
+	if err := config.SetSharedAdapterPath(shared, "codex-cli", "/old/codex"); err != nil {
+		t.Fatalf("seed shared: %v", err)
+	}
+	sharedBefore, err := os.ReadFile(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
 	base := t.TempDir()
 	path := config.ProjectConfigPath(base)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -192,8 +232,10 @@ func TestSetAdapterPath_NoPartialCorruption(t *testing.T) {
 	if _, err := mgrWithAdapters().SetAdapterPath(base, "claude-code", "/no/such/bin"); err == nil {
 		t.Fatal("expected failure on invalid path")
 	}
-	got, _ := os.ReadFile(path)
-	if string(got) != original {
+	if got, _ := os.ReadFile(shared); string(got) != string(sharedBefore) {
+		t.Errorf("shared adapters file was modified on a failed update:\n%s", got)
+	}
+	if got, _ := os.ReadFile(path); string(got) != original {
 		t.Errorf("config was modified on a failed update:\n%s", got)
 	}
 }
@@ -269,9 +311,9 @@ func TestSetup_ConfirmViaPrompter_Writes(t *testing.T) {
 	}
 }
 
-// SetupLocalOllama creates when absent and preserves an existing valid config (it shares
-// writeConfigIfAbsent with plain Setup) — current behavior, not the target wizard.
-func TestSetupLocalOllama_AbsentCreates_ExistingPreserved(t *testing.T) {
+// SetupLocalOllama creates a config when absent, and adds the profile to an existing config with every
+// other setting preserved. Run again, it refuses rather than replacing the profile it already added.
+func TestSetupLocalOllama_AbsentCreates_ExistingGainsProfile(t *testing.T) {
 	// absent → creates a config with the fully-local-ollama profile available
 	base := t.TempDir()
 	res, err := mgr().SetupLocalOllama(base, "qwen2.5-coder:14b", nil)
@@ -298,8 +340,8 @@ func TestSetupLocalOllama_AbsentCreates_ExistingPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup local ollama: %v", err)
 	}
-	if res2.ConfigWritten {
-		t.Error("an existing valid config must be preserved, not overwritten")
+	if !res2.ConfigWritten {
+		t.Error("the profile must be added to an existing config")
 	}
 	cfgKept, err := config.Load(path)
 	if err != nil {
@@ -307,6 +349,28 @@ func TestSetupLocalOllama_AbsentCreates_ExistingPreserved(t *testing.T) {
 	}
 	if cfgKept.DefaultProfile != "custom" {
 		t.Errorf("existing config clobbered: defaultProfile = %q", cfgKept.DefaultProfile)
+	}
+	if _, ok := cfgKept.Profiles[LocalOllamaProfile]; !ok {
+		t.Errorf("existing config did not gain the %s profile", LocalOllamaProfile)
+	}
+	if got := cfgKept.ModelCatalog["ollama-local"].Adapters["ollama"].ModelArg; got != "qwen2.5-coder:14b" {
+		t.Errorf("ollama-local modelArg = %q, want the given tag", got)
+	}
+	plan, err := cfgKept.Resolve(config.ResolveRequest{Profile: LocalOllamaProfile, Surface: "cli"})
+	if err != nil {
+		t.Fatalf("the added profile does not resolve: %v", err)
+	}
+	if plan.Lanes["reviewer"].ModelArg != "qwen2.5-coder:14b" {
+		t.Errorf("reviewer modelArg = %q", plan.Lanes["reviewer"].ModelArg)
+	}
+
+	// Again: the profile exists in that file, so it is refused and the file is left as it is.
+	before, _ := os.ReadFile(path)
+	if _, err := mgr().SetupLocalOllama(base2, "other:tag", nil); err == nil {
+		t.Error("adding a profile the config already defines must be refused")
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Errorf("a refused add modified the config:\n%s", after)
 	}
 }
 
@@ -317,7 +381,7 @@ func TestSetupLocalOllama_AbsentCreates_ExistingPreserved(t *testing.T) {
 func TestSetAdapterPath_UnparseableLegacyLeftUntouched(t *testing.T) {
 	reviewHome := t.TempDir()
 	t.Setenv("AIMESH_HOME", reviewHome)
-	legacy := config.ProjectConfigPath(reviewHome) // ~/.reviewmesh/config.yaml (user scope)
+	legacy := config.ProjectConfigPath(reviewHome) // <AIMESH_HOME>/.aimesh/review/config.yaml (user scope)
 	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -422,6 +486,16 @@ func TestSetup_WritesNoSecrets(t *testing.T) {
 	assertClean(t, config.ProjectConfigPath(base3))
 }
 
+// wizardConfirms builds the Confirm answers for a wizard run on the `default` profile with
+// mgrWithAdapters: the given answers, with the last one (the write confirmation) preceded by declining
+// the two "no adapter — choose one?" offers for its author_remediator and reviewer lanes.
+func wizardConfirms(answers ...bool) []bool {
+	last := len(answers) - 1
+	out := append([]bool(nil), answers[:last]...)
+	out = append(out, false, false)
+	return append(out, answers[last])
+}
+
 // profileIndex returns the position of a profile name in the wizard's sorted profile list
 // (so scripted Choose answers stay correct even if the seed profile set changes).
 func profileIndex(t *testing.T, name string) int {
@@ -493,7 +567,8 @@ func TestSetupWizard_CancelWritesNothing(t *testing.T) {
 	}
 }
 
-// Wizard: record a valid adapter path; it is written under adapters.<name>.path.
+// Wizard: record a valid adapter path; it is written under adapters.<name>.path in the shared
+// adapters.yaml.
 func TestSetupWizard_RecordsAdapterPath(t *testing.T) {
 	t.Setenv("AIMESH_HOME", t.TempDir())
 	base := t.TempDir()
@@ -501,7 +576,7 @@ func TestSetupWizard_RecordsAdapterPath(t *testing.T) {
 	ask := &prompt.Scripted{
 		Choices:  []int{profileIndex(t, "default"), 0}, // profile=default; adapter index 0 = claude-code (sorted configurable)
 		Answers:  []string{bin},
-		Confirms: []bool{true, false, true}, // record? yes → (set path) → record again? no → write? yes
+		Confirms: wizardConfirms(true, false, true), // record? yes → (set path) → record again? no → write? yes
 	}
 	if _, err := mgrWithAdapters().SetupWizard(base, ask); err != nil {
 		t.Fatalf("wizard: %v", err)
@@ -512,13 +587,16 @@ func TestSetupWizard_RecordsAdapterPath(t *testing.T) {
 	}
 }
 
-// Wizard: an invalid path is rejected (not recorded), and the wizard still completes.
+// Wizard: an invalid path is rejected (not recorded in the shared adapters.yaml, the only file paths
+// are written to), and the wizard still completes.
 func TestSetupWizard_InvalidPathRejectedNotRecorded(t *testing.T) {
+	shared := isolatedShared(t)
+	defer assertNoSharedPath(t, shared, "claude-code")
 	base := t.TempDir()
 	ask := &prompt.Scripted{
 		Choices:  []int{profileIndex(t, "default"), 0},
 		Answers:  []string{"/no/such/binary"}, // invalid
-		Confirms: []bool{true, false, true},
+		Confirms: wizardConfirms(true, false, true),
 	}
 	if _, err := mgrWithAdapters().SetupWizard(base, ask); err != nil {
 		t.Fatalf("wizard: %v", err)
@@ -546,7 +624,7 @@ func TestSetupWizard_PreservesExistingConfig(t *testing.T) {
 	ask := &prompt.Scripted{
 		Choices:  []int{profileIndex(t, "default"), 0}, // configure the (only) `default` profile; record claude-code
 		Answers:  []string{bin},
-		Confirms: []bool{true, false, true},
+		Confirms: wizardConfirms(true, false, true),
 	}
 	if _, err := mgrWithAdapters().SetupWizard(base, ask); err != nil {
 		t.Fatalf("wizard: %v", err)
@@ -681,30 +759,103 @@ func TestSetupWizard_NilPrompterGuidanceNoWrite(t *testing.T) {
 	}
 }
 
-// Wizard: the written config contains no secret-bearing keys.
+// Wizard: neither file it writes (config.yaml, the shared adapters.yaml) contains a secret-bearing key.
 func TestSetupWizard_WritesNoSecrets(t *testing.T) {
+	shared := isolatedShared(t)
 	base := t.TempDir()
 	bin := execFile(t, "claude")
 	ask := &prompt.Scripted{
 		Choices:  []int{profileIndex(t, "default"), 0},
 		Answers:  []string{bin},
-		Confirms: []bool{true, false, true},
+		Confirms: wizardConfirms(true, false, true),
 	}
 	if _, err := mgrWithAdapters().SetupWizard(base, ask); err != nil {
 		t.Fatalf("wizard: %v", err)
 	}
-	raw, err := os.ReadFile(config.ProjectConfigPath(base))
-	if err != nil {
-		t.Fatal(err)
+	if got := sharedAdapterPath(t, shared, "claude-code"); got == nil || *got != bin {
+		t.Fatalf("the wizard did not record the path in the isolated shared file: %v", got)
 	}
-	var doc any
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range []string{"token", "secret", "password", "apikey", "api_key", "authorization", "bearer", "credential", "private_key"} {
-		if hasSecretKey(doc, s) {
-			t.Errorf("wizard-written config has a secret-bearing key matching %q", s)
+	for _, p := range []string{config.ProjectConfigPath(base), shared} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
 		}
+		var doc any
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"token", "secret", "password", "apikey", "api_key", "authorization", "bearer", "credential", "private_key"} {
+			if hasSecretKey(doc, s) {
+				t.Errorf("wizard-written %s has a secret-bearing key matching %q", p, s)
+			}
+		}
+	}
+}
+
+// Wizard: a relative binary path is stored absolute, resolved against the directory the wizard ran in.
+func TestSetupWizard_StoresAnAbsolutePath(t *testing.T) {
+	shared := isolatedShared(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	ask := &prompt.Scripted{
+		Choices:  []int{profileIndex(t, "default"), 0},
+		Answers:  []string{"./claude"},
+		Confirms: wizardConfirms(true, false, true),
+	}
+	if _, err := mgrWithAdapters().SetupWizard(t.TempDir(), ask); err != nil {
+		t.Fatalf("wizard: %v", err)
+	}
+	got := sharedAdapterPath(t, shared, "claude-code")
+	if got == nil || !filepath.IsAbs(*got) {
+		t.Fatalf("saved path = %v, want an absolute path", got)
+	}
+	if want, _ := filepath.Abs("./claude"); *got != want {
+		t.Errorf("saved path = %q, want %q", *got, want)
+	}
+}
+
+// Wizard: with an existing config and no lane model chosen, config.yaml is not written, so the result
+// reports only the shared adapters.yaml it did write, and a run that changes nothing writes nothing.
+func TestSetupWizard_ReportsOnlyWhatItWrote(t *testing.T) {
+	shared := isolatedShared(t)
+	base := t.TempDir()
+	path := config.ProjectConfigPath(base)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := "schemaVersion: 1\n"
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := execFile(t, "claude")
+	res, err := mgrWithAdapters().SetupWizard(base, &prompt.Scripted{
+		Choices:  []int{profileIndex(t, "default"), 0},
+		Answers:  []string{bin},
+		Confirms: wizardConfirms(true, false, true),
+	})
+	if err != nil {
+		t.Fatalf("wizard: %v", err)
+	}
+	if !res.ConfigWritten || res.AdaptersPath != shared || res.Path != shared {
+		t.Errorf("result = %+v, want the shared file %s as the only write", res, shared)
+	}
+	if got, _ := os.ReadFile(path); string(got) != original {
+		t.Errorf("config.yaml was rewritten with nothing to change:\n%s", got)
+	}
+
+	// Nothing chosen at all: no confirmation is asked for and nothing is written.
+	res, err = mgrWithAdapters().SetupWizard(base, &prompt.Scripted{
+		Choices:  []int{profileIndex(t, "default")},
+		Confirms: []bool{false},
+	})
+	if err != nil {
+		t.Fatalf("wizard: %v", err)
+	}
+	if res.ConfigWritten {
+		t.Errorf("a wizard run that changed nothing reports a write: %+v", res)
 	}
 }
 
@@ -730,7 +881,7 @@ func hasSecretKey(v any, substr string) bool {
 // doctor --fix (Repair) only reports — it must never write config.
 func TestRepair_WritesNothing(t *testing.T) {
 	var buf bytes.Buffer
-	m := &Manager{Adapters: map[string]model.Adapter{"claude-code": fake.New(fake.Valid)}, Out: &buf}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"claude-code": fake.New(fake.Valid)}, Out: &buf}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{
 		{Name: "adapter: claude-code", OK: false, Detail: `binary "claude" not found on PATH`},
 		{Name: "profile: native ready", OK: false, Detail: "requires unavailable adapter"},
@@ -744,27 +895,168 @@ func TestRepair_WritesNothing(t *testing.T) {
 	}
 }
 
-// Guided repair (interactive): an adapter binary issue → confirm → enter a valid path →
-// the path is written via the shared ConfigPatch path.
+// Guided repair (interactive): an adapter binary issue → confirm → enter a valid path → the path is
+// recorded in the shared adapters.yaml, the only file binary paths are loaded from.
 func TestRepair_Interactive_SetsBinaryPath(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir()) // isolate the user-scope shared adapters.yaml
 	base := t.TempDir()
 	bin := execFile(t, "claude")
-	m := &Manager{Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{{Name: "adapter: claude-code", OK: false, Detail: `binary "claude" not found on PATH`}}}
 	ask := &prompt.Scripted{Confirms: []bool{true}, Answers: []string{bin}}
 	res := m.Repair(base, rep, ask)
 	if !res.ConfigWritten {
 		t.Fatal("expected guided repair to write config")
 	}
-	if cfg := loadCfgT(t, config.ProjectConfigPath(base)); cfg.Adapters["claude-code"].Path != bin {
-		t.Errorf("claude-code path = %q, want %q", cfg.Adapters["claude-code"].Path, bin)
+	shared := userSharedPath(t)
+	if res.Path != shared {
+		t.Errorf("res.Path = %q, want the shared adapters file %q", res.Path, shared)
+	}
+	if got := sharedAdapterPath(t, shared, "claude-code"); got == nil || *got != bin {
+		t.Errorf("claude-code shared path = %v, want %q", got, bin)
+	}
+	if _, err := os.Stat(config.ProjectConfigPath(base)); !os.IsNotExist(err) {
+		t.Error("the repair wrote config.yaml, where an adapter path is discarded on load")
+	}
+}
+
+// TestSaveACPAdapter_RefusesAShippedName: saving an ACP instance under a shipped adapter's name, or
+// `fake`'s, is refused before anything is written or launched.
+func TestSaveACPAdapter_RefusesAShippedName(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	bin := execFile(t, "agent")
+	for _, name := range []string{"claude-code", "fake"} {
+		if _, err := mgr().SaveACPAdapter(context.Background(), name, "", bin, nil); err == nil {
+			t.Errorf("an ACP instance named %q was saved", name)
+		}
+	}
+	if _, err := os.Stat(userSharedPath(t)); !os.IsNotExist(err) {
+		t.Error("a refused save wrote the shared adapters file")
+	}
+}
+
+// TestSaveACPAdapter_FailedHandshakeKeepsTheCapturedModel: re-saving an instance (a title edit) when
+// the handshake fails keeps the model and launch args the earlier save captured, so a transient
+// failure does not leave the adapter with no model to select.
+func TestSaveACPAdapter_FailedHandshakeKeepsTheCapturedModel(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	bin := absPath(execFile(t, "agent")) // exits at once: the handshake fails
+	shared := userSharedPath(t)
+	if err := config.SetACPInstance(shared, "acp-agent", config.ACPInstance{
+		Title: "Old", Path: bin, Args: []string{"acp", "--stdio"}, Model: "captured-model",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr().SaveACPAdapter(context.Background(), "acp-agent", "New title", bin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := adapterlocations.Load(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loc.ACPAdapters["acp-agent"]
+	if got.Model != "captured-model" || !slices.Equal(got.Args, []string{"acp", "--stdio"}) || got.Title != "New title" {
+		t.Errorf("saved %+v, want the new title with the captured model and args kept", got)
+	}
+	if !strings.Contains(strings.Join(res.Messages, "\n"), "captured-model is kept") {
+		t.Errorf("the warning does not say the model was kept: %v", res.Messages)
+	}
+	if strings.Contains(strings.Join(res.Messages, "\n"), "validated") {
+		t.Errorf("a failed handshake is reported as validated: %v", res.Messages)
+	}
+
+	// Re-saving with no title keeps the title the instance has, not the probe's suggestion.
+	if _, err := mgr().SaveACPAdapter(context.Background(), "acp-agent", "", bin, nil); err != nil {
+		t.Fatal(err)
+	}
+	loc, _ = adapterlocations.Load(shared)
+	if got := loc.ACPAdapters["acp-agent"].Title; got != "New title" {
+		t.Errorf("title = %q, want the saved %q kept", got, "New title")
+	}
+
+	// A different binary is a different agent: its old model is not carried over.
+	other := absPath(execFile(t, "other-agent"))
+	if _, err := mgr().SaveACPAdapter(context.Background(), "acp-agent", "", other, nil); err != nil {
+		t.Fatal(err)
+	}
+	loc, _ = adapterlocations.Load(shared)
+	if m := loc.ACPAdapters["acp-agent"].Model; m != "" {
+		t.Errorf("a new binary kept the old binary's model %q", m)
+	}
+}
+
+// TestSaveACPAdapter_AnUnnamedAddTakesAFreeName: an add with no name never overwrites an instance
+// already saved under the derived key.
+func TestSaveACPAdapter_AnUnnamedAddTakesAFreeName(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	bin := absPath(execFile(t, "agent"))
+	shared := userSharedPath(t)
+	if err := config.SetACPInstance(shared, "acp-agent", config.ACPInstance{Title: "Kept", Path: "/elsewhere/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr().SaveACPAdapter(context.Background(), "", "", bin, nil); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := adapterlocations.Load(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loc.ACPAdapters["acp-agent"]; got.Title != "Kept" || got.Path != "/elsewhere/agent" {
+		t.Errorf("the existing instance was overwritten: %+v", got)
+	}
+	if got, ok := loc.ACPAdapters["acp-agent-2"]; !ok || got.Path != bin {
+		t.Errorf("acp-agent-2 = %+v (present %v), want the new instance", got, ok)
+	}
+}
+
+// TestSetAdapterPath_RefusesAnACPInstance: an ACP instance launches from the path its own entry
+// records, so a recorded `adapters.<name>.path` would never be used; setup and repair refuse it.
+func TestSetAdapterPath_RefusesAnACPInstance(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	bin := execFile(t, "agent")
+	m := mgrWithAdapters()
+	m.Adapters["acp-agent"] = fake.New(fake.Valid)
+	m.Layers.ACPInstances = map[string]config.ACPInstance{"acp-agent": {Path: bin}}
+	if _, err := m.SetAdapterPath(t.TempDir(), "acp-agent", bin); err == nil {
+		t.Error("a binary path was recorded for an ACP instance")
+	}
+	if slices.Contains(m.configurableNames(), "acp-agent") {
+		t.Error("an ACP instance is listed as path-configurable")
+	}
+	rep := doctor.Report{Checks: []doctor.Check{{Name: "adapter: acp-agent", Detail: "binary not found"}}}
+	if res := m.Repair(t.TempDir(), rep, &prompt.Scripted{Confirms: []bool{true}, Answers: []string{bin}}); res.ConfigWritten {
+		t.Error("repair recorded a binary path for an ACP instance")
+	}
+	if _, err := os.Stat(userSharedPath(t)); !os.IsNotExist(err) {
+		t.Error("the shared adapters file was written")
+	}
+}
+
+// TestSetAdapterPath_StoresAnAbsolutePath: a relative path is resolved against the directory setup
+// ran in, not wherever aimesh runs later.
+func TestSetAdapterPath_StoresAnAbsolutePath(t *testing.T) {
+	t.Setenv("AIMESH_HOME", t.TempDir())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	if _, err := mgrWithAdapters().SetAdapterPath("", "claude-code", "./claude"); err != nil {
+		t.Fatalf("set adapter path: %v", err)
+	}
+	got := sharedAdapterPath(t, userSharedPath(t), "claude-code")
+	if got == nil || !filepath.IsAbs(*got) {
+		t.Errorf("saved path = %v, want an absolute path", got)
 	}
 }
 
 // Guided repair: declining the offer writes nothing.
 func TestRepair_Interactive_DeclineWritesNothing(t *testing.T) {
+	shared := isolatedShared(t)
+	defer assertNoSharedPath(t, shared, "claude-code")
 	base := t.TempDir()
-	m := &Manager{Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{{Name: "adapter: claude-code", OK: false, Detail: `binary "claude" not found on PATH`}}}
 	res := m.Repair(base, rep, &prompt.Scripted{Confirms: []bool{false}})
 	if res.ConfigWritten {
@@ -777,8 +1069,10 @@ func TestRepair_Interactive_DeclineWritesNothing(t *testing.T) {
 
 // Guided repair: an invalid path is rejected, not written.
 func TestRepair_Interactive_InvalidPathRejected(t *testing.T) {
+	shared := isolatedShared(t)
+	defer assertNoSharedPath(t, shared, "claude-code")
 	base := t.TempDir()
-	m := &Manager{Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid), "claude-code": fake.New(fake.Valid)}, Out: io.Discard}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{{Name: "adapter: claude-code", OK: false, Detail: `binary "claude" not found on PATH`}}}
 	res := m.Repair(base, rep, &prompt.Scripted{Confirms: []bool{true}, Answers: []string{"/no/such/binary"}})
 	if res.ConfigWritten {
@@ -791,8 +1085,14 @@ func TestRepair_Interactive_InvalidPathRejected(t *testing.T) {
 
 // Guided repair: a non-adapter issue is guidance-only (no prompt-driven write).
 func TestRepair_Interactive_NonAdapterIssueGuidanceOnly(t *testing.T) {
+	shared := isolatedShared(t)
+	defer func() {
+		if _, err := os.Stat(shared); !os.IsNotExist(err) {
+			t.Errorf("a guidance-only repair wrote the shared adapters file (stat err=%v)", err)
+		}
+	}()
 	base := t.TempDir()
-	m := &Manager{Adapters: map[string]model.Adapter{"fake": fake.New(fake.Valid)}, Out: io.Discard}
+	m := &Manager{Adapters: map[string]modelcall.Adapter{"fake": fake.New(fake.Valid)}, Out: io.Discard}
 	rep := doctor.Report{OK: false, Checks: []doctor.Check{{Name: "profile: native ready", OK: false, Detail: "requires unavailable adapter"}}}
 	res := m.Repair(base, rep, &prompt.Scripted{Confirms: []bool{true}, Answers: []string{"/whatever"}})
 	if res.ConfigWritten {
@@ -827,8 +1127,15 @@ func TestPromote_NoUserConfig_Errors(t *testing.T) {
 
 // Promotion (default): promotes defaultProfile only; machine-specific adapter paths are skipped.
 func TestPromote_DefaultProfileOnly_SkipsAdapterPaths(t *testing.T) {
-	writeUserConfig(t, "schemaVersion: 1\ndefaultProfile: native-three-provider\nadapters:\n  claude-code:\n    path: /personal/claude\n")
+	writeUserConfig(t, "schemaVersion: 1\ndefaultProfile: native-three-provider\n")
+	// Paths are promoted from the user shared adapters file, so that is where the path is seeded.
+	if err := config.SetSharedAdapterPath(userSharedPath(t), "claude-code", "/personal/claude"); err != nil {
+		t.Fatalf("seed user shared path: %v", err)
+	}
 	proj := t.TempDir()
+	if err := os.Mkdir(filepath.Join(proj, ".git"), 0o755); err != nil {
+		t.Fatal(err) // a repo root, so a promoted path would have a project shared file to land in
+	}
 	res, err := mgr().PromoteUserToProject(proj, false, true, nil)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
@@ -839,9 +1146,15 @@ func TestPromote_DefaultProfileOnly_SkipsAdapterPaths(t *testing.T) {
 	if cfg := loadCfgT(t, config.ProjectConfigPath(proj)); cfg.DefaultProfile != "native-three-provider" {
 		t.Errorf("defaultProfile not promoted: %q", cfg.DefaultProfile)
 	}
-	raw, _ := os.ReadFile(config.ProjectConfigPath(proj))
-	if strings.Contains(string(raw), "/personal/claude") {
-		t.Errorf("adapter path must NOT be promoted by default:\n%s", raw)
+	projShared, ok := config.SharedProjectLocationsPath(proj)
+	if !ok {
+		t.Fatal("proj should resolve a repo root")
+	}
+	if got := sharedAdapterPath(t, projShared, "claude-code"); got != nil {
+		t.Errorf("adapter path must NOT be promoted by default, got %q in %s", *got, projShared)
+	}
+	if res.AdaptersPath != "" {
+		t.Errorf("promotion reports writing the project shared file %q", res.AdaptersPath)
 	}
 }
 

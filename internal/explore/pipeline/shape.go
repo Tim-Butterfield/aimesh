@@ -8,8 +8,9 @@ package pipeline
 
 import (
 	"fmt"
+	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
@@ -18,9 +19,10 @@ import (
 
 // Shape describes what an exploration would do, produced only by a dry run.
 //
-// ModelCalls is exact for a run that completes: the round count and every other multiplier are fixed by
-// the mode contract before the run starts. A run that halts, or an explorer dropped before its call,
-// costs less.
+// ModelCalls is exact for a run that completes without a canonicalizer-b substitution: the round count and
+// every other multiplier are fixed by the mode contract before the run starts. A run that halts, or an
+// explorer dropped before its call, costs less. A host-derived dual pair whose slot b is unavailable can
+// cost more, by at most MaxSubstitutionCalls.
 type Shape struct {
 	// Mode is the mode the run would execute.
 	Mode string `json:"mode"`
@@ -42,8 +44,14 @@ type Shape struct {
 	// MaxParallel is the requested parallelism bound; 0 runs the whole panel at once. It affects duration,
 	// not cost.
 	MaxParallel int `json:"maxParallel"`
+	// CallTimeoutSeconds is the per-call limit each model call would run under.
+	CallTimeoutSeconds int `json:"callTimeoutSeconds"`
 	// ModelCalls is the sum of Calls.
 	ModelCalls int `json:"modelCalls"`
+	// MaxSubstitutionCalls is the most calls replacing an unavailable host-derived canonicalizer-b could
+	// add to ModelCalls: a pre-flight and a canonicalize call for each eligible fallback. It is 0 when no
+	// substitution is possible (an explicit pair, a single canonicalizer, or no fallback left).
+	MaxSubstitutionCalls int `json:"maxSubstitutionCalls,omitempty"`
 	// Calls is the per-stage breakdown in execution order, including stages that make no model call.
 	Calls []ShapeCall `json:"calls"`
 	// Payload is what the blind round would send.
@@ -56,7 +64,7 @@ type ShapePolicy struct {
 	Dual bool `json:"dual"`
 	// Confirm adds a confirmation round with one call per explorer.
 	Confirm bool `json:"confirm"`
-	// Ballot marks a ballot-bearing mode, whose later rounds run in the ballot phase. It adds no calls.
+	// Ballot marks a ballot-bearing mode, whose final round runs in the ballot phase. It adds no calls.
 	Ballot bool `json:"ballot"`
 	// Terminal is the mode's terminal contract: TerminalCollate, TerminalCanonicalize or TerminalFixedSpace.
 	Terminal string `json:"terminal"`
@@ -108,10 +116,11 @@ type ShapePayload struct {
 // probes is the number of readiness calls (0 when readiness checking is off).
 func shapeOf(plan roster.Plan, raw schema.RawTask, spec mode.ModeSpec, opts Options, rounds, probes int) (Shape, error) {
 	sh := Shape{
-		Mode:        spec.Name,
-		Collator:    plan.Collator.Identity(),
-		Rounds:      rounds,
-		MaxParallel: opts.MaxParallel,
+		Mode:               spec.Name,
+		Collator:           plan.Collator.Identity(),
+		Rounds:             rounds,
+		MaxParallel:        opts.MaxParallel,
+		CallTimeoutSeconds: int(opts.EffectiveCallTimeout() / time.Second),
 		Policy: ShapePolicy{
 			Dual:     spec.Canonicalization.Dual,
 			Confirm:  spec.Canonicalization.Confirm,
@@ -128,12 +137,13 @@ func shapeOf(plan roster.Plan, raw schema.RawTask, spec mode.ModeSpec, opts Opti
 		}
 		sh.CanonicalizerProvenance = choice.provenance
 		sh.CanonicalizerIndependence = choice.independence
+		sh.MaxSubstitutionCalls = 2 * len(choice.fallbacks)
 		for _, c := range choice.ids {
 			sh.Canonicalizers = append(sh.Canonicalizers, ShapeRole{Role: c.role, Identity: c.explorer.Identity()})
 		}
 	}
 
-	payload := schema.FormulationFree(schema.FormulationFreeMap, spec.Prompt(raw), spec.ExplorerSchema()).Payload
+	payload := schema.FormulationFree(schema.FormulationFreeSource, spec.Prompt(raw), spec.ExplorerSchema()).Payload
 	hash, herr := payload.Hash()
 	if herr != nil {
 		return Shape{}, fault.Wrap(fault.Internal, "shape: hash the explorer payload", herr)
@@ -196,14 +206,14 @@ func shapeCalls(spec mode.ModeSpec, explorers, canonicalizers, rounds int) []Sha
 		})
 	}
 
-	// A ballot-bearing mode runs every later round in the ballot phase.
-	phase := schema.PhaseExplore
-	kind := "the mediated cross-review round — the pooled confirmed-canonical uniques as untrusted data"
-	if spec.Ballot != nil {
-		phase = schema.PhaseBallot
-		kind = "a ballot round over the confirmed canonical IDs, under decision inputs the host froze and hashed first"
-	}
+	// A ballot-bearing mode runs its final round in the ballot phase.
 	for k := 2; k <= rounds; k++ {
+		phase := schema.PhaseExplore
+		kind := "the mediated cross-review round — the pooled confirmed-canonical uniques as untrusted data"
+		if spec.Ballot != nil && k == rounds {
+			phase = schema.PhaseBallot
+			kind = "the ballot round over the confirmed canonical IDs, under decision inputs the host froze and hashed first"
+		}
 		out = append(out, ShapeCall{
 			Phase: phase, Round: k, Role: "explorer", Calls: explorers, Detail: kind,
 		})

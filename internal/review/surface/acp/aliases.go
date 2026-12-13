@@ -1,9 +1,9 @@
 package acp
 
-// The domain-free ACP transport (framing and session store) lives in meshcore/acp. These aliases
+// The domain-free ACP transport (framing and session store) lives in internal/acp. These aliases
 // let this package and its callers refer to acp.Framer, acp.NewFramer, acp.SessionStore and so on.
 
-import macp "github.com/Tim-Butterfield/aimesh/meshcore/acp"
+import macp "github.com/Tim-Butterfield/aimesh/internal/acp"
 
 type (
 	Framer        = macp.Framer

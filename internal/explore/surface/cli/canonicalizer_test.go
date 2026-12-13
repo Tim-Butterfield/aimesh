@@ -17,7 +17,7 @@ import (
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
+	"github.com/Tim-Butterfield/aimesh/internal/localstate"
 )
 
 // TestExplore_CanonicalizerFlagIsHonoredAndRecorded runs a dual-canonicalizer mode with an explicit pair

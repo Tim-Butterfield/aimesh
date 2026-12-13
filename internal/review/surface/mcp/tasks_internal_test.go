@@ -4,11 +4,11 @@ import (
 	"testing"
 	"time"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // These internal tests cover the mapping from a run record to task status and ttlMs; the transport is
-// covered by meshcore/mcp/tasks_test.go. Each test names the mutation it would catch.
+// covered by internal/mcp/tasks_test.go. Each test names the mutation it would catch.
 
 func provider(s *Server) taskProvider { return taskProvider{s} }
 
@@ -17,7 +17,7 @@ func provider(s *Server) taskProvider { return taskProvider{s} }
 func TestTaskProjection_RunningIsWorkingWithAnUnlimitedTTL(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, err := s.runs.admit("run-abc", toolReport, "report", "", "", func() {})
+	rec, err := s.runs.admit("run-abc", toolReport, "report", "", "", "", func() {})
 	if err != nil {
 		t.Fatalf("admit: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestTaskProjection_RunningIsWorkingWithAnUnlimitedTTL(t *testing.T) {
 func TestTaskProjection_HaltedIsCompletedWithIsErrorNeverFailed(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-halt", toolReport, "report", "", "", func() {})
+	rec, _ := s.runs.admit("run-halt", toolReport, "report", "", "", "", func() {})
 	rec.finish(StateHalted, map[string]any{"state": StateHalted, "haltClass": "F"}, "run halted", true)
 
 	v, ok := provider(s).Task(rec.ID)
@@ -70,7 +70,7 @@ func TestTaskProjection_HaltedIsCompletedWithIsErrorNeverFailed(t *testing.T) {
 func TestTaskProjection_PartialRefusalIsCompletedWithIsError(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-partial", toolRemediate, "apply", "", "", func() {})
+	rec, _ := s.runs.admit("run-partial", toolRemediate, "apply", "", "", "", func() {})
 	rec.finish(StateComplete, map[string]any{
 		"state": StateComplete, "outcome": "partial_refusal",
 		"counts": map[string]any{"applied": 7, "refused": 1},
@@ -94,7 +94,7 @@ func TestTaskProjection_PartialRefusalIsCompletedWithIsError(t *testing.T) {
 func TestTaskProjection_CancelledIsCancelled(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-cancel", toolRemediate, "apply", "", "", func() {})
+	rec, _ := s.runs.admit("run-cancel", toolRemediate, "apply", "", "", "", func() {})
 	rec.finish(StateCancelled, map[string]any{"state": StateCancelled}, "cancelled", true)
 
 	v, _ := provider(s).Task(rec.ID)
@@ -111,7 +111,7 @@ func TestTaskProjection_CancelledIsCancelled(t *testing.T) {
 func TestTaskProjection_TerminalTTLIsTheRealRetentionAndDecreases(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-done", toolReport, "report", "", "", func() {})
+	rec, _ := s.runs.admit("run-done", toolReport, "report", "", "", "", func() {})
 	rec.finish(StateComplete, map[string]any{"state": StateComplete}, "done", false)
 
 	first, ok := provider(s).Task(rec.ID)
@@ -138,7 +138,7 @@ func TestTaskProjection_TerminalTTLIsTheRealRetentionAndDecreases(t *testing.T) 
 func TestTaskProjection_ExpiredTerminalTaskIsGone(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-old", toolReport, "report", "", "", func() {})
+	rec, _ := s.runs.admit("run-old", toolReport, "report", "", "", "", func() {})
 	rec.finish(StateComplete, map[string]any{"state": StateComplete}, "done", false)
 	// Age it past the retention TTL.
 	rec.mu.Lock()
@@ -160,7 +160,7 @@ func TestTaskProjection_CancelDeliversToTheRunAndAcknowledgesTerminalIdsToo(t *t
 	s := &Server{}
 	s.runs = newRegistry()
 	delivered := 0
-	rec, _ := s.runs.admit("run-live", toolRemediate, "apply", "", "", func() { delivered++ })
+	rec, _ := s.runs.admit("run-live", toolRemediate, "apply", "", "", "", func() { delivered++ })
 
 	if !provider(s).CancelTask(rec.ID) {
 		t.Fatal("cancelling a known, running task must be acknowledged")
@@ -181,16 +181,15 @@ func TestTaskProjection_CancelDeliversToTheRunAndAcknowledgesTerminalIdsToo(t *t
 	}
 }
 
-// Only a running run is handed off as a task.
-// MUTATION: drop the state check in taskHandOff.
-func TestTaskHandOff_OnlyARunningRunBecomesAHandle(t *testing.T) {
+// A call that cannot carry a task (nil, as for a client without the extension) is never handed a
+// task handle, even for a running run. The state check is covered over the transport by
+// TestTaskHandOff_ARunningRunIsAHandleAndAFinishedOneIsNot.
+// MUTATION: make taskHandOff answer true without asking Call.CreateTask.
+func TestTaskHandOff_ACallWithoutTheExtensionGetsNoHandle(t *testing.T) {
 	s := &Server{}
 	s.runs = newRegistry()
-	rec, _ := s.runs.admit("run-x", toolReport, "report", "", "", func() {})
-	rec.finish(StateComplete, map[string]any{"state": StateComplete}, "done", false)
-
-	// A nil Call cannot create a task; Call.CreateTask answers false for anything it cannot verify.
+	rec, _ := s.runs.admit("run-x", toolReport, "report", "", "", "", func() {})
 	if taskHandOff(nil, rec) {
-		t.Fatal("a finished run produced a task handle")
+		t.Fatal("a call that cannot carry a task was handed one")
 	}
 }

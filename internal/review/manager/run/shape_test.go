@@ -8,20 +8,20 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // countingAdapter wraps an adapter and counts every Invoke. It is the only instrument that can
 // prove a dry run is a dry run: a shape that looks right but was produced after three model calls
 // is worse than no shape at all, because it charges for the estimate.
 type countingAdapter struct {
-	model.Adapter
+	modelcall.Adapter
 	calls *int32
 }
 
-func (c countingAdapter) Invoke(ctx context.Context, call model.Call) (model.Result, error) {
+func (c countingAdapter) Invoke(ctx context.Context, call modelcall.Call) (modelcall.Result, error) {
 	atomic.AddInt32(c.calls, 1)
 	return c.Adapter.Invoke(ctx, call)
 }
@@ -91,6 +91,30 @@ func TestDryRun_SpendsNothingAndDisclosesTheShape(t *testing.T) {
 	}
 	if s.Writes {
 		t.Error("report mode does not write, but the shape says it would")
+	}
+}
+
+// TestDryRun_CeilingCountsCorrectiveRetries: every seat round and every host adjudication can be made
+// twice (the call and its corrective retry), so the ceiling counts both, or it is not a ceiling.
+// MUTATION: count one call per seat round or adjudication.
+func TestDryRun_CeilingCountsCorrectiveRetries(t *testing.T) {
+	m := syntheticAdjManager(t, "")
+	ws, _ := makeWorkspace(t)
+	out, err := m.RunContext(context.Background(), Request{
+		Workspace: ws, Mode: review.ModeReport, Surface: "cli", Profile: "synth", DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	s := *out.Shape
+	if s.DeterministicHost {
+		t.Fatal("this profile's host is a model; the test needs adjudication calls to count")
+	}
+	// One seat: its rounds and the cycle's adjudication, each with a retry, plus the final
+	// self-critique with a retry.
+	want := 2*s.PanelRounds + 2 + 2
+	if s.MaxModelCalls != want {
+		t.Errorf("MaxModelCalls = %d, want %d (rounds %d, every call with its corrective retry)", s.MaxModelCalls, want, s.PanelRounds)
 	}
 }
 
@@ -357,9 +381,8 @@ func TestDryRun_ShapeArtifactCarriesThePayload(t *testing.T) {
 
 type unavailableAdapter struct{ name string }
 
-func (u unavailableAdapter) Name() string                      { return u.name }
-func (u unavailableAdapter) Available() (bool, string)         { return false, "not installed (test)" }
-func (u unavailableAdapter) Evidence() review.IdentityEvidence { return review.EvidenceInvocationTag }
-func (u unavailableAdapter) Invoke(context.Context, model.Call) (model.Result, error) {
+func (u unavailableAdapter) Name() string              { return u.name }
+func (u unavailableAdapter) Available() (bool, string) { return false, "not installed (test)" }
+func (u unavailableAdapter) Invoke(context.Context, modelcall.Call) (modelcall.Result, error) {
 	panic("an unavailable adapter must never be invoked")
 }

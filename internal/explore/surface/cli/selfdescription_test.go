@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/version"
@@ -90,7 +90,7 @@ func TestUsage_CoversTheShippedSurface(t *testing.T) {
 	usage(&out)
 	s := out.String()
 
-	for _, cmd := range []string{"explore", "export", "list", "doctor", "acp", "mcp", "init", "repo init", "folder init", "--version"} {
+	for _, cmd := range []string{"explore", "export", "list", "doctor", "acp", "mcp", "--version"} {
 		if !strings.Contains(s, cmd) {
 			t.Errorf("usage does not mention the %q command", cmd)
 		}
@@ -99,7 +99,8 @@ func TestUsage_CoversTheShippedSurface(t *testing.T) {
 		"--purpose", "--criteria", "--mode", "--profile", "--roster", "--count", "--artifact",
 		"--prior-context", "--json", "--dump-run", "--debug", "--explorer", "--collator", "--canonicalizer",
 		"--options", "--criterion", "--target", "--unit", "--horizon", "--conditioning",
-		"--sqlite", "--run", "--verify", "--framing", "--turn-timeout", "--max-parallel",
+		"--sqlite", "--run", "--verify", "--framing", "--turn-timeout", "--max-parallel", "--call-timeout",
+		"--verify-readiness",
 	} {
 		if !strings.Contains(s, fl) {
 			t.Errorf("usage does not mention the %q flag", fl)

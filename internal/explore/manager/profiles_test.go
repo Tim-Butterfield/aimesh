@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -78,6 +80,42 @@ func TestSaveProfile_AddReplaceAndRoundTrip(t *testing.T) {
 	// Profiles keep their authored order.
 	if d.Explorers[0].Model != "wide-1" || d.Explorers[1].Model != "wide-2" {
 		t.Errorf("profile explorers must keep their authored order: %+v", d.Explorers)
+	}
+}
+
+// Inside a repository whose only profiles file is the user's, a write goes back to the user file rather
+// than creating a project file that would shadow it.
+func TestSaveProfile_WritesBackToTheLoadedFile(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	t.Setenv("AIMESH_HOME", home)
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	userPath, err := profile.UserProfilesPath()
+	if err != nil {
+		t.Fatalf("user path: %v", err)
+	}
+	if err := profile.Save(userPath, profile.FromRoster(fakeRoster())); err != nil {
+		t.Fatalf("seed the user profiles: %v", err)
+	}
+	m, err := New(repo, fakeRoster())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := m.SaveProfile("wide", secondProfile()); err != nil {
+		t.Fatalf("SaveProfile: %v", err)
+	}
+	projectPath, _ := profile.ProjectProfilesPath(repo)
+	if _, err := os.Stat(projectPath); err == nil {
+		t.Errorf("the write created %s, which now shadows the user profiles", projectPath)
+	}
+	loaded, err := profile.Load(userPath)
+	if err != nil {
+		t.Fatalf("load the user profiles: %v", err)
+	}
+	if _, ok := loaded.Get("wide"); !ok {
+		t.Error("the write must land in the user file it was loaded from")
 	}
 }
 

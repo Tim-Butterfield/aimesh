@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // The exploremesh twin of reviewmesh's modern-era subprocess test: the REAL binary, real stdio, the

@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"runtime"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/buildinfo"
+	"github.com/Tim-Butterfield/aimesh/internal/buildinfo"
 )
 
 // These are set at build time via:

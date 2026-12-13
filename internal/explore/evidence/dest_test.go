@@ -19,8 +19,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
 )
 
 // sentinel writes a recognizable file and returns its path — the "whatever was there before" every one of
@@ -49,7 +49,7 @@ func mustReadFile(t *testing.T, path string) []byte {
 // TestExport_ProtectedDestinationIsRefusedWithTheRule is the rule this whole file exists for.
 // `aimesh explore export --sqlite ~/.aimesh/adapters.yaml` must never DELETE the shared adapter configuration —
 // the exact file the non-overridable write denylist protects everywhere else in the repo — and replace it
-// with a SQLite database. The destination goes through meshcore/scope, the denylist applies
+// with a SQLite database. The destination goes through internal/scope, the denylist applies
 // INSIDE the root the human's own consent established, and the refusal is a typed containment halt
 // (exit 6, class M6) carrying the resolver's machine reason and naming the rule that refused.
 func TestExport_ProtectedDestinationIsRefusedWithTheRule(t *testing.T) {
@@ -62,7 +62,6 @@ func TestExport_ProtectedDestinationIsRefusedWithTheRule(t *testing.T) {
 		rule string // a fragment of the denylist rule the message must name
 	}{
 		{"shared adapter config", filepath.Join(".aimesh", "adapters.yaml"), ".aimesh"},
-		{"per-app state dir", filepath.Join(".exploremesh", "profiles.yaml"), ".exploremesh"},
 		{"git config", filepath.Join(".git", "config"), ".git"},
 		{"agent client config", ".mcp.json", ".mcp.json"},
 		{"dotenv", ".env.local", ".env*"},
@@ -132,6 +131,45 @@ func TestExport_ExistingDestinationNeedsForce(t *testing.T) {
 	db := openDB(t, dest)
 	if got := scalar[int](t, db, "PRAGMA user_version"); got != ExportSchemaVersion {
 		t.Errorf("--force did not produce a valid evidence database (user_version %d)", got)
+	}
+}
+
+// TestExport_DestinationCreatedAfterTheCheckIsNotReplaced: a destination that appears between the check and
+// the publish (a concurrent export to the same path) is refused without force, not silently replaced; with
+// force it is replaced.
+func TestExport_DestinationCreatedAfterTheCheckIsNotReplaced(t *testing.T) {
+	dir := capturedRun(t, shortlistTask())
+	rec, err := readRun(dir)
+	if err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	destPath := filepath.Join(t.TempDir(), "evidence.db")
+	dest, err := resolveDestination(destPath, Options{})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	want := sentinel(t, destPath) // the concurrent export wins the race
+	_, err = writeAtomic(dir, rec, dest)
+	if got := fault.ReasonOf(err); got != ReasonDestinationExists {
+		t.Fatalf("publishing over a destination created after the check must be refused with %q, got %v", ReasonDestinationExists, err)
+	}
+	if got := mustReadFile(t, destPath); string(got) != string(want) {
+		t.Fatalf("a refused publish modified the destination:\n got: %q\nwant: %q", got, want)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(destPath))
+	if len(entries) != 1 {
+		t.Errorf("a refused publish must leave no temporary file behind: %v", entries)
+	}
+
+	forced, err := resolveDestination(destPath, Options{Force: true})
+	if err != nil {
+		t.Fatalf("resolve with force: %v", err)
+	}
+	if _, err := writeAtomic(dir, rec, forced); err != nil {
+		t.Fatalf("a forced publish must replace the destination: %v", err)
+	}
+	if got := mustReadFile(t, destPath); string(got) == string(want) {
+		t.Error("a forced publish must replace the destination")
 	}
 }
 

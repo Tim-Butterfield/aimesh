@@ -13,11 +13,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calllabel"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/engine/authority"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // --- harness -----------------------------------------------------------------------------
@@ -34,11 +35,8 @@ func newProbe(target string) *authorityProbe {
 	return &authorityProbe{prompts: map[string][]string{}, target: target}
 }
 
-func (p *authorityProbe) Name() string              { return "probe" }
-func (p *authorityProbe) Available() (bool, string) { return true, "authority probe (test)" }
-func (p *authorityProbe) Evidence() review.IdentityEvidence {
-	return review.EvidenceInvocationTag
-}
+func (p *authorityProbe) Name() string                           { return "probe" }
+func (p *authorityProbe) Available() (bool, string)              { return true, "authority probe (test)" }
 func (p *authorityProbe) key(role, phase string) string          { return role + "/" + phase }
 func (p *authorityProbe) promptsFor(role, phase string) []string { return p.get(p.key(role, phase)) }
 func (p *authorityProbe) get(k string) []string {
@@ -51,16 +49,15 @@ func (p *authorityProbe) get(k string) []string {
 // output contract's placeholder ids use an upper-case F, so they never match.
 var findingIDRe = regexp.MustCompile(`"id":\s*"(f\d+)"`)
 
-func (p *authorityProbe) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
+func (p *authorityProbe) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
 	p.mu.Lock()
-	p.prompts[p.key(c.Role, c.Phase)] = append(p.prompts[p.key(c.Role, c.Phase)], c.Prompt)
+	p.prompts[p.key(calllabel.Role(ctx), calllabel.Phase(ctx))] = append(p.prompts[p.key(calllabel.Role(ctx), calllabel.Phase(ctx))], c.Prompt)
 	p.mu.Unlock()
 
-	res := func(js string) (model.Result, error) {
-		return model.Result{ExitCode: 0, ActualModel: string(c.ModelArg),
-			Evidence: review.EvidenceInvocationTag, Stdout: []byte(js)}, nil
+	res := func(js string) (modelcall.Result, error) {
+		return judged(c, modelcall.Result{ExitCode: 0, Stdout: []byte(js)}, review.EvidenceEnvelope, c.Model)
 	}
-	switch c.Phase {
+	switch calllabel.Phase(ctx) {
 	case string(review.PhaseAdjudicate):
 		var adjs []string
 		for _, m := range findingIDRe.FindAllStringSubmatch(c.Prompt, -1) {
@@ -72,13 +69,20 @@ func (p *authorityProbe) Invoke(ctx context.Context, c model.Call) (model.Result
 		return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_adjudicate","adjudications":[` +
 			strings.Join(adjs, ",") + `]}`)
 	case string(review.PhaseRemediate):
-		// Decline, so the deterministic review-marker fallback produces the edit — the test
-		// then observes whether an edit reached the live tree at all.
+		// A real anchored fix for authorityWorkspace's main.go and for its docs/spec.md, so a test
+		// observes whether an edit reached the live tree at all. Any other target is declined, which
+		// writes nothing.
+		switch p.target {
+		case "main.go":
+			return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_remediate","file":"main.go","edits":[{"file":"main.go","anchor":"func main() {}","replacement":"func main() { /* probe fix */ }"}]}`)
+		case "docs/spec.md":
+			return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_remediate","file":"docs/spec.md","edits":[{"file":"docs/spec.md","anchor":"the intent","replacement":"the PROBE-REWRITTEN intent"}]}`)
+		}
 		return res(`{"schemaVersion":1,"role":"author_remediator","phase":"semantic_remediate","noEdit":true,"reason":"probe declines"}`)
 	default:
 		return res(fmt.Sprintf(
 			`{"schemaVersion":1,"role":%q,"phase":%q,"summary":"s","verdict":"request_changes","findings":[{"id":"F-1","title":"deviates from the stated intent","kind":"fail","severity":"high","file":%q,"location":"1","source":"reviewer"}]}`,
-			c.Role, c.Phase, p.target))
+			calllabel.Role(ctx), calllabel.Phase(ctx), p.target))
 	}
 }
 
@@ -105,7 +109,7 @@ func probeManager(t *testing.T, p *authorityProbe, roles ...string) *Manager {
 		Provider: "probe", CanonicalModel: "probe-1", DisplayName: "Probe",
 		Adapters: map[string]config.AdapterModel{"probe": {ModelArg: "probe-1"}},
 	}
-	return &Manager{Cfg: cfg, Adapters: map[string]model.Adapter{"probe": p},
+	return &Manager{Cfg: cfg, Adapters: map[string]modelcall.Adapter{"probe": p},
 		ArtifactDir: t.TempDir(), TempBase: t.TempDir()}
 }
 
@@ -217,7 +221,9 @@ func TestAuthority_HashMismatchHalts(t *testing.T) {
 // A large authority document reaches the reviewer's prompt whole; nothing shortens it on the way in.
 func TestAuthority_ALargeDocumentReachesThePromptWhole(t *testing.T) {
 	const size = (64 << 10) + 512 // comfortably larger than a small document
-	big := strings.Repeat("Z", size)
+	// Distinct head and tail markers around the filler, so a clip at either end is visible.
+	const head, tail = "HEAD-OF-THE-SPEC\n", "\nTAIL-OF-THE-SPEC"
+	big := head + strings.Repeat("Z", size-len(head)-len(tail)) + tail
 	ws, specPath := authorityWorkspace(t, big)
 	p := newProbe("main.go")
 	m := probeManager(t, p, "reviewer", "author_remediator")
@@ -242,8 +248,8 @@ func TestAuthority_ALargeDocumentReachesThePromptWhole(t *testing.T) {
 	if len(prompts) == 0 {
 		t.Fatal("no reviewer call was made")
 	}
-	if !strings.Contains(prompts[0], strings.Repeat("Z", 1000)) {
-		t.Error("the reviewer prompt does not carry the document's body")
+	if !strings.Contains(prompts[0], big) {
+		t.Error("the reviewer prompt does not carry the whole document, byte for byte")
 	}
 }
 
@@ -315,15 +321,18 @@ func TestAuthority_AuthorityOnlyFinding_ReportedNeverApplied(t *testing.T) {
 		Authority: []review.AuthorityDoc{{Name: "spec", Path: specOK}}}); err != nil {
 		t.Fatalf("control run: %v", err)
 	}
-	if !strings.Contains(readFileT(t, filepath.Join(wsOK, "main.go")), "reviewmesh[") {
+	if !strings.Contains(readFileT(t, filepath.Join(wsOK, "main.go")), "probe fix") {
 		t.Fatal("control: an ordinary finding must still be applied — otherwise the next assertion proves nothing")
 	}
 
 	// The real case: the reviewer reports against the AUTHORITY document (by the
 	// workspace-relative path it is shown under in the containment copy).
+	// The probe would answer a remediation call for docs/spec.md with a real anchored edit, so only the
+	// write-path rule stands between that finding and the document.
 	ws, specPath := authorityWorkspace(t, spec)
 	before := readFileT(t, specPath)
-	m := probeManager(t, newProbe("docs/spec.md"), "reviewer", "author_remediator")
+	p := newProbe("docs/spec.md")
+	m := probeManager(t, p, "reviewer", "author_remediator")
 	out, err := m.Run(Request{Workspace: ws, Mode: review.ModeApply, Surface: "cli",
 		Authority: []review.AuthorityDoc{{Name: "spec", Path: specPath}}})
 	if err != nil {
@@ -331,6 +340,9 @@ func TestAuthority_AuthorityOnlyFinding_ReportedNeverApplied(t *testing.T) {
 	}
 	if got := readFileT(t, specPath); got != before {
 		t.Errorf("the authority document was modified — it is never a target:\n%s", got)
+	}
+	if got := p.promptsFor(string(review.RoleAuthorRemediator), string(review.PhaseRemediate)); len(got) != 0 {
+		t.Errorf("the authority-only finding reached the remediator %d time(s); the write path must refuse it before any remediation call", len(got))
 	}
 	if len(out.Findings) == 0 {
 		t.Fatal("the finding must still be REPORTED")
@@ -377,16 +389,37 @@ func TestAuthority_DenylistedPathRefused(t *testing.T) {
 		t.Errorf("halt class = %v, want %s", out.Halt, ScopeHaltClass)
 	}
 	// The secret reached nothing: not a prompt, not an artifact.
+	p.mu.Lock()
+	for k, prompts := range p.prompts {
+		for i, prompt := range prompts {
+			if strings.Contains(prompt, "super-secret-value") {
+				t.Errorf("secret content reached a model: prompt %d of %s", i, k)
+			}
+		}
+	}
+	p.mu.Unlock()
+	if out.RunDir == "" {
+		t.Fatal("the halted run recorded no run directory to inspect")
+	}
 	var leaked []string
-	_ = filepath.WalkDir(out.RunDir, func(path string, d os.DirEntry, werr error) error {
-		if werr != nil || d.IsDir() {
+	if werr := filepath.WalkDir(out.RunDir, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
 			return nil
 		}
-		if b, rerr := os.ReadFile(path); rerr == nil && strings.Contains(string(b), "super-secret-value") {
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if strings.Contains(string(b), "super-secret-value") {
 			leaked = append(leaked, path)
 		}
 		return nil
-	})
+	}); werr != nil {
+		t.Fatalf("the run directory could not be inspected: %v", werr)
+	}
 	if len(leaked) > 0 {
 		t.Errorf("secret content reached run artifacts: %v", leaked)
 	}

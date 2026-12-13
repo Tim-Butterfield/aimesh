@@ -75,7 +75,8 @@ func (mapCollator) Prompt(primary []schema.Envelope) (string, error) {
 		"- \"disagreementRegister\": array of objects, each {\"subject\": string, \"positions\": array of " +
 		"{\"explorer\": {\"adapter\": string, \"model\": string, \"effort\": string}, \"stance\": string, " +
 		"\"evidence\": string}, \"resolution\": string, \"residualRisk\": string}. Key EVERY position on the " +
-		"full (adapter, model, effort) identity of the explorer that holds it.\n\nresponses:\n" + string(b) + "\n", nil
+		"full (adapter, model, effort) identity of the explorer that holds it.\n\n" +
+		round.RenderUntrustedJSON("responses", b), nil
 }
 
 // Parse decodes the synthesis and requires a non-empty summary.
@@ -119,8 +120,8 @@ func (synthesizeCollator) Prompt(primary []schema.Envelope) (string, error) {
 		"- \"minorityReport\": array of objects, each {\"alternative\": string (the rejected answer/element), " +
 		"\"fromExplorer\": {\"adapter\": string, \"model\": string, \"effort\": string}, \"whyRejected\": string}. " +
 		"Key EVERY entry on the full (adapter, model, effort) identity of the explorer that held it.\n" +
-		"- \"rationale\": string — why this candidate was chosen and why these grafts improve it.\n\nanswers:\n" +
-		string(b) + "\n", nil
+		"- \"rationale\": string — why this candidate was chosen and why these grafts improve it.\n\n" +
+		round.RenderUntrustedJSON("answers", b), nil
 }
 
 // Parse decodes and validates the composition.
@@ -223,7 +224,7 @@ type catalogNominationWire struct {
 func (catalogCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, error) {
 	wire := make([]catalogNominationWire, len(noms))
 	for i, n := range noms {
-		wire[i] = catalogNominationWire{Index: i, Raw: n.Raw, SourceExplorer: n.SourceExplorer}
+		wire[i] = catalogNominationWire{Index: i, Raw: round.ClipForPrompt(n.Raw), SourceExplorer: n.SourceExplorer}
 	}
 	arr, err := json.Marshal(wire)
 	if err != nil {
@@ -247,7 +248,7 @@ func (catalogCollator) CanonicalizerPrompt(noms []canon.Nomination) (string, err
 		"the raw nominations clustered under it)}. Across ALL clusters, every nomination index appears exactly once.\n" +
 		"- \"proposedDimensions\": array of strings — the distinguishing axes (PROPOSED, not criteria).\n" +
 		"- \"coverageNotes\": string — notes on coverage/gaps across the nominations.\n\n" +
-		"nominations:\n" + string(arr) + "\n", nil
+		round.RenderUntrustedJSON("nominations", arr), nil
 }
 
 // ParseProposal decodes the canonicalizer's output with parseClusterProposal. The surjectivity gate is

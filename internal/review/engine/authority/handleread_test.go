@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 )
 
 // A2 — the authority read goes THROUGH A ROOT HANDLE, not through the resolved path string.

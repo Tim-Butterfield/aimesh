@@ -20,9 +20,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/workspace"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 )
@@ -30,6 +30,9 @@ import (
 // DefaultVerifyTimeout bounds one command. The budget is per command so a slow build does not shorten
 // the time left for the tests.
 const DefaultVerifyTimeout = 5 * time.Minute
+
+// verifyWaitDelay bounds how long a command's I/O may outlive its timeout before the run stops waiting.
+const verifyWaitDelay = 5 * time.Second
 
 // maxVerifyOutput bounds one command's captured output. The tail is kept, because tools print errors
 // last.
@@ -52,8 +55,9 @@ const (
 	DeltaBroken = "broken"
 	// DeltaBaselineOnly — only one pass ran, as on a report run.
 	DeltaBaselineOnly = "baseline_only"
-	// DeltaNotComparable — a command timed out or could not start on one side, so the passes cannot
-	// be compared. It is not reported as broken.
+	// DeltaNotComparable — a command timed out, was stopped by the run's cancellation (recorded as
+	// timed out), or could not start on one side, so the passes cannot be compared. It is not reported
+	// as broken.
 	DeltaNotComparable = "not_comparable"
 )
 
@@ -91,20 +95,32 @@ func runVerifyCommand(ctx context.Context, dir, command string, timeout time.Dur
 	}
 	c := exec.CommandContext(cctx, shell, flag, command)
 	c.Dir = dir
+	// The timeout must end the command even when a descendant keeps the output pipe open.
+	isolateVerifyProcess(c)
+	c.WaitDelay = verifyWaitDelay
+	// One writer for both streams keeps diagnostics in order, and it holds only the tail, so a
+	// command that prints without end cannot grow the run's memory.
+	out := &tailBuffer{max: maxVerifyOutput}
+	c.Stdout, c.Stderr = out, out
 	started := time.Now()
-	// Combined output keeps diagnostics from both streams in order.
-	body, err := c.CombinedOutput()
+	err := c.Run()
 	res.DurationMs = time.Since(started).Milliseconds()
-	res.Output = tailOf(body)
+	res.Output = out.String()
 
 	switch {
-	case cctx.Err() == context.DeadlineExceeded:
-		// A timeout reflects the budget, not the code, so it makes the pass not comparable rather
-		// than failed.
+	case ctx.Err() != nil, cctx.Err() == context.DeadlineExceeded:
+		// The run's own time ran out or the caller cancelled it (the parent context), or the command
+		// ran out its budget. Either way the result reflects the time available, not the code, so it
+		// makes the pass not comparable rather than failed.
 		res.TimedOut = true
 		res.ExitCode = -1
 		return res
 	case err == nil:
+		res.OK = true
+		return res
+	case errors.Is(err, exec.ErrWaitDelay) && c.ProcessState != nil && c.ProcessState.Success():
+		// The command exited 0, and a descendant it left running held the output open until the wait
+		// delay closed it. The command itself passed.
 		res.OK = true
 		return res
 	}
@@ -118,13 +134,43 @@ func runVerifyCommand(ctx context.Context, dir, command string, timeout time.Dur
 	return res
 }
 
-// tailOf keeps the last maxVerifyOutput bytes and marks the clip.
-func tailOf(b []byte) string {
-	s := strings.TrimRight(string(b), "\n")
-	if len(s) <= maxVerifyOutput {
-		return s
+// tailBuffer is an io.Writer that keeps only the last max bytes written to it, and whether anything
+// earlier was dropped. exec calls Write from one goroutine when Stdout and Stderr are the same
+// comparable writer, so it needs no lock.
+type tailBuffer struct {
+	max     int
+	buf     []byte
+	clipped bool
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	// Keep one byte beyond the bound, so String can tell a final newline from clipped content.
+	limit := t.max + 1
+	if len(p) >= limit {
+		t.clipped = t.clipped || len(t.buf) > 0 || len(p) > limit
+		t.buf = append(t.buf[:0], p[len(p)-limit:]...)
+		return n, nil
 	}
-	return "…(earlier output clipped)\n" + s[len(s)-maxVerifyOutput:]
+	if over := len(t.buf) + len(p) - limit; over > 0 {
+		t.clipped = true
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// String returns the kept tail with trailing newlines removed, at most max bytes, marked when earlier
+// output was dropped.
+func (t *tailBuffer) String() string {
+	s := strings.TrimRight(string(t.buf), "\n")
+	if len(s) > t.max {
+		s, t.clipped = s[len(s)-t.max:], true
+	}
+	if t.clipped {
+		return "…(earlier output clipped)\n" + s
+	}
+	return s
 }
 
 // verificationDelta compares the two passes command by command. Both passes run the same list in the

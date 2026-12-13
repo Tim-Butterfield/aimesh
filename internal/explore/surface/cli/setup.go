@@ -8,11 +8,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/manager"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/profile"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/explore/roster"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 )
 
 // This file implements `aimesh explore setup`: record or clear a shell adapter's binary path, detect, add
@@ -54,8 +55,8 @@ func runSetup(args []string, stdout, stderr io.Writer) int {
 	// There is no flag to choose the default profile: a run without flags uses the profile named `default`.
 	deleteProfile := fs.String("delete-profile", "", "delete this profile (requires --yes; refused for the default profile and for the last remaining one)")
 	yes := fs.Bool("yes", false, "confirm --delete-profile non-interactively")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, stdout); stop {
+		return exit
 	}
 
 	// --path alone names no action; say which flag is missing.
@@ -115,7 +116,12 @@ func runSetup(args []string, stdout, stderr io.Writer) int {
 		return int(fault.Usage)
 	}
 
-	mgr, err := setupManager()
+	// Removing an ACP instance must work on the entry that makes every other load fail.
+	removing := ""
+	if *acpAction == "remove" {
+		removing = *name
+	}
+	mgr, err := setupManager(removing)
 	if err != nil {
 		fmt.Fprintf(stderr, "aimesh explore setup: %v\n", err)
 		return codeOf(err)
@@ -138,17 +144,23 @@ func runSetup(args []string, stdout, stderr io.Writer) int {
 }
 
 // setupManager returns a manager for the configuration a run without flags resolves in this directory,
-// through the same resolveSource that run, doctor and list use.
-func setupManager() (*manager.Manager, error) {
+// through the same resolveSource that run, doctor and list use. A non-empty removing is the ACP instance
+// the command removes (manager.NewForACPRemoval).
+func setupManager(removing string) (*manager.Manager, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
 	r, _, _, err := resolveSource("", "")
 	if err != nil {
-		return nil, err
+		// An invalid profiles file must not block the setup action that repairs it or an unrelated
+		// adapter action: the manager reads the file itself, unvalidated, and validates every write.
+		if _, ok := profile.DiscoverProfiles(cwd); !ok {
+			return nil, err
+		}
+		r = roster.Roster{}
 	}
-	return manager.New(cwd, r)
+	return manager.NewForACPRemoval(cwd, r, removing)
 }
 
 // runSetupACP runs an ACP adapter action. detect and add launch the real CLI to confirm it speaks ACP,

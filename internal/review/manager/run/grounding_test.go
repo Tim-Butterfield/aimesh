@@ -15,7 +15,7 @@ func groundingTree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	files := map[string]string{
-		"a.go":       "package a\n\nfunc Alpha() {}\n", // 3 newlines → 4 lines by our count
+		"a.go":       "package a\n\nfunc Alpha() {}\n", // 3 lines
 		"sub/b.go":   "package b\n",
 		"big.txt":    strings.Repeat("x", maxGroundedFileBytes+1),
 		"empty.go":   "",
@@ -62,6 +62,13 @@ func TestGrounding_ReportsWhatItChecked(t *testing.T) {
 		{"a line past the end", "a.go", "4000", GroundedLineOutOfRange},
 		{"a symbol that is absent", "symbols.go", "NotHere", GroundedSymbolAbsent},
 		{"a prose location", "a.go", "the error handling block near the top", GroundedLocationUnchecked},
+		{"a line and a column past the line count", "a.go", "2:80", GroundedOK},
+		{"an L-prefixed line and column", "a.go", "L2:80", GroundedOK},
+		{"a line:column past the end", "a.go", "4000:1", GroundedLineOutOfRange},
+		{"a symbol and its line", "symbols.go", "DoTheThing:1", GroundedOK},
+		{"a symbol whose line is past the end", "symbols.go", "DoTheThing:4000", GroundedLineOutOfRange},
+		{"an absent symbol with a line", "symbols.go", "NotHere:1", GroundedSymbolAbsent},
+		{"the file's own name and a line", "a.go", "a.go:2", GroundedOK},
 		{"a file too big to load", "big.txt", "1", GroundedUnreadable},
 		{"a path escaping the root", "../outside.go", "1", GroundedFileMissing},
 		{"no citation", "", "", GroundedNoCitation},
@@ -69,7 +76,7 @@ func TestGrounding_ReportsWhatItChecked(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			adj := adjOf(review.Finding{ID: "F1", Title: "t", File: tc.file, Location: tc.loc})
-			rep := groundFindings(root, adj)
+			rep := groundFindings(root, adj, nil)
 			if rep == nil {
 				t.Fatal("a run with a workspace must produce a summary")
 			}
@@ -101,7 +108,7 @@ func TestGrounding_NeverTouchesTheFinding(t *testing.T) {
 	before := len(adj.Findings)
 	beforeState, beforeSeverity := adj.Decisions[1].State, adj.Findings[1].Severity
 
-	groundFindings(root, adj)
+	groundFindings(root, adj, nil)
 
 	if len(adj.Findings) != before {
 		t.Fatalf("grounding dropped a finding: %d → %d", before, len(adj.Findings))
@@ -129,13 +136,45 @@ func TestGrounding_ProseLocationsAreNotAccused(t *testing.T) {
 		"the retry loop",
 		"near the bottom of the file",
 		"func Alpha, second branch",
-		"§3.2",
 	} {
 		adj := adjOf(review.Finding{ID: "F", File: "a.go", Location: loc})
-		groundFindings(root, adj)
-		if got := adj.Decisions[0].Grounding.Status; got == GroundedSymbolAbsent {
-			t.Errorf("location %q was ACCUSED of naming a missing symbol; a prose location must be reported unchecked", loc)
+		groundFindings(root, adj, nil)
+		g := adj.Decisions[0].Grounding
+		if g == nil {
+			t.Fatalf("location %q carries no grounding label", loc)
 		}
+		if g.Status != GroundedLocationUnchecked {
+			t.Errorf("location %q was labelled %q; a prose location must be reported unchecked, neither accused nor confirmed", loc, g.Status)
+		}
+	}
+	// A section number is not a line reference, and must never be accused of naming a missing symbol.
+	adj := adjOf(review.Finding{ID: "F", File: "a.go", Location: "§3.2"})
+	groundFindings(root, adj, nil)
+	if g := adj.Decisions[0].Grounding; g == nil || g.Status == GroundedSymbolAbsent {
+		t.Errorf("location %q was accused of naming a missing symbol: %+v", "§3.2", g)
+	}
+}
+
+// TestGrounding_DigitsInProseAreNotLines: a number inside a wordy location is a line only when the
+// text says so (`line 42`, `lines 2-3`, `L42`); `HTTP 404` is not line 404.
+func TestGrounding_DigitsInProseAreNotLines(t *testing.T) {
+	root := groundingTree(t)
+	cases := map[string]string{
+		"handler for HTTP 404 responses": GroundedLocationUnchecked,
+		"retry after 3 attempts":         GroundedLocationUnchecked,
+		"lines 2-3 of the handler":       GroundedOK,
+		"the loop at line 4000":          GroundedLineOutOfRange,
+		"the branch near L4000":          GroundedLineOutOfRange,
+		"lines 1-4000":                   GroundedLineOutOfRange,
+	}
+	for loc, want := range cases {
+		t.Run(loc, func(t *testing.T) {
+			adj := adjOf(review.Finding{ID: "F", File: "a.go", Location: loc})
+			groundFindings(root, adj, nil)
+			if got := adj.Decisions[0].Grounding.Status; got != want {
+				t.Errorf("status = %q (%s), want %q", got, adj.Decisions[0].Grounding.Detail, want)
+			}
+		})
 	}
 }
 
@@ -150,7 +189,7 @@ func TestGrounding_SummaryCountsAndDenominator(t *testing.T) {
 		review.Finding{ID: "3", File: "ghost.go", Location: "1"},
 		review.Finding{ID: "4"}, // no citation at all
 	)
-	rep := groundFindings(root, adj)
+	rep := groundFindings(root, adj, nil)
 
 	if rep.Checked != 3 || rep.Grounded != 2 || rep.Unresolved != 1 || rep.NoCitation != 1 {
 		t.Errorf("summary = %+v", rep)
@@ -177,7 +216,7 @@ func TestGrounding_SummaryCountsAndDenominator(t *testing.T) {
 // ran — the same reason the identity work refuses to report a tier it did not establish.
 func TestGrounding_NoWorkspaceProducesNoReport(t *testing.T) {
 	adj := adjOf(review.Finding{ID: "1", File: "a.go", Location: "1"})
-	if rep := groundFindings("", adj); rep != nil {
+	if rep := groundFindings("", adj, nil); rep != nil {
 		t.Fatalf("no workspace must produce no summary, got %+v", rep)
 	}
 	if adj.Decisions[0].Grounding != nil {
@@ -194,7 +233,7 @@ func TestGrounding_LineCountingIsExact(t *testing.T) {
 		wantStatus string
 	}{
 		"last line of a file ending in a newline": {"a.go", "3", GroundedOK},
-		"one past it": {"a.go", "5", GroundedLineOutOfRange},
+		"one past it": {"a.go", "4", GroundedLineOutOfRange},
 		"the only line of a file with no terminator":  {"nolf.go", "1", GroundedOK},
 		"line 1 of an empty file":                     {"empty.go", "1", GroundedOK},
 		"line 2 of an empty file":                     {"empty.go", "2", GroundedLineOutOfRange},
@@ -203,7 +242,7 @@ func TestGrounding_LineCountingIsExact(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			adj := adjOf(review.Finding{ID: "F", File: tc.file, Location: tc.loc})
-			groundFindings(root, adj)
+			groundFindings(root, adj, nil)
 			if got := adj.Decisions[0].Grounding.Status; got != tc.wantStatus {
 				t.Errorf("status = %q (%s), want %q", got, adj.Decisions[0].Grounding.Detail, tc.wantStatus)
 			}
@@ -244,6 +283,49 @@ func TestGrounding_RunsOnARealReview(t *testing.T) {
 	}
 }
 
+// TestGrounding_ReadsOnlyShownFiles: a citation of a file the reviewers were not shown is labelled
+// without reading it, so the label cannot disclose anything about that file.
+func TestGrounding_ReadsOnlyShownFiles(t *testing.T) {
+	root := groundingTree(t)
+	adj := adjOf(
+		review.Finding{ID: "1", File: "a.go", Location: "1"},
+		review.Finding{ID: "2", File: "symbols.go", Location: "NotHere"},
+	)
+	groundFindings(root, adj, map[string]bool{"a.go": true})
+	if got := adj.Decisions[0].Grounding.Status; got != GroundedOK {
+		t.Errorf("shown file status = %q, want %q", got, GroundedOK)
+	}
+	g := adj.Decisions[1].Grounding
+	if g.Status != GroundedUnreadable || g.LineCount != 0 {
+		t.Errorf("unshown file label = %+v, want %q with no line count", g, GroundedUnreadable)
+	}
+}
+
+// TestGrounding_LineStyleLocations: L42-style references are lines, not symbols, and a trailing
+// newline does not add a line.
+func TestGrounding_LineStyleLocations(t *testing.T) {
+	root := groundingTree(t)
+	cases := map[string]struct {
+		loc  string
+		want string
+	}{
+		"L3":           {"L3", GroundedOK},
+		"L1-L3":        {"L1-L3", GroundedOK},
+		"L40":          {"L40", GroundedLineOutOfRange},
+		"line 3":       {"line 3", GroundedOK},
+		"past the end": {"4", GroundedLineOutOfRange},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			adj := adjOf(review.Finding{ID: "F", File: "a.go", Location: tc.loc})
+			groundFindings(root, adj, nil)
+			if got := adj.Decisions[0].Grounding.Status; got != tc.want {
+				t.Errorf("status = %q (%s), want %q", got, adj.Decisions[0].Grounding.Detail, tc.want)
+			}
+		})
+	}
+}
+
 // TestGroundingRows_ProjectsInFindingOrder — the one derivation every surface builds from, so three
 // surfaces cannot describe one run three ways.
 func TestGroundingRows_ProjectsInFindingOrder(t *testing.T) {
@@ -252,7 +334,7 @@ func TestGroundingRows_ProjectsInFindingOrder(t *testing.T) {
 		review.Finding{ID: "1", File: "a.go", Location: "1"},
 		review.Finding{ID: "2", File: "ghost.go", Location: "1"},
 	)
-	groundFindings(root, adj)
+	groundFindings(root, adj, nil)
 	rows := GroundingRows(review.RunOutcome{Decisions: adj.Decisions})
 	if len(rows) != 2 {
 		t.Fatalf("rows = %d, want 2", len(rows))

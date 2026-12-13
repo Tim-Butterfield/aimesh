@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/acpagent"
+	"github.com/Tim-Butterfield/modelcall/acpagent"
 )
 
 // This file is the governed write surface for USER-DEFINED generic ACP adapters — the "Add ACP" flow.
@@ -55,34 +55,71 @@ func (m *Manager) SaveACPAdapter(ctx context.Context, name, title, path string, 
 	if err := validateBinaryPath(path); err != nil {
 		return res, err
 	}
+	if config.ReservedAdapterName(name) {
+		return res, fault.New(fault.Usage, fmt.Sprintf(
+			"%q is the name of an adapter aimesh ships; choose another name for this ACP adapter", name))
+	}
+	path = absPath(path)
 	shared, err := m.sharedWriteTarget()
 	if err != nil {
 		return res, err
 	}
-	key := name
-	if key == "" {
-		key = m.uniqueACPKey(shared, path)
-	}
-	if strings.TrimSpace(title) == "" {
-		title = "ACP: " + humanizeBase(path)
-	}
-	if len(args) == 0 {
+	argsGiven := len(args) > 0
+	if !argsGiven {
 		args = []string{"--acp"}
 	}
+	titleGiven := strings.TrimSpace(title) != ""
 	// Validate the candidate: confirm the launch args + capture the reported model. On success we save
-	// the args that actually worked; on failure we keep the user's args and warn (no model captured).
+	// the args that actually worked. On failure we keep the user's args and warn; an update of the
+	// same binary keeps what the earlier save captured, so a transient failure does not break it. A
+	// title the user gave wins; otherwise an update of the same binary keeps its saved title, and a new
+	// instance takes the one the probe suggests.
 	var model string
 	c := acpagent.ValidateCandidate(ctx, path, args)
 	if c.OK {
 		args, model = c.Args, c.Model
-	} else {
-		res.Messages = append(res.Messages, fmt.Sprintf("warning: saved, but the ACP handshake did not complete (%s) — the model is not captured; complete the CLI's own login/folder-trust, then re-save to enable identity verification", c.Detail))
 	}
-	if err := config.SetACPInstance(shared, key, config.ACPInstance{Title: title, Path: path, Args: args, Model: model}); err != nil {
+	build := func(prev config.ACPInstance, ok bool) config.ACPInstance {
+		saved := config.ACPInstance{Title: title, Path: path, Args: args, Model: model}
+		same := ok && prev.Path == path
+		if !titleGiven {
+			saved.Title = c.Title
+			if same && strings.TrimSpace(prev.Title) != "" {
+				saved.Title = prev.Title
+			}
+		}
+		if !c.OK && same {
+			saved.Model = prev.Model
+			if !argsGiven && len(prev.Args) > 0 {
+				saved.Args = prev.Args
+			}
+		}
+		return saved
+	}
+	var saved config.ACPInstance
+	key := name
+	if key == "" {
+		saved = build(config.ACPInstance{}, false)
+		key, err = config.AddACPInstance(shared, acpKeyBase(path), saved)
+	} else {
+		err = config.MergeACPInstance(shared, key, func(prev config.ACPInstance, ok bool) config.ACPInstance {
+			saved = build(prev, ok)
+			return saved
+		})
+	}
+	if err != nil {
 		return res, err
 	}
+	title, args, model = saved.Title, saved.Args, saved.Model
+	if !c.OK {
+		kept := "the model is not captured"
+		if model != "" {
+			kept = fmt.Sprintf("the previously captured model %s is kept", model)
+		}
+		res.Messages = append(res.Messages, fmt.Sprintf("warning: saved, but the ACP handshake did not complete (%s) — %s; complete the CLI's own login/folder-trust, then re-save to enable identity verification", c.Detail, kept))
+	}
 	res.ConfigWritten, res.Path = true, shared
-	if model != "" {
+	if c.OK && model != "" {
 		res.Messages = append(res.Messages, fmt.Sprintf("saved ACP adapter %q (%s) — validated, model %s", title, key, model))
 	} else {
 		res.Messages = append(res.Messages, fmt.Sprintf("saved ACP adapter %q (%s)", title, key))
@@ -92,15 +129,18 @@ func (m *Manager) SaveACPAdapter(ctx context.Context, name, title, path string, 
 }
 
 // RemoveACPAdapter deletes a user-defined ACP adapter instance from the scope's shared adapters.yaml.
-// It is blocked while a profile lane references the adapter.
+// It is blocked while a profile lane or reviewer seat references the adapter, unless the name is
+// reserved: such an entry is the misconfiguration the removal repairs (config.LoadLayeredForACPRemoval).
 func (m *Manager) RemoveACPAdapter(name string) (RemoveResult, error) {
 	res := RemoveResult{Name: name}
 	if name == "" {
 		return res, fault.New(fault.Usage, "an adapter name is required")
 	}
-	if uses := m.adapterUsage()[name]; len(uses) > 0 {
+	// An entry under a reserved name was never loaded, so a lane naming it uses the shipped adapter and
+	// does not block the removal.
+	if uses := m.adapterUsage()[name]; len(uses) > 0 && !config.ReservedAdapterName(name) {
 		res.Blocked, res.UsedBy = true, uses
-		res.Message = fmt.Sprintf("%s is in use by %d profile lane(s); reconfigure those profiles first", AdapterDisplayName(name), len(uses))
+		res.Message = fmt.Sprintf("%s is in use by %d profile lane(s) or reviewer seat(s); reconfigure those profiles first", AdapterDisplayName(name), len(uses))
 		return res, nil
 	}
 	shared, err := m.sharedWriteTarget()
@@ -122,27 +162,14 @@ func (m *Manager) RemoveACPAdapter(name string) (RemoveResult, error) {
 	return res, nil
 }
 
-// uniqueACPKey derives a stable slug key `acp-<basename>` for a new instance, uniquified against the
-// scope's existing ACP instances (…-2, …-3).
-func (m *Manager) uniqueACPKey(sharedPath, binPath string) string {
+// acpKeyBase derives the stable slug key `acp-<basename>` for a new instance; config.AddACPInstance
+// uniquifies it against the scope's existing instances (…-2, …-3).
+func acpKeyBase(binPath string) string {
 	base := acpSlug(filepath.Base(binPath))
 	if base == "" {
 		base = "cli"
 	}
-	key := "acp-" + base
-	existing := map[string]bool{}
-	for _, n := range config.ACPInstanceNames(sharedPath) {
-		existing[n] = true
-	}
-	if !existing[key] {
-		return key
-	}
-	for i := 2; ; i++ {
-		k := fmt.Sprintf("%s-%d", key, i)
-		if !existing[k] {
-			return k
-		}
-	}
+	return "acp-" + base
 }
 
 // acpSlug lowercases a binary basename into a config-key-safe slug (alnum runs joined by '-').
@@ -160,13 +187,4 @@ func acpSlug(base string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
-}
-
-// humanizeBase title-cases a binary basename for a default title.
-func humanizeBase(binPath string) string {
-	base := strings.TrimSuffix(filepath.Base(binPath), ".exe")
-	if base == "" {
-		return "CLI"
-	}
-	return strings.ToUpper(base[:1]) + base[1:]
 }

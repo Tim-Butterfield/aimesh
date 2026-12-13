@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 )
 
 // This file projects the run registry as the io.modelcontextprotocol/tasks extension, with
@@ -59,6 +59,7 @@ func (t taskProvider) Task(taskID string) (proto.TaskView, bool) {
 	state, _, text, _ := rec.snapshot()
 	start, end := rec.timestamps()
 	v := proto.TaskView{
+		Tool:           rec.Tool,
 		CreatedAt:      start,
 		LastUpdatedAt:  end,
 		TTLMs:          ttl,

@@ -5,19 +5,20 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sort"
 	"strings"
 
+	mdoctor "github.com/Tim-Butterfield/aimesh/internal/doctor"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	mdoctor "github.com/Tim-Butterfield/aimesh/meshcore/doctor"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
-// Check and Report re-export meshcore/doctor's result types.
+// Check and Report re-export internal/doctor's result types.
 type (
 	Check  = mdoctor.Check
 	Report = mdoctor.Report
@@ -26,8 +27,8 @@ type (
 // Input is what doctor needs for static checks.
 type Input struct {
 	Config      config.Config
-	Layers      config.Layers            // which config layers were discovered/loaded
-	Adapters    map[string]model.Adapter // registered adapters (fake + shell recipes)
+	Layers      config.Layers                // which config layers were discovered/loaded
+	Adapters    map[string]modelcall.Adapter // registered adapters (fake + shell recipes)
 	ArtifactDir string
 	Workspace   string // optional path under review
 	Profile     string // optional: also check this profile's readiness (e.g. fully-local-ollama)
@@ -77,10 +78,25 @@ func Run(in Input) Report {
 	if in.Layers.SharedProjectHasRoot {
 		add("adapters: project shared locations", true, layerDetail(in.Layers.SharedProjectPath, in.Layers.SharedProjectLoaded, in.Layers.SharedProjectPath))
 	}
-	// A saved path overridden by a higher layer is reported, since the user may think it is active.
+	// A saved path overridden by a higher layer is the documented precedence (user < project), so it is
+	// informational; it is reported because the user may think the lower layer's path is active.
 	if len(in.Layers.AdapterPathShadowed) > 0 {
-		add("adapters: no shadowed saved paths", false,
-			fmt.Sprintf("a higher layer overrides the saved path for: %s (see `reviewmesh config` for the effective source)", strings.Join(in.Layers.AdapterPathShadowed, ", ")))
+		parts := make([]string, 0, len(in.Layers.AdapterPathShadowed))
+		for _, name := range in.Layers.AdapterPathShadowed {
+			if src := in.Layers.AdapterPathSource[name]; src != "" {
+				parts = append(parts, name+" (effective: "+src+")")
+			} else {
+				parts = append(parts, name)
+			}
+		}
+		add("adapters: shadowed saved paths", true,
+			fmt.Sprintf("a higher layer overrides a lower layer's saved path for: %s (`aimesh review list` shows the effective path)", strings.Join(parts, ", ")))
+	}
+	// A config-defined `<name>-default` entry wins over the one an ACP instance would synthesize; it is
+	// informational, since the user wrote it, but the instance's validated model is then not the default.
+	if len(in.Layers.ACPCatalogKept) > 0 {
+		add("adapters: ACP default models", true,
+			fmt.Sprintf("kept the configured catalog entr(y/ies) %s instead of the ACP instance's validated model", strings.Join(in.Layers.ACPCatalogKept, ", ")))
 	}
 
 	// The count excludes hidden profiles; readiness still uses the full map.
@@ -107,8 +123,26 @@ func Run(in Input) Report {
 		target = in.Config.DefaultProfile
 	}
 	profilesToCheck := dedupNonEmpty(target)
+	// Resolution consults current availability exactly as a run does, so a lane that falls back along
+	// its adapterPreference lands on the adapter a run would call.
+	available := make(map[string]bool, len(in.Adapters))
+	for name, a := range in.Adapters {
+		ok, _ := a.Available()
+		available[name] = ok
+	}
+	resolved := map[string]resolvedProfile{}
 	required := map[string]bool{}
 	for _, pn := range profilesToCheck {
+		rp := resolveProfile(in, pn, pn == target, available)
+		resolved[pn] = rp
+		// The adapters a resolved profile will call are the required ones. A run's preflight passes its
+		// resolved plan, whose `--set` overrides and composed panel may replace the profile's lanes.
+		if rp.err == nil {
+			for a := range resolvedAdapters(rp.plan, rp.seats) {
+				required[a] = true
+			}
+			continue
+		}
 		for a := range profileAdapters(in.Config, pn) {
 			required[a] = true
 		}
@@ -124,38 +158,41 @@ func Run(in Input) Report {
 	// Profile readiness: each profile resolves and its lane adapters are available. The resolved
 	// lanes also supply the deep probe's model arguments.
 	var deepSeats []mdoctor.DeepSeat
+	// Lanes[reviewer] aliases panel seat 1, so the same seat is met twice; each distinct call is probed once.
+	seenDeep := map[mdoctor.DeepSeat]bool{}
 	for _, pn := range profilesToCheck {
-		// The caller's resolved plan wins, keeping its overrides and composed panel.
-		var plan review.RunPlan
-		lanes := []review.LaneResolution{}
-		if in.Resolved != nil && pn == target {
-			plan = *in.Resolved
-			lanes = append(lanes, in.ResolvedSeats...)
-		} else {
-			p, err := in.Config.Resolve(config.ResolveRequest{Profile: pn, Surface: "cli"})
-			if err != nil {
-				add("profile: "+pn+" ready", false, err.Error())
-				continue
-			}
-			plan = p
+		rp := resolved[pn]
+		if rp.err != nil {
+			add("profile: "+pn+" ready", false, rp.err.Error())
+			continue
 		}
-		for _, lane := range plan.Lanes {
+		lanes := append([]review.LaneResolution{}, rp.seats...)
+		for _, lane := range rp.plan.Lanes {
 			lanes = append(lanes, lane)
 		}
-		missing := ""
+		// Every unavailable adapter is named, and an adapter with no runnable registration counts as
+		// unavailable: a run could not call it either.
+		missing := map[string]string{}
 		for _, lane := range lanes {
 			if lane.Adapter == "" {
 				continue
 			}
-			deepSeats = append(deepSeats, mdoctor.DeepSeat{Adapter: lane.Adapter, ModelArg: string(lane.ModelArg), Effort: lane.Effort})
-			if a, ok := in.Adapters[lane.Adapter]; ok {
-				if avail, _ := a.Available(); !avail {
-					missing = lane.Adapter
-				}
+			if ds := (mdoctor.DeepSeat{Adapter: lane.Adapter, ModelArg: string(lane.ModelArg), Effort: lane.Effort}); !seenDeep[ds] {
+				seenDeep[ds] = true
+				deepSeats = append(deepSeats, ds)
+			}
+			if _, ok := in.Adapters[lane.Adapter]; !ok {
+				missing[lane.Adapter] = lane.Adapter + " (not registered)"
+			} else if !available[lane.Adapter] {
+				missing[lane.Adapter] = lane.Adapter
 			}
 		}
-		if missing != "" {
-			add("profile: "+pn+" ready", false, "requires unavailable adapter "+missing)
+		if len(missing) > 0 {
+			names := make([]string, 0, len(missing))
+			for _, k := range slices.Sorted(maps.Keys(missing)) {
+				names = append(names, missing[k])
+			}
+			add("profile: "+pn+" ready", false, "requires unavailable adapter(s) "+strings.Join(names, ", "))
 		} else {
 			add("profile: "+pn+" ready", true, "lanes resolvable + adapters available")
 		}
@@ -185,6 +222,58 @@ func Run(in Input) Report {
 	return r
 }
 
+// resolvedProfile is one profile's resolution: its plan and every reviewer seat (the plan's reviewer
+// lane aliases only the first), or the error that stopped it.
+type resolvedProfile struct {
+	plan  review.RunPlan
+	seats []review.LaneResolution
+	err   error
+}
+
+// resolveProfile resolves a profile against current availability. The caller's resolved plan wins for
+// the target profile, keeping its overrides and composed panel, less the lanes its mode skips (a
+// report run never calls the remediation worker). A profile resolved here has no mode yet and keeps
+// every lane, since a write run may use it.
+func resolveProfile(in Input, pn string, isTarget bool, available map[string]bool) resolvedProfile {
+	if in.Resolved != nil && isTarget {
+		plan := *in.Resolved
+		if plan.Mode == review.ModeReport {
+			if _, ok := plan.Lanes[review.RoleRemediationWorker]; ok {
+				plan.Lanes = maps.Clone(plan.Lanes)
+				delete(plan.Lanes, review.RoleRemediationWorker)
+			}
+		}
+		return resolvedProfile{plan: plan, seats: in.ResolvedSeats}
+	}
+	rreq := config.ResolveRequest{Profile: pn, Surface: "cli", Available: available}
+	plan, err := in.Config.Resolve(rreq)
+	if err != nil {
+		return resolvedProfile{err: err}
+	}
+	seats, err := in.Config.ResolvePanel(rreq)
+	if err != nil {
+		return resolvedProfile{err: err}
+	}
+	return resolvedProfile{plan: plan, seats: seats}
+}
+
+// resolvedAdapters lists the adapters a resolved plan's lanes and reviewer seats name.
+func resolvedAdapters(plan review.RunPlan, seats []review.LaneResolution) map[string]bool {
+	out := map[string]bool{}
+	for _, lane := range plan.Lanes {
+		if lane.Adapter != "" {
+			out[lane.Adapter] = true
+		}
+	}
+	for _, seat := range seats {
+		if seat.Adapter != "" {
+			out[seat.Adapter] = true
+		}
+	}
+	return out
+}
+
+// profileAdapters lists the adapters a profile's lanes and reviewer seats name.
 func profileAdapters(cfg config.Config, prof string) map[string]bool {
 	out := map[string]bool{}
 	p, ok := cfg.Profiles[prof]
@@ -194,6 +283,11 @@ func profileAdapters(cfg config.Config, prof string) map[string]bool {
 	for _, lane := range p.Lanes {
 		if lane.Adapter != "" {
 			out[lane.Adapter] = true
+		}
+	}
+	for _, seat := range p.ReviewerSeats() {
+		if seat.Adapter != "" {
+			out[seat.Adapter] = true
 		}
 	}
 	return out

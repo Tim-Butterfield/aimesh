@@ -3,19 +3,19 @@
     "index": 1,
     "id": "round-1",
     "blind": true,
-    "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+    "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
     "envelopes": [
       {
-        "id": "env-21a84eab8b3075d9",
+        "id": "env-6833878f01abedce",
         "identity": {
           "adapter": "fake",
           "model": "fake-a",
           "effort": "high"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 0,
-        "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+        "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
         "response": {
           "candidates": [
             "Postgres",
@@ -25,41 +25,41 @@
         }
       },
       {
-        "id": "env-4444d4e9af07f5a9",
+        "id": "env-032f0a1ead1c0651",
         "identity": {
           "adapter": "fake",
           "model": "fake-b",
           "effort": "medium"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 1,
-        "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+        "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
         "response": {
           "candidates": [
             "Postgres",
-            "SQLite"
+            "MySQL"
           ],
-          "notes": "coverage notes from explorer A"
+          "notes": "coverage notes from explorer B"
         }
       },
       {
-        "id": "env-bc204ef9b649b9dc",
+        "id": "env-001a8587845c7175",
         "identity": {
           "adapter": "fake",
           "model": "fake-c",
           "effort": "low"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 2,
-        "payloadHash": "8ef95b65047f56f6d888d72be1d1486290fff4af99db7999b242fe073a9e4faf",
+        "payloadHash": "4692c54724a4f59c00e775b51fc8aa2a8f13802ad518233835747ad7b14a9142",
         "response": {
           "candidates": [
             "Postgres",
-            "SQLite"
+            "candidate-C"
           ],
-          "notes": "coverage notes from explorer A"
+          "notes": "coverage notes from explorer C"
         }
       }
     ]
@@ -68,72 +68,81 @@
     "index": 2,
     "id": "round-2",
     "blind": false,
-    "payloadHash": "4973bd374c2eff5ea882256837c42701fc2f85bda8a36adac5075aefb9a236bb",
+    "payloadHash": "7bd628ed73341c01b2c75342aecef581a7312c56be5b2bdd319f05607fe241fd",
     "envelopes": [
       {
-        "id": "env-697a60125536738d",
+        "id": "env-cd216c4a545a937d",
         "identity": {
           "adapter": "fake",
           "model": "fake-a",
           "effort": "high"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 0,
-        "payloadHash": "4973bd374c2eff5ea882256837c42701fc2f85bda8a36adac5075aefb9a236bb",
+        "payloadHash": "7bd628ed73341c01b2c75342aecef581a7312c56be5b2bdd319f05607fe241fd",
         "response": {
           "approved": [
+            "canon-3",
             "canon-1"
           ],
           "ranking": [
+            "canon-3",
             "canon-1",
+            "canon-2",
             "canon-0"
           ],
           "rationale": "preference of voter A under the frozen criteria"
         }
       },
       {
-        "id": "env-58948fab89ddb55e",
+        "id": "env-c8bf7c28faf8caf1",
         "identity": {
           "adapter": "fake",
           "model": "fake-b",
           "effort": "medium"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 1,
-        "payloadHash": "4973bd374c2eff5ea882256837c42701fc2f85bda8a36adac5075aefb9a236bb",
+        "payloadHash": "7bd628ed73341c01b2c75342aecef581a7312c56be5b2bdd319f05607fe241fd",
         "response": {
           "approved": [
-            "canon-1"
+            "canon-0",
+            "canon-3"
           ],
           "ranking": [
+            "canon-0",
+            "canon-3",
             "canon-1",
-            "canon-0"
+            "canon-2"
           ],
-          "rationale": "preference of voter A under the frozen criteria"
+          "rationale": "preference of voter B under the frozen criteria"
         }
       },
       {
-        "id": "env-44dbc9cfb54dfca7",
+        "id": "env-42293e5e7eb9b9d7",
         "identity": {
           "adapter": "fake",
           "model": "fake-c",
           "effort": "low"
         },
         "identityStatus": "verified",
-        "identityEvidence": "invocation_tag",
+        "identityEvidence": "envelope",
         "order": 2,
-        "payloadHash": "4973bd374c2eff5ea882256837c42701fc2f85bda8a36adac5075aefb9a236bb",
+        "payloadHash": "7bd628ed73341c01b2c75342aecef581a7312c56be5b2bdd319f05607fe241fd",
         "response": {
           "approved": [
+            "canon-3",
             "canon-1"
           ],
           "ranking": [
+            "canon-3",
             "canon-1",
+            "canon-2",
             "canon-0"
           ],
-          "rationale": "preference of voter A under the frozen criteria"
+          "rationale": "preference of voter C under the frozen criteria"
         }
       }
     ],
@@ -145,15 +154,26 @@
       },
       "schemaVersion": 1,
       "producerRoundId": "round-1",
-      "contentHash": "5a95cd020ccd0db6e2fe9cab38898c684e77102e3b107ce4b201ee3640bdda5f",
+      "contentHash": "7a1db6fe26483bcd2f90e99902a7345b9280000f3b6fa9015f59d6797054eca6",
       "sourceEnvelopeRefs": [
+        "envelope#2",
         "envelope#0",
-        "envelope#1",
-        "envelope#2"
+        "envelope#1"
       ],
       "trust": "host_derived",
       "payload": {
         "items": [
+          {
+            "ref": "canon-3",
+            "text": "candidate-C (nominated as: candidate-C)",
+            "attribution": [
+              {
+                "adapter": "fake",
+                "model": "fake-c",
+                "effort": "low"
+              }
+            ]
+          },
           {
             "ref": "canon-1",
             "text": "SQLite (nominated as: SQLite)",
@@ -162,16 +182,17 @@
                 "adapter": "fake",
                 "model": "fake-a",
                 "effort": "high"
-              },
+              }
+            ]
+          },
+          {
+            "ref": "canon-2",
+            "text": "MySQL (nominated as: MySQL)",
+            "attribution": [
               {
                 "adapter": "fake",
                 "model": "fake-b",
                 "effort": "medium"
-              },
-              {
-                "adapter": "fake",
-                "model": "fake-c",
-                "effort": "low"
               }
             ]
           },

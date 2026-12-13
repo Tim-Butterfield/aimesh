@@ -30,13 +30,15 @@ func (s *Stdin) line(prompt string) string {
 
 func (s *Stdin) Ask(prompt string) string { return s.line(prompt) }
 
+// Choose lists the options numbered from 1 and returns the chosen index, or -1 when the answer is
+// empty or not one of the numbers, so a bare Enter selects nothing.
 func (s *Stdin) Choose(prompt string, options []string) int {
 	for i, o := range options {
 		fmt.Fprintf(s.Out, "  [%d] %s\n", i+1, o)
 	}
 	n, err := strconv.Atoi(s.line(prompt))
 	if err != nil || n < 1 || n > len(options) {
-		return 0
+		return -1
 	}
 	return n - 1
 }

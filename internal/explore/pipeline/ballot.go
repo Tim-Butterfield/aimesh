@@ -12,7 +12,7 @@ package pipeline
 import (
 	"fmt"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/canon"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
@@ -63,8 +63,11 @@ func (r *runner) tallyBallots(confirmed canon.Result, formulationHash string) er
 	}
 	var ballots []govern.Ballot
 	var narrative []govern.Narrative
-	for _, env := range ballotRound.Envelopes() {
+	envs := ballotRound.Envelopes()
+	abstained, unusable := 0, 0
+	for _, env := range envs {
 		if schema.IsAbstention(env.Response) {
+			abstained++
 			emit(r.onEvent, "warn", "ballot_abstain", "explorer "+identityString(env.Identity)+" deliberately abstained from the ballot", map[string]any{
 				"adapter": env.Identity.Adapter, "model": env.Identity.Model,
 			})
@@ -72,6 +75,7 @@ func (r *runner) tallyBallots(confirmed canon.Result, formulationHash string) er
 		}
 		b, perr := r.spec.Ballot.ParseBallot(env, universe)
 		if perr != nil {
+			unusable++
 			emit(r.onEvent, "warn", "ballot_unusable", "no usable ballot from "+identityString(env.Identity)+": "+perr.Error(), map[string]any{
 				"adapter": env.Identity.Adapter, "model": env.Identity.Model, "reason": perr.Error(),
 			})
@@ -89,13 +93,30 @@ func (r *runner) tallyBallots(confirmed canon.Result, formulationHash string) er
 	if berr != nil {
 		return fault.Wrap(fault.Internal, "ballot tally", berr)
 	}
+	// Without a confirmation round, the merges a dual agreement refused still make the option set
+	// conditional, as they do for the corroboration claims.
 	var contested []canon.ContestedMapping
 	if res.Confirmation != nil {
 		contested = res.Confirmation.Contested
+	} else {
+		dual, derr := canon.DualContested(confirmed)
+		if derr != nil {
+			return fault.Wrap(fault.Internal, "ballot tally: dual contested mappings", derr)
+		}
+		contested = dual
 	}
+	// Ballot claims count ballot-round participation, not the blind round's: a seat dropped in round 1 can
+	// still vote, and a seat that votes no usable ballot is not a respondent. A seat with no reply was
+	// dropped; an unusable ballot is counted with them, and an abstention as deliberate.
+	ballotPanel := res.Panel.WithOutcome(govern.Outcome{
+		Dispatched:           res.Panel.Selected,
+		Eligible:             len(ballots),
+		TechnicalAbsence:     max(res.Panel.Selected-len(envs), 0) + unusable,
+		DeliberateAbstention: abstained,
+	})
 	dec, terr := govern.Tally(govern.TallyInput{
 		Frozen: res.Decision.Frozen, Ballots: ballots, Partition: confirmed, Contested: contested,
-		Baseline: baseline, Panel: res.Panel, FormulationHash: formulationHash,
+		Baseline: baseline, Panel: ballotPanel, FormulationHash: formulationHash,
 		BallotRoundID: ballotRound.ID(),
 	})
 	if terr != nil {

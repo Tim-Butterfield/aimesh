@@ -13,6 +13,9 @@ import (
 // there instead.
 const noFollowFlag = 0
 
+// nonBlockFlag: Windows has no FIFO a plain open could block on.
+const nonBlockFlag = 0
+
 // fileAttributeReparsePoint marks junctions, mount points, and other reparse points (not
 // only symlinks) on Windows.
 const fileAttributeReparsePoint = 0x400
@@ -27,6 +30,12 @@ func hasReparseAttr(info os.FileInfo) bool {
 	return d.FileAttributes&fileAttributeReparsePoint != 0
 }
 
-// linkCount reports that the link count is unknown: Win32FileAttributeData does not carry it, so the
-// hardlink rule does not apply on Windows.
-func linkCount(fs.FileInfo) (uint64, bool) { return 0, false }
+// linkCount returns the number of directory entries naming the open file f, read from its handle:
+// the FileInfo from a path carries no link count on Windows.
+func linkCount(f *os.File, _ fs.FileInfo) (uint64, bool) {
+	var d syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &d); err != nil {
+		return 0, false
+	}
+	return uint64(d.NumberOfLinks), true
+}

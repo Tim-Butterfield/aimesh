@@ -222,6 +222,9 @@ const (
 	LabelRanked Label = "ranked"
 	// LabelWithheldTie means candidates are tied across the shortlist boundary, so no winner is picked.
 	LabelWithheldTie Label = "withheld_tie"
+	// LabelWithheldConditionalRanking means a contested mapping elsewhere in the candidate universe makes
+	// the whole ranking conditional, so no placement in it is definitive.
+	LabelWithheldConditionalRanking Label = "withheld_conditional_ranking"
 )
 
 // Definitive reports whether l is a definitive verdict rather than a withheld one.
@@ -282,7 +285,9 @@ func (c Claim) Rendering() string {
 		return base + fmt.Sprintf(" — CONTESTED PARTITION: the count is conditional, range %d..%d (%s); the definitive label is WITHHELD",
 			c.Sensitivity.Low, c.Sensitivity.High, c.Sensitivity.Note)
 	case c.Label == LabelWithheldBelowQuorum:
-		return base + fmt.Sprintf(" — below the frozen quorum of %d respondents; the definitive label is WITHHELD", c.KOfRespondents.M)
+		return base + fmt.Sprintf(" — %d respondent(s), below the frozen quorum (policy %s); the definitive label is WITHHELD", c.KOfRespondents.M, short(c.PolicyHash))
+	case c.Label == LabelWithheldConditionalRanking:
+		return base + " — CONDITIONAL RANKING: a contested mapping in the candidate universe makes the ballot's option set conditional, so this placement is not definitive and the `ranked` label is WITHHELD"
 	case c.Label == LabelWithheldTie:
 		return base + " — TIED at the shortlist boundary under the frozen tie rule; no winner is picked and the definitive `ranked` label is WITHHELD"
 	case c.Label == LabelWithheldDisagreement:
@@ -379,46 +384,26 @@ func Corroboration(in CountInput) (Claim, error) {
 // sensitivity returns the range between the held count and the alternative partition's count, or nil when
 // no contested mapping affects the subject.
 func sensitivity(in CountInput, held int) *Sensitivity {
-	var ids []string
-	alt := held
-	direction := ""
-	var notes []string
+	r := newRange(held)
 	for _, m := range in.Contested {
 		if !m.Affects(in.CanonicalID) {
 			continue
 		}
-		ids = append(ids, m.HeldCanonicalIDs...)
-		direction = string(m.Direction)
 		// A join can only raise the count and a separation can only lower it; take the extreme in that
 		// direction across the alternative entities.
+		alt := held
 		for _, ae := range m.AlternativeEntities {
 			c := countBaselineSources(in.Baseline, ae)
 			switch m.Direction {
 			case canon.DirectionAlternativeJoins:
-				if c > alt {
-					alt = c
-				}
+				alt = max(alt, c)
 			case canon.DirectionAlternativeSeparates:
-				if c < alt {
-					alt = c
-				}
+				alt = min(alt, c)
 			}
 		}
-		notes = append(notes, m.Reason)
+		r.add(m, alt)
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	low, high := held, alt
-	if alt < held {
-		low, high = alt, held
-	}
-	return &Sensitivity{
-		Low: low, High: high, HeldValue: held, AlternativeValue: alt, Direction: direction,
-		ContestedCanonicalIDs: dedupe(ids),
-		Note: "the entity resolution behind this count is contested; computed over both plausible partitions: " +
-			strings.Join(notes, " | "),
-	}
+	return r.sensitivity("the entity resolution behind this count is contested; computed over both plausible partitions: ")
 }
 
 // countBaselineSources counts the distinct explorers behind ae whose contributions are in the blind
@@ -512,10 +497,13 @@ func NewReport(p Panel, l *ClaimLedger, narrative []Narrative) Report {
 // Summary returns a one-line summary of the claim counts by label.
 func (r Report) Summary() string {
 	by := map[Label]int{}
+	withheld := 0
 	for _, c := range r.Claims {
 		by[c.Label]++
+		if !c.Label.Definitive() {
+			withheld++
+		}
 	}
-	withheld := by[LabelWithheldContested] + by[LabelWithheldBelowQuorum] + by[LabelWithheldTie] + by[LabelWithheldDisagreement]
 	return fmt.Sprintf("governance: %d claim(s) over %d panel member(s) (%d respondents) — %d corroborated, %d single-source, %d ranked, %d withheld [rules %s]",
 		len(r.Claims), r.Panel.Selected, r.Panel.Respondents(),
 		by[LabelCorroborated], by[LabelSingleSource], by[LabelRanked], withheld, r.RulesVersion)

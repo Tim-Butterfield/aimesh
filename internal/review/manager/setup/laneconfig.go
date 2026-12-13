@@ -8,7 +8,7 @@ package setup
 import (
 	"strings"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // DiscoveredModelView is one discovered model.
@@ -84,7 +84,7 @@ type SavedModelChoice struct {
 type DiscoveryResult struct {
 	Status string // ok | unavailable | failed
 	Detail string
-	Models []model.DiscoveredModel
+	Models []modelcall.DiscoveredModel
 	Seq    int
 	Stale  bool // a config write happened after this run
 }

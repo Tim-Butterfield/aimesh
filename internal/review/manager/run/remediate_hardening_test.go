@@ -2,18 +2,23 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/review/engine/remediation"
+	"github.com/Tim-Butterfield/aimesh/internal/review/schema"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 // These tests pin the write path's HARDENING invariants.
@@ -34,8 +39,8 @@ type scriptedRemediator struct {
 
 func (s scriptedRemediator) Name() string              { return s.name }
 func (s scriptedRemediator) Available() (bool, string) { return true, "scripted" }
-func (s scriptedRemediator) Invoke(ctx context.Context, c model.Call) (model.Result, error) {
-	return model.Result{Stdout: []byte(s.body), ExitCode: 0}, nil
+func (s scriptedRemediator) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	return modelcall.Result{Stdout: []byte(s.body), ExitCode: 0}, nil
 }
 
 // remediationJSON renders an author_remediator result carrying the given edits.
@@ -70,7 +75,7 @@ func scriptedFixture(t *testing.T, body string) (*Manager, string) {
 		},
 	}
 	m.Cfg = cfg
-	m.Adapters = map[string]model.Adapter{
+	m.Adapters = map[string]modelcall.Adapter{
 		"fake":     fake.New(fake.Valid),
 		"scripted": scriptedRemediator{name: "scripted", body: body},
 	}
@@ -82,6 +87,105 @@ func scriptedRequest(t *testing.T, ws string, mode review.Mode) RemediateRequest
 	req := baseRequest(t, ws, mode)
 	req.Profile = "remediate-scripted"
 	return req
+}
+
+// mismatchRemediator answers like scriptedRemediator, but its proving evidence names another model.
+type mismatchRemediator struct{ scriptedRemediator }
+
+func (s mismatchRemediator) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	return judged(c, modelcall.Result{Stdout: []byte(s.body)}, review.EvidenceEnvelope, "some-other-model-9")
+}
+
+// TestRemediate_RemediatorIdentityMismatchHalts: a remediation call whose evidence proves a different
+// model served it halts the run as a model fault (Class E) and writes nothing live.
+func TestRemediate_RemediatorIdentityMismatchHalts(t *testing.T) {
+	body := remediationJSON(t, review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"})
+	m, ws := scriptedFixture(t, body)
+	m.Adapters["scripted"] = mismatchRemediator{scriptedRemediator{name: "scripted", body: body}}
+	before, _ := os.ReadFile(filepath.Join(ws, "sample.go"))
+	_, err := m.Remediate(context.Background(), scriptedRequest(t, ws, review.ModeApply))
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a remediator identity mismatch must halt as a model fault, got %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(ws, "sample.go")); string(after) != string(before) {
+		t.Fatal("a halted remediation must not write the live workspace")
+	}
+}
+
+// mutatingRemediator answers like scriptedRemediator after writing a file into the copy it was given.
+type mutatingRemediator struct{ scriptedRemediator }
+
+func (s mutatingRemediator) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if err := os.WriteFile(filepath.Join(c.WorkDir, "planted.go"), []byte("package x\n"), 0o644); err != nil {
+		return modelcall.Result{}, err
+	}
+	return s.scriptedRemediator.Invoke(ctx, c)
+}
+
+// TestRemediate_RemediatorMutatingItsCopyHalts: the remediator runs in a read-only copy like every
+// other model call, so changing that copy halts the run (M5) and nothing is written live.
+func TestRemediate_RemediatorMutatingItsCopyHalts(t *testing.T) {
+	body := remediationJSON(t, review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"})
+	m, ws := scriptedFixture(t, body)
+	m.Adapters["scripted"] = mutatingRemediator{scriptedRemediator{name: "scripted", body: body}}
+	before, _ := os.ReadFile(filepath.Join(ws, "sample.go"))
+	_, err := m.Remediate(context.Background(), scriptedRequest(t, ws, review.ModeApply))
+	if fault.CodeOf(err) != fault.Containment || fault.ReasonOf(err) != "containment_mutation_detected" {
+		t.Fatalf("a remediator that mutates its copy must halt as a containment fault, got %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(ws, "sample.go")); string(after) != string(before) {
+		t.Fatal("a halted remediation must not write the live workspace")
+	}
+}
+
+// mutatingMismatchRemediator changes its copy AND answers with proving evidence naming another model.
+type mutatingMismatchRemediator struct{ scriptedRemediator }
+
+func (s mutatingMismatchRemediator) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Result, error) {
+	if err := os.WriteFile(filepath.Join(c.WorkDir, "planted.go"), []byte("package x\n"), 0o644); err != nil {
+		return modelcall.Result{}, err
+	}
+	return judged(c, modelcall.Result{Stdout: []byte(s.body)}, review.EvidenceEnvelope, "some-other-model-9")
+}
+
+// TestRemediate_MismatchOutranksACopyMutation: a remediation call that both changes its copy and is
+// proven to have been served by another model halts Class E, so the substitution is recorded, and the
+// mutation stays on the record.
+func TestRemediate_MismatchOutranksACopyMutation(t *testing.T) {
+	body := remediationJSON(t, review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"})
+	m, ws := scriptedFixture(t, body)
+	m.Adapters["scripted"] = mutatingMismatchRemediator{scriptedRemediator{name: "scripted", body: body}}
+	out, err := m.Remediate(context.Background(), scriptedRequest(t, ws, review.ModeApply))
+	if fault.CodeOf(err) != fault.Model || fault.ReasonOf(err) != "model_identity_mismatch" {
+		t.Fatalf("a proven mismatch must halt Class E even when the copy was also mutated, got %v", err)
+	}
+	if got := mutationDiffs(t, out.RunDir); len(got) != 1 {
+		t.Errorf("mutation diffs = %v, want the one call's", got)
+	}
+	matches, _ := filepath.Glob(filepath.Join(out.RunDir, "calls", "*", "model-verification.json"))
+	if len(matches) == 0 {
+		t.Fatal("the mismatch left no model-verification record")
+	}
+	if b, _ := os.ReadFile(matches[0]); !strings.Contains(string(b), `"mismatch"`) {
+		t.Errorf("model-verification does not record the mismatch: %s", b)
+	}
+}
+
+// TestRemediate_UsesTheSourceRunsOverrides: a report run whose author_remediator was overridden is
+// remediated by that override, not by the profile's default lane.
+// MUTATION: drop AdapterOverride/ModelOverride from Remediate's ResolveRequest.
+func TestRemediate_UsesTheSourceRunsOverrides(t *testing.T) {
+	body := remediationJSON(t, review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"})
+	m, ws := scriptedFixture(t, body)
+	req := baseRequest(t, ws, review.ModeApply) // the profile's author_remediator is the deterministic fake
+	req.AdapterOverride = map[review.Role]string{review.RoleAuthorRemediator: "scripted"}
+	req.ModelOverride = map[review.Role]string{review.RoleAuthorRemediator: "scripted-model"}
+	if _, err := m.Remediate(context.Background(), req); err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	if got := read(t, filepath.Join(ws, "sample.go")); !strings.Contains(got, "return 2") {
+		t.Fatalf("the overriding remediator's fix did not land; the profile default ran instead:\n%s", got)
+	}
 }
 
 // --- W1: an edit may only touch what was reviewed ---
@@ -221,8 +325,13 @@ func TestRemediate_PartiallyFailedFindingLeavesNothing(t *testing.T) {
 	if len(r.Applied) != 0 {
 		t.Fatalf("receipt.applied = %+v, want empty (the finding did not fully apply)", r.Applied)
 	}
-	if len(r.NotApplied) != 1 || r.NotApplied[0].FindingID != "F1" {
-		t.Fatalf("receipt.notApplied = %+v, want the one finding", r.NotApplied)
+	if len(r.NotApplied) != 1 || r.NotApplied[0].FindingID != "F1" || r.NotApplied[0].Reason != reasonEditFailed {
+		t.Fatalf("receipt.notApplied = %+v, want the one finding as %s", r.NotApplied, reasonEditFailed)
+	}
+	// Exactly one hunk failed, and it is the second one: the first anchor was found.
+	events := read(t, filepath.Join(out.RunDir, "logs", "events.jsonl"))
+	if n := strings.Count(events, `"edit not applied"`); n != 1 || !strings.Contains(events, "anchor not found") {
+		t.Fatalf("want exactly one failed hunk, for the missing anchor; events:\n%s", events)
 	}
 	after, _ := os.ReadFile(filepath.Join(ws, "sample.go"))
 	if string(before) != string(after) {
@@ -230,6 +339,25 @@ func TestRemediate_PartiallyFailedFindingLeavesNothing(t *testing.T) {
 	}
 	if len(r.Files) != 0 {
 		t.Fatalf("receipt.files = %v, want empty — nothing was written", r.Files)
+	}
+}
+
+// TestRemediate_MultiHunkFindingAppliesWhole is the positive counterpart: when every anchor
+// resolves, every hunk of the finding reaches the workspace.
+func TestRemediate_MultiHunkFindingAppliesWhole(t *testing.T) {
+	m, ws := scriptedFixture(t, remediationJSON(t,
+		review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"},
+		review.Edit{File: "sample.go", Anchor: "func Sample()", Replacement: "func Sample2()"},
+	))
+	out, err := m.Remediate(context.Background(), scriptedRequest(t, ws, review.ModeApply))
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	if r := readReceipt(t, out.RunDir); len(r.Applied) != 1 || !r.Committed {
+		t.Fatalf("receipt = %+v, want the finding applied and committed", r)
+	}
+	if got := read(t, filepath.Join(ws, "sample.go")); got != "package sample\n\nfunc Sample2() int { return 2 }\n" {
+		t.Fatalf("both hunks must land, got:\n%s", got)
 	}
 }
 
@@ -331,13 +459,22 @@ func TestRemediate_FailedCommitIsReportedAsNotApplied(t *testing.T) {
 	req.OnJournal = func(Journal) { release = blockCommit(t, ws, target) }
 
 	out, err := m.Remediate(context.Background(), req)
+	if release == nil {
+		t.Fatalf("the journal hook never ran, so the commit was never blocked (err=%v)", err)
+	}
+	release()
 	if err == nil {
 		t.Fatal("a commit that could not be performed must halt")
 	}
-	if release != nil {
-		release()
-	}
 	r := readReceipt(t, out.RunDir)
+	// Only a receipt that entered the commit proves this exercised the failed-commit path rather than
+	// an earlier refusal.
+	if !r.CommitAttempted {
+		t.Fatalf("receipt = %+v, want the commit recorded as attempted", r)
+	}
+	if fault.ReasonOf(err) != ReasonApplyCommitFailed {
+		t.Errorf("reasonCode = %q, want %q (err=%v)", fault.ReasonOf(err), ReasonApplyCommitFailed, err)
+	}
 	if r.Committed {
 		t.Fatalf("receipt claims committed for a failed commit: %+v", r)
 	}
@@ -372,7 +509,7 @@ func TestRemediate_UnboundWorkspaceIsRefused(t *testing.T) {
 // the base hashes match (same bytes), and scope.New happily authorizes the substitute as its own
 // root. Only the root's IDENTITY disagrees.
 //
-// A symlinked root is deliberately not the vector used here: meshcore refuses a symlink as a
+// A symlinked root is deliberately not the vector used here: internal/workspace refuses a symlink as a
 // workspace root outright (Copy's reparse rule), so it would prove a rule that already held.
 func TestRemediate_SubstitutedWorkspaceIsRefused(t *testing.T) {
 	m, real := remediateFixture(t, true)
@@ -486,10 +623,14 @@ func TestRemediate_CancellationInsideTheWindowDoesNotReportCancelled(t *testing.
 	m, ws := remediateFixture(t, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	testHookInsideWriteWindow = cancel
+	fired := false
+	testHookInsideWriteWindow = func() { fired = true; cancel() }
 	t.Cleanup(func() { testHookInsideWriteWindow = nil })
 
 	out, err := m.Remediate(ctx, baseRequest(t, ws, review.ModeApply))
+	if !fired || ctx.Err() == nil {
+		t.Fatalf("the cancellation must land inside the write window (hook fired=%v, ctx err=%v)", fired, ctx.Err())
+	}
 	if err != nil {
 		t.Fatalf("a commit that had already been entered must complete: %v", err)
 	}
@@ -520,11 +661,36 @@ func TestRemediate_JournalRecordsReplacementAndIntentDigests(t *testing.T) {
 	if len(got.Hunks) != 1 {
 		t.Fatalf("journal hunks = %+v, want one", got.Hunks)
 	}
-	if !strings.HasPrefix(got.Hunks[0].ReplacementSHA256, "sha256:") {
-		t.Fatalf("hunk replacement digest = %q, want a sha256 — a byte count identifies no replacement", got.Hunks[0].ReplacementSHA256)
+	// The digests are recomputed here from the planned edit itself, so a journal that hashed the
+	// wrong bytes (or a constant) cannot pass by being consistent with itself.
+	findings, _ := acceptedSet()
+	content, rerr := os.ReadFile(filepath.Join(ws, findings[0].File)) // a patch run leaves it as reviewed
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
-	if !strings.HasPrefix(got.IntentSHA256, "sha256:") {
-		t.Fatalf("intent digest = %q, want a sha256", got.IntentSHA256)
+	proposed := remediation.ProposeIn(findings[0], string(content))
+	if len(proposed) != 1 {
+		t.Fatalf("the marker engine proposed %d edits, want one", len(proposed))
+	}
+	sum := sha256.Sum256([]byte(proposed[0].Replacement))
+	want := IntendedHunk{
+		FindingID: "F1", Fingerprint: schema.Fingerprint(findings[0]),
+		File: proposed[0].File, Anchor: proposed[0].Anchor, Occurrence: proposed[0].Occurrence,
+		Bytes: len(proposed[0].Replacement), Origin: "marker",
+		ReplacementSHA256: "sha256:" + hex.EncodeToString(sum[:]),
+	}
+	if got.Hunks[0] != want {
+		t.Fatalf("journal hunk = %+v, want %+v — a byte count identifies no replacement", got.Hunks[0], want)
+	}
+	enc, merr := json.Marshal(want)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	ih := sha256.New()
+	fmt.Fprintf(ih, "%d:", len(enc))
+	ih.Write(enc)
+	if wantIntent := "sha256:" + hex.EncodeToString(ih.Sum(nil)); got.IntentSHA256 != wantIntent {
+		t.Fatalf("intent digest = %q, want %q (the ordered, length-prefixed hunks)", got.IntentSHA256, wantIntent)
 	}
 	// The persisted journal and the receipt agree BY VALUE, not merely by both existing.
 	b, rerr := os.ReadFile(filepath.Join(out.RunDir, "remediation", "journal.json"))
@@ -537,6 +703,13 @@ func TestRemediate_JournalRecordsReplacementAndIntentDigests(t *testing.T) {
 	}
 	if onDisk.IntentSHA256 != got.IntentSHA256 {
 		t.Fatalf("persisted intent digest %q != callback's %q", onDisk.IntentSHA256, got.IntentSHA256)
+	}
+	// The persisted hunks are the intended hunks, and the persisted digest is over them.
+	if len(onDisk.Hunks) != 1 || onDisk.Hunks[0] != want {
+		t.Fatalf("persisted journal hunks = %+v, want [%+v]", onDisk.Hunks, want)
+	}
+	if intentDigest(onDisk.Hunks) != onDisk.IntentSHA256 {
+		t.Fatal("the persisted digest does not match the persisted hunks")
 	}
 	if r := readReceipt(t, out.RunDir); r.IntentSHA256 != got.IntentSHA256 {
 		t.Fatalf("receipt intent digest %q != journal's %q", r.IntentSHA256, got.IntentSHA256)
@@ -551,5 +724,40 @@ func TestRemediate_JournalRecordsReplacementAndIntentDigests(t *testing.T) {
 	// to a byte count alone — are distinguishable by digest.
 	if hunkDigest("aa") == hunkDigest("bb") {
 		t.Fatal("two same-length replacements share a digest")
+	}
+}
+
+// TestRemediate_RemediatorIdentityIsRecordedAndCaveated: the remediator is the one lane whose output
+// is written to the user's files, so its identity is classified and recorded like every other lane's,
+// and an identity short of verified rides the outcome as a caveat when its edits are used.
+func TestRemediate_RemediatorIdentityIsRecordedAndCaveated(t *testing.T) {
+	m, ws := scriptedFixture(t, remediationJSON(t,
+		review.Edit{File: "sample.go", Anchor: "return 1", Replacement: "return 2"},
+	))
+	out, err := m.Remediate(context.Background(), scriptedRequest(t, ws, review.ModeApply))
+	if err != nil {
+		t.Fatalf("remediate: %v", err)
+	}
+	if out.Applied() != 1 {
+		t.Fatalf("applied = %d, want the scripted edit applied", out.Applied())
+	}
+	if len(out.IdentityCaveats) != 1 || out.IdentityCaveats[0].Adapter != "scripted" {
+		t.Fatalf("identity caveats = %+v, want one for the scripted remediator", out.IdentityCaveats)
+	}
+	calls, _ := filepath.Glob(filepath.Join(out.RunDir, "calls", "*remediate-*"))
+	if len(calls) != 1 {
+		t.Fatalf("remediator call directories = %v, want one", calls)
+	}
+	mustExist(t, filepath.Join(calls[0], "model-verification.json"))
+	var cs review.CallStatus
+	b, rerr := os.ReadFile(filepath.Join(calls[0], "call-status.json"))
+	if rerr != nil {
+		t.Fatalf("an answered remediator call must record its call-status: %v", rerr)
+	}
+	if uerr := json.Unmarshal(b, &cs); uerr != nil {
+		t.Fatal(uerr)
+	}
+	if cs.VerificationStatus == "" || cs.VerificationStatus != out.IdentityCaveats[0].Status {
+		t.Errorf("call-status verification %q, caveat %q; want the same classification", cs.VerificationStatus, out.IdentityCaveats[0].Status)
 	}
 }

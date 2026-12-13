@@ -9,7 +9,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/govern"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -48,7 +48,7 @@ func compareResult() pipeline.Result {
 	report := govern.NewReport(pan, ledger, nil)
 	return pipeline.Result{
 		Mode:           mode.Compare,
-		Formulation:    schema.Formulation{Source: schema.FormulationFreeMap},
+		Formulation:    schema.Formulation{Source: schema.FormulationFreeSource},
 		CollatorStatus: schema.IdentityVerified,
 		Envelopes:      []schema.Envelope{{}, {}},
 		Panel:          pan,
@@ -118,7 +118,7 @@ func TestServer_FixedSpaceTaskInputsViaMeta(t *testing.T) {
 
 // TestServer_ForecastTargetViaMeta pins the same for the declared estimation target.
 func TestServer_ForecastTargetViaMeta(t *testing.T) {
-	exp := &fixedSpaceExplorer{result: pipeline.Result{Mode: mode.Forecast, Formulation: schema.Formulation{Source: schema.FormulationFreeMap}}}
+	exp := &fixedSpaceExplorer{result: pipeline.Result{Mode: mode.Forecast, Formulation: schema.Formulation{Source: schema.FormulationFreeSource}}}
 	client, stop := serve(t, exp)
 	defer stop()
 	if _, err := client.Call("initialize", map[string]any{"protocolVersion": 1}); err != nil {

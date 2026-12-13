@@ -1,5 +1,5 @@
 // Package acp serves explorations as an ACP (Agent Client Protocol) agent over stdio JSON-RPC 2.0, using
-// the framing from meshcore/acp. It parses requests and routes them to the pipeline.
+// the framing from internal/acp. It parses requests and routes them to the pipeline.
 //
 // Explorations read nothing from disk, so there is no workspace or write gating. On `session/prompt` the
 // prompt text is the task purpose, and `_meta.exploremesh` carries the required criteria and panel (composed
@@ -22,8 +22,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 
 	"github.com/Tim-Butterfield/aimesh/internal/explore/capture"
 	"github.com/Tim-Butterfield/aimesh/internal/explore/mode"
@@ -49,7 +50,7 @@ const (
 	codeExploreHalt    = -32000 // an exploration halt; data carries exitCode, haltClass and failure
 )
 
-// Limits applied before any model subprocess starts. meshcore/acp separately caps a frame at 16 MiB.
+// Limits applied before any model subprocess starts. internal/acp separately caps a frame at 16 MiB.
 const (
 	// maxRosterExplorers bounds how many explorers one turn may fan out to.
 	maxRosterExplorers = 16
@@ -65,18 +66,22 @@ type Explorer interface {
 	Run(ctx context.Context, plan roster.Plan, raw schema.RawTask, opts pipeline.Options, onEvent func(audit.EventLine)) (pipeline.Result, error)
 }
 
-// pipelineExplorer runs the pipeline over a registry built once at launch.
+// RegistryBuilder resolves the launch adapters into a registry whose adapters enforce callTimeout on every
+// call. modelcall's adapters take the per-call limit when they are built, so each run builds its own.
+type RegistryBuilder func(callTimeout time.Duration) pipeline.Registry
+
+// pipelineExplorer runs the pipeline over a registry built for each run at the run's per-call limit.
 type pipelineExplorer struct {
-	reg pipeline.Registry
+	build RegistryBuilder
 }
 
-// NewPipelineExplorer builds the default Explorer from a resolved registry.
-func NewPipelineExplorer(reg pipeline.Registry) Explorer {
-	return pipelineExplorer{reg: reg}
+// NewPipelineExplorer builds the default Explorer from a registry builder.
+func NewPipelineExplorer(build RegistryBuilder) Explorer {
+	return pipelineExplorer{build: build}
 }
 
 func (p pipelineExplorer) Run(ctx context.Context, plan roster.Plan, raw schema.RawTask, opts pipeline.Options, onEvent func(audit.EventLine)) (pipeline.Result, error) {
-	return pipeline.Run(ctx, p.reg, plan, raw, opts, onEvent)
+	return pipeline.Run(ctx, p.build(opts.EffectiveCallTimeout()), plan, raw, opts, onEvent)
 }
 
 // Server is the explore ACP agent server.
@@ -368,6 +373,9 @@ type exploreMetaIn struct {
 	// VerifyReadiness makes one bounded call per distinct panel identity before the run and halts if any
 	// fails.
 	VerifyReadiness bool `json:"verifyReadiness,omitempty"`
+	// CallTimeoutSeconds is the limit for each single model call; absent, the default. It may not exceed
+	// the turn budget.
+	CallTimeoutSeconds *int `json:"callTimeoutSeconds,omitempty"`
 }
 
 // panelSpec is the `_meta.exploremesh.panel` shape.
@@ -479,7 +487,7 @@ func (s *Server) checkConfigured(field string, slot slotSpec) *rpcError {
 	}
 	if ok, why := s.Adapters.Available(adapter); !ok {
 		return &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf(
-			"invalid params: %s names adapter %q, whose CLI cannot be started right now: %s", field, adapter, why)}
+			"invalid params: %s names adapter %q, whose CLI cannot be started right now: %s", field, adapter, runview.SanitizeDetail(why))}
 	}
 	return nil
 }
@@ -576,21 +584,47 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 		return errResp(req.ID, codeInvalidParams, "invalid params: dryRun cannot be combined with dumpRun — a dry run makes no model calls, so there are no envelopes, raw outputs or prompts to capture; the shape comes back in _meta.exploremesh.shape")
 	}
 
+	// A negative maxParallel is refused rather than clamped, as the CLI and MCP refuse it.
+	if metaIn != nil && metaIn.MaxParallel < 0 {
+		if notif {
+			return nil
+		}
+		return errResp(req.ID, codeInvalidParams, fmt.Sprintf("invalid params: maxParallel must not be negative (got %d) — omit it, or pass 0, to run the whole panel in parallel", metaIn.MaxParallel))
+	}
 	turnTimeout := s.TurnTimeout
 	if turnTimeout <= 0 {
 		turnTimeout = defaultTurnTimeout
 	}
+	// An out-of-range call limit, or one the turn budget would cut off, is refused rather than clamped, as
+	// the CLI and MCP refuse it.
+	var callTimeout time.Duration
+	if metaIn != nil {
+		ct, cerr := calltimeout.CheckSeconds(metaIn.CallTimeoutSeconds, turnTimeout, "callTimeoutSeconds")
+		if cerr != nil {
+			if notif {
+				return nil
+			}
+			return errResp(req.ID, codeInvalidParams, "invalid params: _meta.exploremesh."+cerr.Error())
+		}
+		callTimeout = ct
+	}
+	// A notification gets no response, so nothing could receive the exploration's result: it is not run.
+	if notif {
+		return nil
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, turnTimeout)
 	defer cancel()
 
-	// Progress becomes session/update notifications, stopping once the run context ends.
+	// Progress becomes session/update notifications, stopping once the run context ends. A message can embed
+	// a drop reason or an error, so it is path-redacted like the terminal result.
 	onEvent := func(ev audit.EventLine) {
 		if runCtx.Err() != nil {
 			return
 		}
 		s.notify(f, "session/update", sessionUpdateParams{
 			SessionID: sessionID,
-			Update:    acpProgressUpdate(ev.EventType, ev.Level, ev.Message, ev.Timestamp),
+			Update:    acpProgressUpdate(ev.EventType, ev.Level, runview.RedactPaths(ev.Message), ev.Timestamp),
 		})
 	}
 
@@ -598,10 +632,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 	if metaIn != nil {
 		maxParallel, dry, verify = metaIn.MaxParallel, metaIn.DryRun, metaIn.VerifyReadiness
 	}
-	out, err := s.Explorer.Run(runCtx, pan.plan, raw, pipeline.Options{MaxParallel: maxParallel, DryRun: dry, VerifyReadiness: verify}, onEvent)
-	if notif {
-		return nil
-	}
+	out, err := s.Explorer.Run(runCtx, pan.plan, raw, pipeline.Options{MaxParallel: maxParallel, DryRun: dry, VerifyReadiness: verify, CallTimeout: callTimeout}, onEvent)
 	// Capture is best-effort: a failure is reported in the echo and does not fail the turn.
 	capturedID, captureErr := "", ""
 	if metaIn != nil && metaIn.DumpRun {
@@ -610,6 +641,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 			status, faultMsg = "halted", err.Error()
 		}
 		capturedID, captureErr = dumpRun(pan.plan, raw, out, status, faultMsg)
+		captureErr = runview.SanitizeDetail(captureErr)
 	}
 	echo := func(status string) map[string]any {
 		em := exploreMeta(raw, out, status, pan)
@@ -625,20 +657,29 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, notif 
 		}
 		return em
 	}
-	if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil) {
+	// The session was cancelled when its own context ended, whatever error the interrupted run reports,
+	// except a model fault (a proven identity mismatch or change, or a refused model): the pipeline keeps
+	// that over cancellation, and so does the response.
+	if fault.CodeOf(err) != fault.Model && (errors.Is(err, context.Canceled) || (err != nil && ctx.Err() != nil)) {
 		return okResp(req.ID, promptResponse("cancelled", echo("cancelled")))
 	}
 	if err != nil {
 		// A halt, or a turn timeout not caused by cancellation, is a JSON-RPC error.
 		data := map[string]any{
-			"exitCode":  int(fault.CodeOf(err)),
-			"haltClass": haltClassOf(err),
-			"failure":   failureFromResult(raw, out, err),
+			"exitCode":        int(fault.CodeOf(err)),
+			"haltClass":       haltClassOf(err),
+			"reasonCode":      runview.ReasonCode(err),
+			"failure":         failureFromResult(raw, out, err),
+			"panel":           panelEcho(out, pan),
+			"identityCaveats": runview.CaveatMaps(out),
 		}
 		if capturedID != "" {
 			data["runId"] = capturedID
 		}
-		return errResp(req.ID, codeExploreHalt, "exploration halted: "+err.Error(), data)
+		if degraded := runview.Degraded(out); degraded != nil {
+			data["degraded"] = degraded
+		}
+		return errResp(req.ID, codeExploreHalt, "exploration halted: "+runview.RedactPaths(err.Error()), data)
 	}
 	// A dry run reports `planned`, since nothing was explored.
 	if out.Shape != nil {
@@ -654,6 +695,7 @@ func dumpRun(plan roster.Plan, raw schema.RawTask, out pipeline.Result, status, 
 	if err != nil {
 		return "", err.Error()
 	}
+	defer run.Finish()
 	if derr := capture.Dump(capture.Input{Run: run, Plan: plan, Result: out, Status: status, Fault: faultMsg, Task: raw}); derr != nil {
 		return "", derr.Error()
 	}
@@ -717,22 +759,14 @@ func exploreMeta(raw schema.RawTask, out pipeline.Result, status string, pan pan
 	if out.CollatorCaveat != "" {
 		em["collatorCaveat"] = out.CollatorCaveat
 	}
+	// A fixed-space run whose narrative failed completed with the host-computed result; the reason is
+	// reported as on MCP.
+	if reason := runview.NarrativeUnavailable(out); reason != "" {
+		em["narrativeUnavailable"] = reason
+	}
 	em["artifactSupplied"] = strings.TrimSpace(raw.Artifact) != ""
-	em["panelSource"] = "adhoc"
-	em["explorers"] = slotEcho(pan.plan.Explorers)
-	em["collator"] = map[string]any{"adapter": pan.plan.Collator.Adapter, "model": pan.plan.Collator.Model, "effort": pan.plan.Collator.Effort}
-	// canonicalizerSource is the run's provenance when canonicalization ran, else what the prompt asked for.
-	em["canonicalizers"] = slotEcho(pan.plan.Canonicalizers)
-	if src := out.CanonicalizerProvenance; src != "" {
-		em["canonicalizerSource"] = src
-	} else if len(pan.plan.Canonicalizers) > 0 {
-		em["canonicalizerSource"] = "explicit"
-	} else {
-		em["canonicalizerSource"] = "derived"
-	}
-	if out.CanonicalizerIndependence != "" {
-		em["canonicalizerIndependence"] = out.CanonicalizerIndependence
-	}
+	maps.Copy(em, panelEcho(out, pan))
+	em["identityCaveats"] = runview.CaveatMaps(out)
 	if gov := runview.Governance(out); gov != nil {
 		em["governance"] = gov
 	}
@@ -741,6 +775,38 @@ func exploreMeta(raw schema.RawTask, out pipeline.Result, status string, pan pan
 		em["shape"] = sh
 	}
 	maps.Copy(em, runview.ModeDetail(out))
+	return em
+}
+
+// panelEcho returns the panel as executed: the explorers and collator, the explorers dropped with their
+// reasons, and the canonicalizers with their provenance. canonicalizerSource is the run's provenance when
+// canonicalization ran, else what the prompt asked for; the canonicalizers are the ones that proposed
+// once canonicalization ran, else the requested seats.
+func panelEcho(out pipeline.Result, pan panel) map[string]any {
+	em := map[string]any{
+		"panelSource":      "adhoc",
+		"explorers":        slotEcho(pan.plan.Explorers),
+		"collator":         map[string]any{"adapter": pan.plan.Collator.Adapter, "model": pan.plan.Collator.Model, "effort": pan.plan.Collator.Effort},
+		"droppedExplorers": runview.DroppedSeats(out),
+		"canonicalizers":   slotEcho(pan.plan.Canonicalizers),
+	}
+	if seats := runview.ProposingCanonicalizers(out); seats != nil {
+		em["canonicalizers"] = seats
+	}
+	switch {
+	case out.CanonicalizerProvenance != "":
+		em["canonicalizerSource"] = out.CanonicalizerProvenance
+	case len(pan.plan.Canonicalizers) > 0:
+		em["canonicalizerSource"] = "explicit"
+	default:
+		em["canonicalizerSource"] = "derived"
+	}
+	if out.CanonicalizerIndependence != "" {
+		em["canonicalizerIndependence"] = out.CanonicalizerIndependence
+	}
+	if subs := runview.CanonicalizerSubstitutions(out); subs != nil {
+		em["canonicalizerSubstitutions"] = subs
+	}
 	return em
 }
 
@@ -843,7 +909,7 @@ func (s *Server) handleSessionResume(req rpcRequest) *rpcResponse {
 	}
 	rec, err := s.Sessions.Load(p.SessionID)
 	if err != nil {
-		return errResp(req.ID, codeInvalidParams, "cannot resume session: "+err.Error(),
+		return errResp(req.ID, codeInvalidParams, "cannot resume session: "+runview.SanitizeDetail(err.Error()),
 			map[string]any{"sessionId": p.SessionID})
 	}
 	cwd := rec.CWD

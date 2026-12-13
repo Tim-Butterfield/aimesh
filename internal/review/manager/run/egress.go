@@ -9,18 +9,20 @@ import (
 	"sort"
 
 	"github.com/Tim-Butterfield/aimesh/internal/review"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/httpapi"
+	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
 // unknownDestination labels a destination aimesh does not know; the operator who configured the
 // adapter does.
 const unknownDestination = "not known to aimesh — a user-defined adapter goes wherever you pointed it"
 
-// shapeEgress groups a resolved run's seats and lanes by where their content goes. Host-execution lanes
-// run in process and are skipped.
+// shapeEgress groups a resolved run's seats and lanes by where their content goes. A host lane is
+// skipped only when it is the deterministic fake host, which makes no model call.
 func shapeEgress(seats []review.ShapeSeat, lanes []review.ShapeLane) []review.ShapeEgress {
 	type dest struct {
-		egress shell.Egress
+		egress modelcall.Egress
 		known  bool
 		via    []string
 	}
@@ -32,10 +34,13 @@ func shapeEgress(seats []review.ShapeSeat, lanes []review.ShapeLane) []review.Sh
 			return
 		}
 		eg, known := shell.EgressFor(adapter)
+		if !known {
+			eg, known = httpapi.EgressFor(adapter)
+		}
 		// The `fake` harness is not a shell recipe, but it is an in-process responder that opens no
 		// connection, so it is local rather than unknown.
 		if !known && adapter == "fake" {
-			eg, known = shell.Egress{Local: true, Destination: "this machine"}, true
+			eg, known = modelcall.Egress{Local: true, Destination: "this machine"}, true
 		}
 		key := eg.Destination
 		if !known {
@@ -54,8 +59,11 @@ func shapeEgress(seats []review.ShapeSeat, lanes []review.ShapeLane) []review.Sh
 		add(s.Adapter, s.SeatID)
 	}
 	for _, l := range lanes {
-		if l.Execution == "host" {
-			continue // in-process: nothing leaves
+		// A host lane on the fake adapter adjudicates deterministically and calls nothing. Any other
+		// host lane invokes its adapter for adjudication and remediation, so its content leaves like
+		// any seat's.
+		if l.Execution == "host" && l.Adapter == "fake" {
+			continue
 		}
 		add(l.Adapter, string(l.Role))
 	}

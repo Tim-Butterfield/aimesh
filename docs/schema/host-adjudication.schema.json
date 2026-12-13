@@ -25,6 +25,7 @@
         "validity": { "type": "string", "enum": ["valid", "invalid"] },
         "decisionState": {
           "type": "string",
+          "description": "For a valid finding: `applied` asks the run to fix it (the run, not the host, records the outcome); `reported_valid` reports it without a fix; `upstream_conflict_deferred` and `withheld_class_e` defer or withhold it. `skipped` and `already_addressed` are set by the run itself, so a host naming them is overridden.",
           "enum": ["applied", "invalid", "skipped", "already_addressed", "upstream_conflict_deferred", "withheld_class_e", "reported_valid", "reported_invalid"]
         },
         "severityAdjusted": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },

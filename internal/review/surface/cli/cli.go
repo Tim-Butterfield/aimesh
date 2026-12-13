@@ -11,12 +11,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/calltimeout"
+	"github.com/Tim-Butterfield/aimesh/internal/cliflags"
+	mdoctor "github.com/Tim-Butterfield/aimesh/internal/doctor"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
+	"github.com/Tim-Butterfield/aimesh/internal/pathexpand"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/config"
 	"github.com/Tim-Butterfield/aimesh/internal/review/access/rootfile"
@@ -28,14 +35,9 @@ import (
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/acp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/utility/prompt"
 	"github.com/Tim-Butterfield/aimesh/internal/review/version"
-	"github.com/Tim-Butterfield/aimesh/meshcore/cliflags"
-	"github.com/Tim-Butterfield/aimesh/meshcore/clihint"
-	mdoctor "github.com/Tim-Butterfield/aimesh/meshcore/doctor"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/localstate"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/shell"
-	"github.com/Tim-Butterfield/aimesh/meshcore/pathexpand"
-	"github.com/Tim-Butterfield/aimesh/meshcore/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/scope"
+	"github.com/Tim-Butterfield/aimesh/internal/workspace"
+	"github.com/Tim-Butterfield/modelcall"
 )
 
 const usage = `aimesh review — provider-diverse, governed AI review orchestrator
@@ -48,7 +50,13 @@ Commands:
                      writes nothing; --apply is what writes.
                      flags: --report | --patch | --apply | --mode, --profile,
                      --config, --set, --fail-on-findings, --ci, --json,
-                     --authority, --authority-hash, --authority-manifest
+                     --authority, --authority-hash, --authority-manifest,
+                     --call-timeout <dur> (limit for each single model call,
+                     1s..2h; default: 10m)
+                     remediation team: --set remediation_worker.adapter=<a>
+                     --set remediation_worker.model=<m> has a cheaper model
+                     draft each --patch/--apply fix for the author_remediator
+                     to check (it takes over when the worker cannot)
                      (--json emits the machine-readable run projection on
                      stdout — findings, dispositions, identity caveats, the
                      authority inclusion manifest, and the halt record on a
@@ -95,11 +103,11 @@ Commands:
                        setup --acp remove --name <key>
                      (detect/add LAUNCH the real CLI to confirm its launch
                      args; add/remove honour --scope)
-  init               create a local, VCS-excluded .aimesh/ state directory
-                     (shared adapter locations, run artifacts). Variants:
-                     init (repo if inside one, else folder), repo init
-                     (require a repo), folder init (require a non-repo dir)
-  acp                run as an ACP agent server (JSON-RPC 2.0 over stdio).
+  config clean-model-keys
+                     rename generated model-catalog keys off their adapter-key
+                     prefix and repoint the seats that use them (previews;
+                     --apply writes after a timestamped backup)
+  acp              run as an ACP agent server (JSON-RPC 2.0 over stdio).
                      Reads no aimesh configuration: adapters come from
                      --adapter <name>[=<path>] (repeatable, or AIMESH_ADAPTERS),
                      and each turn composes its panel and declares its absolute
@@ -154,51 +162,10 @@ func Run(args []string, out, errw io.Writer) int {
 		return runACP(args[1:], out, errw)
 	case "mcp":
 		return runMCP(args[1:], out, errw)
-	case "init":
-		return runInit(args[1:], localstate.InitAuto, out, errw)
-	case "repo":
-		if len(args) >= 2 && args[1] == "init" {
-			return runInit(args[2:], localstate.InitRepo, out, errw)
-		}
-		fmt.Fprintln(errw, "aimesh review: usage: aimesh review repo init")
-		return int(fault.Usage)
-	case "folder":
-		if len(args) >= 2 && args[1] == "init" {
-			return runInit(args[2:], localstate.InitFolder, out, errw)
-		}
-		fmt.Fprintln(errw, "aimesh review: usage: aimesh review folder init")
-		return int(fault.Usage)
 	default:
 		fmt.Fprintf(errw, "aimesh review: unknown command %q\n\n%s", args[0], usage)
 		return int(fault.Usage)
 	}
-}
-
-// runInit creates the local, VCS-excluded .aimesh/ state directory for adapter locations and run
-// artifacts. It writes no config; `aimesh review setup --adapter <name> --path` records adapter
-// locations.
-func runInit(args []string, mode localstate.InitMode, out, errw io.Writer) int {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(errw)
-	cliflags.Style(fs, "aimesh review init")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(errw, "aimesh review init:", err)
-		return int(fault.Internal)
-	}
-	res, err := localstate.Init(cwd, mode)
-	if err != nil {
-		fmt.Fprintln(errw, "aimesh review init:", err)
-		return int(fault.Usage)
-	}
-	for _, a := range res.Actions {
-		fmt.Fprintf(out, "  %s\n", a)
-	}
-	fmt.Fprintf(out, "aimesh review: initialized %s\n", res.Home)
-	return int(fault.OK)
 }
 
 func runVersion(args []string, out io.Writer) int {
@@ -234,8 +201,8 @@ func runDoctor(args []string, out, errw io.Writer) int {
 	profile := fs.String("profile", "", "also report this profile's readiness (e.g. fully-local-ollama)")
 	asJSON := fs.Bool("json", false, "emit the machine-readable readiness projection on stdout instead of the human report; exit semantics unchanged")
 	flagArgs, positionals := splitArgs(fs, args)
-	if err := fs.Parse(flagArgs); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, flagArgs, out); stop {
+		return exit
 	}
 	if *interactive && !*fix {
 		fmt.Fprintln(errw, "aimesh review doctor: --interactive applies only with --fix")
@@ -327,8 +294,8 @@ func runSetup(args []string, out, errw io.Writer) int {
 	acpTitle := fs.String("title", "", "with --acp add: the display title (default \"ACP: <binary>\")")
 	var acpArgs acpArgFlags
 	fs.Var(&acpArgs, "acp-arg", "with --acp detect/add: one launch argument to try (repeatable; default --acp)")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, out); stop {
+		return exit
 	}
 	if *interactive && (*adapter != "" || *path != "" || *profile != "") {
 		fmt.Fprintln(errw, "aimesh review setup: --interactive cannot be combined with --adapter/--path/--profile")
@@ -340,15 +307,24 @@ func runSetup(args []string, out, errw io.Writer) int {
 			fmt.Fprintln(errw, "aimesh review setup: --acp cannot be combined with --interactive/--from/--adapter/--profile")
 			return int(fault.Usage)
 		}
+		// Each action refuses the flags it would not read, so none is accepted and then dropped.
 		switch *acpAction {
 		case "detect", "add":
 			if *path == "" {
 				fmt.Fprintf(errw, "aimesh review setup: --acp %s requires --path (the ACP-capable CLI binary to launch)\n", *acpAction)
 				return int(fault.Usage)
 			}
+			if *acpAction == "detect" && (*acpName != "" || *acpTitle != "") {
+				fmt.Fprintln(errw, "aimesh review setup: --acp detect saves nothing, so it takes no --name/--title (use them with --acp add)")
+				return int(fault.Usage)
+			}
 		case "remove":
 			if *acpName == "" {
 				fmt.Fprintln(errw, "aimesh review setup: --acp remove requires --name (the saved instance key; `list` names them)")
+				return int(fault.Usage)
+			}
+			if *path != "" || *acpTitle != "" || len(acpArgs) > 0 {
+				fmt.Fprintln(errw, "aimesh review setup: --acp remove takes only --name (and --scope); --path/--title/--acp-arg do not apply")
 				return int(fault.Usage)
 			}
 		default:
@@ -390,15 +366,34 @@ func runSetup(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "aimesh review setup: --adapter requires --path (e.g. aimesh review setup --adapter "+*adapter+" --path /full/path/to/binary)")
 		return int(fault.Usage)
 	}
+	// Only fully-local-ollama has a seeding route; any other name would fall through to plain setup and
+	// configure nothing for the profile it names.
+	if *profile != "" && *profile != setup.LocalOllamaProfile {
+		fmt.Fprintf(errw, "aimesh review setup: --profile supports only %q; profile %q cannot be configured here%s. Use `aimesh review setup --interactive` to configure an existing profile's lanes\n",
+			setup.LocalOllamaProfile, *profile, config.ProfileNotFoundGuidance(*profile))
+		return int(fault.Usage)
+	}
+	if *profile != "" && *adapter != "" {
+		fmt.Fprintln(errw, "aimesh review setup: --profile cannot be combined with --adapter/--path")
+		return int(fault.Usage)
+	}
 
-	a, err := app.New(app.Options{})
+	// Removing an ACP instance must work even when that entry is the one the load refuses (a name that
+	// clashes with a shipped adapter), so the removal load exempts the named entry.
+	removing := ""
+	if *acpAction == "remove" {
+		removing = *acpName
+	}
+	a, err := app.New(app.Options{ACPRemoval: removing})
 	if err != nil {
 		fmt.Fprintln(errw, "aimesh review setup:", err)
 		return int(fault.CodeOf(err))
 	}
-	// The scope picks the base directory: user is ~/.aimesh/review, project is <repo-root>/.aimesh/review.
+	// The scope picks the base directory: user is ~/.aimesh/review, project is <repo-root>/.aimesh/review
+	// (the current directory outside a repository), resolved as LoadLayered resolves it.
 	// ProjectConfigPath(base) yields <base>/.aimesh/review/config.yaml for both.
-	base, _ := os.Getwd()
+	cwd, _ := os.Getwd()
+	base := config.ProjectBase(cwd)
 	if *scope == "user" {
 		h, herr := config.HomeDir()
 		if herr != nil {
@@ -408,8 +403,9 @@ func runSetup(args []string, out, errw io.Writer) int {
 		base = h
 	}
 	mgr := a.SetupManager(out)
-	// Adapter paths persist to the scope's shared .aimesh/adapters.yaml (user: AIMESH_HOME, project: repo
-	// root). config.yaml still derives from base; the two agree by construction.
+	// Adapter paths persist to the scope's shared .aimesh/adapters.yaml (user: AIMESH_HOME, project: the
+	// repository root, refused outside one). config.yaml derives from base, which is the same root inside
+	// a repository.
 	mgr.WriteScope = *scope
 	// The ACP flow renders its own outcome, so it returns directly.
 	if *acpAction != "" {
@@ -430,7 +426,7 @@ func runSetup(args []string, out, errw io.Writer) int {
 		res, serr = mgr.SetupWizard(base, prompt.NewStdin(os.Stdin, out))
 	case *adapter != "":
 		_, serr = mgr.SetAdapterPath(base, *adapter, *path)
-	case *profile == "fully-local-ollama":
+	case *profile == setup.LocalOllamaProfile:
 		_, serr = mgr.SetupLocalOllama(base, os.Getenv("REVIEWMESH_OLLAMA_MODEL"), nil)
 	default:
 		// Non-interactive setup writes config idempotently and never overwrites an existing file.
@@ -492,7 +488,7 @@ func runSetupACP(mgr *setup.Manager, action, name, title, path string, args []st
 		if res.SuggestedTitle != "" {
 			fmt.Fprintf(out, "  suggested title: %s\n", res.SuggestedTitle)
 		}
-		fmt.Fprintf(out, "  save it: reviewmesh setup --acp add --path %s\n", path)
+		fmt.Fprintf(out, "  save it: aimesh review setup --acp add --path %s\n", path)
 		return int(fault.OK)
 
 	case "add":
@@ -530,6 +526,13 @@ func runSetupACP(mgr *setup.Manager, action, name, title, path string, args []st
 // model-catalog keys off their adapter-key prefix and repoints the seats that use them. It previews
 // by default; --apply writes after taking a timestamped backup.
 func runConfig(args []string, out, errw io.Writer) int {
+	const configUsage = "usage: aimesh review config clean-model-keys [--apply]\n\n" +
+		"  clean-model-keys  rename generated model-catalog keys off their adapter-key prefix and repoint the\n" +
+		"                    seats that use them (preview; --apply to write, after a timestamped backup)"
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "-help" || args[0] == "help") {
+		fmt.Fprintln(out, configUsage)
+		return int(fault.OK)
+	}
 	if len(args) == 0 || args[0] != "clean-model-keys" {
 		fmt.Fprintln(errw, "aimesh review config: known subcommand is `clean-model-keys` (preview; --apply to write)")
 		return int(fault.Usage)
@@ -538,8 +541,8 @@ func runConfig(args []string, out, errw io.Writer) int {
 	fs.SetOutput(errw)
 	cliflags.Style(fs, "aimesh review config clean-model-keys")
 	apply := fs.Bool("apply", false, "apply the rename plan (default: preview only). A timestamped backup is taken first.")
-	if err := fs.Parse(args[1:]); err != nil {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args[1:], out); stop {
+		return exit
 	}
 	a, err := app.New(app.Options{})
 	if err != nil {
@@ -583,30 +586,32 @@ func runReview(args []string, out, errw io.Writer) int {
 	cliflags.Style(fs, "aimesh review run <path>")
 	report := fs.Bool("report", false, "report mode: findings only, nothing is written. THIS IS THE DEFAULT — a run that names no mode reports.")
 	patch := fs.Bool("patch", false, "patch mode: emit a diff of the accepted findings and write nothing to your tree")
-	apply := fs.Bool("apply", false, "apply mode: WRITE the accepted findings into your working tree. Never the default — a run only writes when you say this. `<run>/patches/changes.patch` is a complete reverse-appliable delta of what was written, so `git apply -R` undoes exactly this run's edits.")
+	apply := fs.Bool("apply", false, "apply mode: WRITE the accepted findings into your working tree. Never the default — a run only writes when you say this. Each write window records its own reverse-appliable patch (`<run>/patches/changes.patch` for the first, `<run>/patches/cycle-<n>/changes.patch` for each later one), so reversing every window's patch with `git apply -R`, latest first, undoes exactly this run's edits.")
 	mode := fs.String("mode", "", "report|patch|apply (default report)")
 	profile := fs.String("profile", "", "runtime profile")
-	cfgPath := fs.String("config", "", "explicit config file (JSON)")
+	cfgPath := fs.String("config", "", "explicit config file (YAML for .yaml/.yml, JSON otherwise)")
 	failOn := fs.Bool("fail-on-findings", false, "exit 1 if the review ends with findings (CI gating)")
-	ci := fs.Bool("ci", false, "non-interactive CI mode: ci surface (report), gate exit 1 on findings, no prompts/writes")
+	ci := fs.Bool("ci", false, "non-interactive CI mode: report only, exit 1 on findings, no prompts or writes. Combining it with --patch or --apply is a usage error")
 	maxParallel := fs.Int("max-parallel", 0, "how many reviewer seats may invoke their model CLI at once (default: the whole panel in parallel). Lower it when this machine cannot host that many provider CLIs at once — each is a real subprocess, and a local model also loads weights — or to stay under a provider rate limit. It bounds PARALLELISM only: every seat still reviews, so only the wall clock changes")
+	callTimeout := fs.Duration("call-timeout", calltimeout.Default, fmt.Sprintf("the time limit for EACH single model call, as a Go duration such as 30m or 1h (whole seconds, from 1s to %s). A reviewer seat whose call runs past it is lost to the panel, and any other lane's halts the run; either way the message names this limit. Raise it for a slow model at high effort", calltimeout.Max))
 	verifyReadiness := fs.Bool("verify-readiness", false, "before dispatching anything, ask EVERY configured agent whether it can do real work: one bounded, one-token invocation per distinct adapter/model in a throwaway directory, all at once. It catches what `--version` cannot — a CLI that is installed but not logged in, blocked on folder trust, or handed a model the account cannot use — so a panel does not pay for its first seat's whole prompt and then halt on its second. It SPENDS one call per agent, which is why it is opt-in; `--dry-run` prices those calls and performs none of them. It cannot preflight quota: a window can empty between the probe and the call")
-	dryRun := fs.Bool("dry-run", false, "resolve everything, spend nothing: print the panel this run would convene, the lanes it would call, and the model-call range it is bounded by, then stop before the first model call. Every configuration error a real run would hit — an unresolvable seat, a duplicate panel identity, a missing binary, an oversized authority document — is reported here for free. Combine with the mode you mean (`--apply --dry-run` prices an apply run); the dry run itself never writes")
+	dryRun := fs.Bool("dry-run", false, "resolve everything, spend nothing: print the panel this run would convene, the lanes it would call, and the model-call range it is bounded by, then stop before the first model call. Every configuration error a real run would hit — an unresolvable seat, a duplicate panel identity, a missing binary, more authority documents than the limit — is reported here for free. Combine with the mode you mean (`--apply --dry-run` prices an apply run); the dry run itself never writes")
 	includeHostReview := fs.Bool("include-host-review", false, "report-only: add a host self-review pass (author_self_review findings); invalid with patch/apply")
 	var verifyCmds setFlags
-	fs.Var(&verifyCmds, "verify-cmd", "your project's own build/test `command`, run on the CONTAINMENT COPY and RECORDED (repeatable, max "+strconv.Itoa(runmgr.MaxVerifyCommands)+"). Nothing model-authored is ever executed: these are commands you already run, in a copy of your own tree. On patch/apply they run TWICE — before any edit and after every edit — and the result is a `delta`. The delta is the signal, never absolute green: a repository with a red suite is an ordinary one, and what matters is whether your commands answered differently afterwards. IT GATES NOTHING — a failure does not invalidate a finding, does not stop the commit and does not change the exit code (the second pass runs after the commit, so it structurally cannot).")
+	fs.Var(&verifyCmds, "verify-cmd", "your project's own build/test `command`, run on the CONTAINMENT COPY and RECORDED (repeatable, max "+strconv.Itoa(runmgr.MaxVerifyCommands)+"). These are commands you already run, in a copy of your own tree — but the second pass runs them on the EDITED copy, so they can execute model-authored code there (a remediated test, for example). On patch/apply they run TWICE — before any edit and after every edit — and the result is a `delta`. The delta is the signal, never absolute green: a repository with a red suite is an ordinary one, and what matters is whether your commands answered differently afterwards. IT GATES NOTHING — a failure does not invalidate a finding, does not stop the commit and does not change the exit code (the second pass runs after the commit, so it structurally cannot).")
 	verifyTimeout := fs.Duration("verify-timeout", runmgr.DefaultVerifyTimeout, "per-command wall-clock budget for --verify-cmd. A command that hits it is recorded as timed out, which makes the two passes NOT COMPARABLE rather than red — a wall clock is not a defect in your code.")
 	// Scope: the two baselines that work in any directory come first, since not all usage is in a repo.
 	var scopePaths setFlags
 	fs.Var(&scopePaths, "path", "review only this workspace-relative `path` or glob (repeatable). A directory selects everything under it. Works in any directory. A selector matching NO file is refused rather than falling back to the whole tree — that fallback would review everything at full cost while you believed you had narrowed it.")
 	changedSince := fs.String("changed-since", "", "review only files modified within this `window` — a duration (\"2h\", \"90m\") or an RFC3339 timestamp. Works in ANY directory, including one under no version control, which is what makes \"what did I just change\" answerable outside a repository. Coarser than a diff (a touched-but-unchanged file is selected) and coarse in the safe direction.")
-	vcsRef := fs.String("changed-vs", "", "review only files changed against a version-control `baseline`: diff (working tree vs HEAD), staged, or any ref/commit. REQUIRES a repository — in a plain directory this is refused rather than ignored, and the refusal points you at --path and --changed-since, which work everywhere.")
-	allowProtectedRun := fs.Bool("allow-protected-paths", false, "review and write inside a tree that is, or sits under, a protected configuration path — .git, .claude, .cursor, .codex, .gemini, .vscode, .idea, .windsurf. Refused by default because .git/hooks/** and .vscode/mcp.json execute code on the next command, so an edit there escapes the review that proposed it. Pass this when the tree IS the thing you want reviewed (your own hooks, your own agent config). It does NOT unlock secrets: .env*, .ssh, .aws, .netrc and key material stay refused for reading as well as writing, because a read puts them in a prompt and a prompt reaches a vendor. `.aimesh` is NOT on this list — its run artifacts are readable without any flag.")
+	vcsRef := fs.String("changed-vs", "", "review only files changed against a version-control `baseline`: diff (working tree vs HEAD, plus untracked files git does not ignore), staged (the index vs HEAD), or any ref/commit (plus untracked files). REQUIRES a repository — in a plain directory this is refused rather than ignored, and the refusal points you at --path and --changed-since, which work everywhere.")
+	var waiverPaths setFlags
+	fs.Var(&waiverPaths, waiverFlagName, waiverHelp("this run", "It must lie inside the reviewed workspace; to review a tree that sits inside protected configuration, name the workspace itself."))
 	verifyBaseline := fs.Bool("verify-baseline", false, "run --verify-cmd on a report run too. Off by default: a report writes nothing, so there is no 'after' and you pay the full cost of your suite for a single baseline fact. On patch/apply the commands run without this flag, because there a comparison exists.")
 	asJSON := fs.Bool("json", false, "emit the machine-readable run projection on stdout (findings + dispositions + identity caveats + halt record); progress/hints go to stderr; exit codes are unchanged")
 	debug := fs.Bool("debug", false, "print a per-adapter-call diagnostic (resolved argv, exit code, identity, captured stderr/stdout) to stderr — for troubleshooting an adapter/provider")
 	var sets setFlags
-	fs.Var(&sets, "set", "per-lane override: role.adapter=NAME or role.model=NAME (repeatable)")
+	fs.Var(&sets, "set", "per-lane override: role.adapter=NAME or role.model=NAME (repeatable). Roles: author_remediator, reviewer, cross_check, verifier, remediation_worker. remediation_worker.adapter and remediation_worker.model TOGETHER name a remediation worker even when the profile has none: on --patch/--apply a cheaper model drafts each fix and the author_remediator checks it, doing the fix itself when the worker cannot. It must differ from the author_remediator; a report run skips it. workspace.include=PATH and workspace.exclude=PATH (repeatable, one workspace-relative path each) replace the configured `workspace` lists for this run: include re-includes a path excluded only by a generic build or dependency directory name (tmp, node_modules, vendor, dist, build, coverage, .cache), exclude excludes more; an empty value (workspace.include=) clears the list")
 	var reviewerSpecs setFlags
 	fs.Var(&reviewerSpecs, "reviewer", "ad-hoc BLIND REVIEWER PANEL seat as adapter=<name>,model=<m>[,effort=<e>] (repeatable, order preserved; 1.."+fmt.Sprint(review.MaxReviewerSeats)+" seats). Every seat reviews blind and in parallel; agreement counts are computed by the host. Mutually exclusive with --profile: a panel is composed OR selected, never half of each. The ADAPTER must be one your configuration defines; the MODEL may be a modelCatalog key (`list` shows them) or any string your adapter accepts, which is passed through verbatim and reported as such.")
 	var selectFPs setFlags
@@ -619,7 +624,17 @@ func runReview(args []string, out, errw io.Writer) int {
 	authManifest := fs.String("authority-manifest", "", "read the full authority declaration from a JSON file (array of {name,path|content,mediaType,expectedHash,completeness,ranges}) — the way to declare byte ranges, media types, or inline content. Cannot be combined with --authority/--authority-hash.")
 	// Accept flags before or after the positional path.
 	flagArgs, positionals := splitArgs(fs, args)
-	if err := fs.Parse(flagArgs); err != nil {
+	if exit, stop := cliflags.Parse(fs, flagArgs, out); stop {
+		return exit
+	}
+	// An out-of-range call limit is refused rather than clamped, before anything runs.
+	if err := calltimeout.Check(*callTimeout); err != nil {
+		fmt.Fprintf(errw, "aimesh review: --call-timeout %v (omit it for the default of %s)\n", err, calltimeout.Default)
+		return int(fault.Usage)
+	}
+	// A negative bound bounds nothing; it is refused rather than read as the whole panel, as on MCP and ACP.
+	if *maxParallel < 0 {
+		fmt.Fprintf(errw, "aimesh review: --max-parallel must not be negative (got %d) — omit it, or pass 0, to run the whole panel in parallel\n", *maxParallel)
 		return int(fault.Usage)
 	}
 	path := ""
@@ -630,17 +645,35 @@ func runReview(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "aimesh review: a <path> is required")
 		return int(fault.Usage)
 	}
+	// One run reviews one workspace. Extra operands are refused rather than dropped, so a findings gate
+	// cannot pass after reviewing only the first of several paths.
+	if len(positionals) > 1 {
+		fmt.Fprintf(errw, "aimesh review: exactly one <path> is accepted, got %d (%s); to narrow one workspace use --path\n",
+			len(positionals), strings.Join(positionals, ", "))
+		return int(fault.Usage)
+	}
 	m, err := resolveMode(*mode, *report, *patch, *apply)
 	if err != nil {
 		fmt.Fprintln(errw, "aimesh review:", err)
 		return int(fault.Usage)
 	}
-	// --include-host-review is report-only. Reject it whenever patch or apply is explicitly requested,
-	// including with --ci. Without an explicit mode the manager checks the effective mode before any
-	// model call.
+	// --include-host-review is report-only. Reject it whenever patch or apply is explicitly requested.
+	// Without an explicit mode the manager checks the effective mode before any model call.
 	if *includeHostReview && (m == review.ModePatch || m == review.ModeApply) {
-		fmt.Fprintln(errw, "aimesh review: --include-host-review is only valid in report mode")
+		fmt.Fprintf(errw, "aimesh review: --include-host-review is only valid in report mode (%s)\n", runmgr.ReasonHostSelfReviewModeInvalid)
 		return int(fault.Usage)
+	}
+	// CI is report-only and gated. A write mode named with --ci is refused rather than lowered, so a job
+	// that asked to write cannot pass having written nothing.
+	surface := "cli"
+	if *ci {
+		if m == review.ModePatch || m == review.ModeApply {
+			fmt.Fprintf(errw, "aimesh review: --ci is report-only and cannot be combined with %s mode — drop --ci to %s from a terminal, or drop the write mode to gate on findings in CI\n", m, m)
+			return int(fault.Usage)
+		}
+		surface = "ci"
+		m = review.ModeReport
+		*failOn = true
 	}
 	// A dry run reviews nothing, so a findings gate over it always passes; refuse it so `--ci --dry-run`
 	// cannot produce a green job that ran no review. --ci implies --fail-on-findings.
@@ -666,7 +699,12 @@ func runReview(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "aimesh review:", serr)
 		return int(fault.Usage)
 	}
-	adapterOv, modelOv, perr := parseSets(sets)
+	roleSets, workspaceOv, wserr := splitWorkspaceSets(sets)
+	if wserr != nil {
+		fmt.Fprintln(errw, "aimesh review: --set "+wserr.Error()+diagSuffix(wserr))
+		return int(fault.Usage)
+	}
+	adapterOv, modelOv, perr := parseSets(roleSets)
 	if perr != nil {
 		fmt.Fprintln(errw, "aimesh review:", perr)
 		return int(fault.Usage)
@@ -692,24 +730,31 @@ func runReview(args []string, out, errw io.Writer) int {
 	// media types and inline content. They are mutually exclusive.
 	authDocs, aerr := parseAuthority(authPaths, authHashes, *authManifest)
 	if aerr != nil {
+		// A classified fault (a scope denial is M6) keeps its own exit code; a malformed declaration is a
+		// usage error.
+		var f *fault.Fault
+		if errors.As(aerr, &f) {
+			fmt.Fprintln(errw, "aimesh review: "+aerr.Error()+diagSuffix(aerr))
+			return int(fault.CodeOf(aerr))
+		}
 		fmt.Fprintln(errw, "aimesh review:", aerr)
 		return int(fault.Usage)
-	}
-
-	surface := "cli"
-	if *ci {
-		// CI is report-only and gated regardless of flags or config.
-		surface = "ci"
-		m = review.ModeReport
-		*failOn = true
 	}
 
 	// The human-given path is the consent boundary for this run. Validate it with the resolver the
 	// manager uses, so a bad path is refused immediately with a machine code.
 	if code, cerr := checkWorkspacePath(path); cerr != nil {
-		fmt.Fprintln(errw, "aimesh review: "+cerr.Error())
+		fmt.Fprintln(errw, "aimesh review: "+cerr.Error()+diagSuffix(cerr))
 		return code
 	}
+	// Each waiver is judged against the workspace this run declares, so one outside it is refused
+	// rather than ignored.
+	waivers, werr := runmgr.ValidateWaivers(waiverPaths, []string{path})
+	if werr != nil {
+		fmt.Fprintln(errw, "aimesh review: "+werr.Error())
+		return int(fault.CodeOf(werr))
+	}
+	announceWaivers(errw, "aimesh review", waivers)
 	// Structural authority checks run before any config load or spend; the manager re-checks on the
 	// effective mode.
 	if verr := authority.Validate(authDocs, m); verr != nil {
@@ -722,26 +767,32 @@ func runReview(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "aimesh review:", err)
 		return int(fault.CodeOf(err))
 	}
-	ctx := context.Background()
+	// An interrupt cancels the run: the model CLIs run in their own process groups, so the terminal's
+	// Ctrl-C reaches them only through this context.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	if *debug {
-		ctx = shell.WithDebug(ctx, errw)
+		ctx = modelcall.WithDebug(ctx, errw)
 	}
 	outcome, runErr := a.Manager().RunContext(ctx, runmgr.Request{
 		Workspace: path, Mode: m, Surface: surface, Profile: *profile,
 		AdapterOverride: adapterOv, ModelOverride: modelOv,
 		ReviewerPanel:     reviewerPanel,
 		IncludeHostReview: *includeHostReview,
-		Authority:         authDocs,
-		VerifyCommands:    verifyCommands,
-		VerifyTimeout:     *verifyTimeout,
-		VerifyBaseline:    *verifyBaseline,
+		// --set workspace.* replaces the configured workspace lists for this run.
+		WorkspaceOverrides: workspaceOv,
+		Authority:          authDocs,
+		VerifyCommands:     verifyCommands,
+		VerifyTimeout:      *verifyTimeout,
+		VerifyBaseline:     *verifyBaseline,
 		// Operator waivers: the person typing the command consents for this run. On acp and mcp they are
 		// launch flags, never request fields.
-		AllowProtectedPaths: *allowProtectedRun,
+		ProtectedWaivers: waivers,
 		Scope: runmgr.Scope{
 			Paths: scopePaths, ChangedSince: strings.TrimSpace(*changedSince), VCSRef: strings.TrimSpace(*vcsRef),
 		},
 		MaxParallel:     *maxParallel,
+		CallTimeout:     *callTimeout,
 		DryRun:          *dryRun,
 		VerifyReadiness: *verifyReadiness,
 		// The selection passes unexamined to the governed write path, so --select means what select means
@@ -795,6 +846,7 @@ func runReview(args []string, out, errw io.Writer) int {
 		if p, ok := outcome.PartialPanel.(*runmgr.PartialPanel); ok {
 			printPartialPanel(errw, p)
 		}
+		printSeatIdentity(errw, outcome.Panel)
 		printIdentityCaveats(errw, outcome.IdentityCaveats)
 		printWithheld(errw, outcome.Withheld)
 		printGrounding(errw, outcome.Grounding)
@@ -809,9 +861,13 @@ func runReview(args []string, out, errw io.Writer) int {
 		return gatingCode(*failOn, len(outcome.Findings))
 	}
 	fmt.Fprintf(out, "review complete: mode=%s, findings=%d, status=%s\n", outcome.Mode, len(outcome.Findings), outcome.Status)
+	if s, ok := outcome.Scope.(*runmgr.ScopeSummary); ok {
+		printScope(out, s)
+	}
 	if p, ok := outcome.PartialPanel.(*runmgr.PartialPanel); ok {
 		printPartialPanel(out, p)
 	}
+	printSeatIdentity(out, outcome.Panel)
 	printIdentityCaveats(out, outcome.IdentityCaveats)
 	printWithheld(out, outcome.Withheld)
 	printGrounding(out, outcome.Grounding)
@@ -836,7 +892,12 @@ func parseSelection(specs setFlags, m review.Mode) ([]string, error) {
 		return nil, nil
 	}
 	if m != review.ModePatch && m != review.ModeApply {
-		return nil, fmt.Errorf("--select narrows what is WRITTEN, and %s mode writes nothing — use it with --patch or --apply, or drop it", m)
+		// A run that names no mode reports.
+		shown := m
+		if shown == "" {
+			shown = review.ModeReport
+		}
+		return nil, fmt.Errorf("--select narrows what is WRITTEN, and %s mode writes nothing — use it with --patch or --apply, or drop it", shown)
 	}
 	out := make([]string, 0, len(specs))
 	for _, s := range specs {
@@ -897,13 +958,18 @@ func printRefusals(w io.Writer, refusals []review.ApplyRefusal) {
 
 // checkWorkspacePath validates the human-given path against the confinement rules the run enforces,
 // with the path itself as the allowed root. It reports an unresolvable or read-denied path clearly
-// before the run starts.
+// before the run starts. A denylist refusal is a containment halt (M6, exit 6), as the governed run
+// would classify it.
 func checkWorkspacePath(path string) (int, error) {
 	res, err := scope.New(path)
 	if err != nil {
 		return int(fault.Usage), fmt.Errorf("workspace path %q cannot be resolved: %w", path, err)
 	}
 	if _, err := res.ResolveRead(path); err != nil {
+		if scope.ReasonOf(err) == scope.ReasonReadDenied {
+			return int(fault.Containment), fault.Wrap(fault.Containment, "refused by workspace scope policy", err).
+				WithHalt(runmgr.ScopeHaltClass).WithReason(string(scope.ReasonReadDenied))
+		}
 		return int(fault.Config), err
 	}
 	return int(fault.OK), nil
@@ -949,9 +1015,9 @@ func printShape(out io.Writer, s review.RunShape) {
 			lw = max(lw, len(l.Role))
 		}
 		for _, l := range s.Lanes {
-			// Host execution is in-process and costs nothing.
+			// Only the fake host adjudicates in process; a host lane on any other adapter calls it.
 			cost := ""
-			if l.Execution == "host" {
+			if l.Execution == "host" && l.Adapter == "fake" {
 				cost = "  (in-process, no model call)"
 			}
 			fmt.Fprintf(out, "    %-*s  %s / %s%s%s\n", lw, l.Role, l.Adapter, l.Model, effortSuffix(l.Effort), cost)
@@ -961,6 +1027,7 @@ func printShape(out io.Writer, s review.RunShape) {
 		fmt.Fprintln(out, "  adjudication is deterministic (no author_remediator model) — it costs nothing")
 	}
 
+	fmt.Fprintf(out, "  per-call limit: %s (--call-timeout)\n", time.Duration(s.CallTimeoutSeconds)*time.Second)
 	fmt.Fprintf(out, "  outer cycles: up to %d\n", s.OuterCycles)
 	fmt.Fprintf(out, "  panel rounds: %d, shared across the panel (not per seat)\n\n", s.PanelRounds)
 
@@ -974,6 +1041,11 @@ func printShape(out io.Writer, s review.RunShape) {
 	fmt.Fprintln(out, "    The floor is a run that converges on its first cycle with nothing contested;")
 	fmt.Fprintln(out, "    the ceiling is every configured cap multiplied out. Neither counts a retry")
 	fmt.Fprintln(out, "    after a schema-invalid response.")
+	if s.Writes {
+		fmt.Fprintln(out, "    Neither counts remediation, which depends on how many findings are")
+		fmt.Fprintln(out, "    accepted: one call per accepted finding, more with a remediation team")
+		fmt.Fprintln(out, "    (worker drafts, lead checks, a takeover).")
+	}
 	if s.Writes {
 		fmt.Fprintf(out, "\n  %s mode writes. This dry run did not.\n", s.Mode)
 	}
@@ -1039,33 +1111,25 @@ func effortSuffix(effort string) string {
 }
 
 // printFailureHint renders a next step when a seat failure carries a classified CLI signal
-// (folder trust, login, model, update, timeout). It uses the signal the manager recorded, so the
-// hint matches halt-record.json, and classifies the captured output only for failures the manager
-// did not produce.
+// (folder trust, login, model, update, timeout). It uses the signal the adapter classified and the
+// manager recorded, so the hint matches halt-record.json.
 func printFailureHint(errw io.Writer, f *review.LaneFailure) {
 	if f == nil {
 		return
 	}
-	sig := clihint.Signal(f.Signal)
-	if sig == "" {
-		// No prompt: a LaneFailure carries the captured output but not the text sent. The manager sets
-		// Signal for every failure it produces, so this fallback is rare.
-		sig = clihint.ForFailure(clihint.Failure{
-			Stderr: f.StderrExcerpt, Stdout: f.StdoutExcerpt, ExitCode: f.ExitCode, Adapter: f.Adapter,
-		})
-	}
+	sig := modelcall.Signal(f.Signal)
 	var hint string
 	switch sig {
-	case clihint.FolderTrust:
+	case modelcall.SignalFolderTrust:
 		hint = "the adapter blocked on a folder-trust prompt — complete its own folder-trust setup once (in its CLI), then re-run."
-	case clihint.LoginRequired:
+	case modelcall.SignalLoginRequired:
 		hint = "the adapter is not authenticated — run its login in its own CLI, then re-run."
-	case clihint.ModelInvalid:
+	case modelcall.SignalModelInvalid:
 		hint = "the requested model is unavailable for this adapter/account — set a valid model in the profile, then re-run."
-	case clihint.UpdatePrompt:
+	case modelcall.SignalUpdatePrompt:
 		hint = "the adapter is waiting on an update — update its CLI, then re-run."
-	case clihint.Timeout:
-		hint = "the adapter timed out with no output — it may be waiting on login or a folder-trust prompt; run it directly once to finish setup, then re-run."
+	case modelcall.SignalTimeout:
+		hint = timeoutHint
 	}
 	if hint != "" {
 		fmt.Fprintln(errw, "  next step: "+hint)
@@ -1074,25 +1138,30 @@ func printFailureHint(errw io.Writer, f *review.LaneFailure) {
 
 // hintFor maps a classified signal to its remediation sentence, shared by the run-level hint and the
 // per-seat list so both give the same advice.
-func hintFor(sig clihint.Signal) string {
+func hintFor(sig modelcall.Signal) string {
 	switch sig {
-	case clihint.QuotaExhausted:
+	case modelcall.SignalQuotaExhausted:
 		// A rate limit needs waiting, not fixing. No duration is named: only the provider's message, shown as
 		// the seat's detail, knows the window.
 		return "the provider refused on a rate/usage limit — nothing here is misconfigured; wait for the window it names, then re-run."
-	case clihint.FolderTrust:
+	case modelcall.SignalFolderTrust:
 		return "complete its own folder-trust setup once (in its CLI), then re-run."
-	case clihint.LoginRequired:
+	case modelcall.SignalLoginRequired:
 		return "not authenticated — run its login in its own CLI, then re-run."
-	case clihint.ModelInvalid:
+	case modelcall.SignalModelInvalid:
 		return "the requested model is unavailable for this adapter/account — set a valid model, then re-run."
-	case clihint.UpdatePrompt:
+	case modelcall.SignalUpdatePrompt:
 		return "waiting on an update — update its CLI, then re-run."
-	case clihint.Timeout:
-		return "timed out with no output — run it directly once to finish setup, then re-run."
+	case modelcall.SignalTimeout:
+		return timeoutHint
 	}
 	return ""
 }
+
+// timeoutHint is the next step for a timed-out call. A call that ran out the per-call limit carries the
+// limit and the seat's effort in its own message; one that ended sooner, with no output, is usually an
+// adapter blocked on setup.
+const timeoutHint = "the call timed out. When the message above names the per-call limit, a slow model at a high effort needed longer: raise it with --call-timeout (for example --call-timeout 30m) or lower the effort. Otherwise the adapter may be waiting on login or a folder-trust prompt; run it directly once to finish setup, then re-run."
 
 // printSeatFailures lists every failed seat with its own cause and next step. Seats run concurrently,
 // so a halted run has usually paid for every failure, while the run-level hint names only the first.
@@ -1110,9 +1179,32 @@ func printSeatFailures(errw io.Writer, panel []review.SeatStatus) {
 	fmt.Fprintf(errw, "%d of %d reviewer seat(s) failed, for different reasons — every one is listed so a single pass fixes them all:\n", len(failed), len(panel))
 	for _, s := range failed {
 		fmt.Fprintf(errw, "  - %s (%s / %s): %s\n", s.SeatID, s.Adapter, s.Model, s.Detail)
-		if h := hintFor(clihint.Signal(s.Signal)); h != "" {
+		if h := hintFor(modelcall.Signal(s.Signal)); h != "" {
 			fmt.Fprintf(errw, "      next step: %s\n", h)
 		}
+	}
+}
+
+// printSeatIdentity prints each seat's identity status as modelcall judged it (the weakest among the
+// seat's calls in the latest cycle), so a `verified` seat reads differently from a `reported` one. Seats
+// that recorded no status (not started) are skipped.
+func printSeatIdentity(out io.Writer, panel []review.SeatStatus) {
+	var rows []review.SeatStatus
+	for _, s := range panel {
+		if s.IdentityTier != "" {
+			rows = append(rows, s)
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	fmt.Fprintln(out, "model identity (per seat):")
+	for _, s := range rows {
+		model := s.Model
+		if s.Effort != "" {
+			model += " effort=" + s.Effort
+		}
+		fmt.Fprintf(out, "  %-14s %s/%s — %s\n", s.SeatID, s.Adapter, model, s.IdentityTier)
 	}
 }
 
@@ -1126,8 +1218,17 @@ func printIdentityCaveats(out io.Writer, caveats []review.IdentityCaveat) {
 	fmt.Fprintf(out, "identity caveats (%d): exact model not fully verified — the run still passed\n", len(caveats))
 	for _, c := range caveats {
 		state := "not verified"
-		if c.Status == review.VerifSelfReported {
+		switch c.Status {
+		case review.VerifSelfReported:
 			state = "weak · self-reported"
+		case review.VerifAccepted:
+			state = "accepted · the adapter took the model name but reports nothing about what served it"
+		case review.VerifReported:
+			state = "reported · the executor's report does not prove what served it"
+		case review.VerifObserved:
+			state = "observed · a selector with nothing to check the served model against"
+		case review.VerifAmbiguous:
+			state = "ambiguous · several models produced output for this call"
 		}
 		reported := "not reported"
 		if c.ReportedModel != "" {
@@ -1197,9 +1298,13 @@ func printPartialPanel(out io.Writer, p *runmgr.PartialPanel) {
 	if p == nil {
 		return
 	}
-	fmt.Fprintf(out, "PARTIAL PANEL: %d of %d configured seat(s) answered.\n", p.Answered, p.Configured)
+	fmt.Fprintf(out, "PARTIAL PANEL: %d of %d configured seat(s) answered the latest cycle.\n", p.Answered, p.Configured)
 	for _, l := range p.Lost {
-		fmt.Fprintf(out, "  lost %-14s %s/%s — %s\n", l.SeatID, l.Adapter, l.Model, l.Signal)
+		fmt.Fprintf(out, "  lost %-14s %s/%s — %s (cycle %d)\n", l.SeatID, l.Adapter, l.Model, l.Signal, l.Cycle)
+		// A seat that ran out the per-call limit says how to raise it; its detail carries that advice.
+		if strings.Contains(l.Detail, calltimeout.Hint) {
+			fmt.Fprintf(out, "       %s\n", l.Detail)
+		}
 	}
 	fmt.Fprintln(out, "  A provider ran out of capacity and the run continued rather than discarding the")
 	fmt.Fprintln(out, "  seats that had already answered. Nothing about the surviving findings changed —")
@@ -1296,36 +1401,76 @@ func verifyMark(r review.VerificationResult) string {
 }
 
 // writePolicy holds the operator policy set by the write-policy launch flags: bounded execution and
-// the protected-path waiver.
+// the protected-path waivers.
 type writePolicy struct {
-	VerifyCommands      []string
-	VerifyTimeout       time.Duration
-	VerifyBaseline      bool
-	AllowProtectedPaths bool
+	VerifyCommands   []string
+	VerifyTimeout    time.Duration
+	VerifyBaseline   bool
+	ProtectedWaivers []string
+}
+
+// waiverFlagName is scope.WaiverFlag without its dashes, as the flag package registers it.
+var waiverFlagName = strings.TrimPrefix(scope.WaiverFlag, "--")
+
+// waiverHelp is the --allow-protected-path help shared by the CLI run and the agent surfaces, so the
+// grant reads the same wherever it is given. who names what the waiver applies to; where says which
+// roots it must lie inside.
+func waiverHelp(who, where string) string {
+	return "name ONE `path` — a file, or a directory meaning everything under it — at or under which " + who +
+		" may review and write protected agent and IDE configuration: .claude, .cursor, .codex, .gemini, .vscode, .idea, .windsurf, .mcp.json, claude_desktop_config.json (repeatable; each waiver covers only the path it names, so a sibling stays refused). " +
+		"Refused by default because files such as .vscode/mcp.json execute code or redirect a tool on the next command, so an edit there escapes the review that proposed it. " + where +
+		" NOTHING unlocks secrets (.env*, .ssh, .aws, .netrc, key material), .git (its hooks and config run on the next git command) or aimesh's state directory (.aimesh): a waiver naming one is refused."
+}
+
+// announceWaivers states each waiver in force on stderr, so an operator log shows what was granted.
+func announceWaivers(errw io.Writer, prefix string, waivers []string) {
+	for _, w := range waivers {
+		fmt.Fprintf(errw, "%s: %s %s: writes at or under this path may change protected agent and IDE configuration; secrets, .git and aimesh's state directory stay refused.\n",
+			prefix, scope.WaiverFlag, w)
+	}
 }
 
 // registerWritePolicyFlags declares the write-policy launch flags for an agent surface (acp or mcp) and
-// returns their resolver. The flag help is the operator's consent for runs a caller requests later, so
-// it is defined once for both surfaces.
-func registerWritePolicyFlags(fs *flag.FlagSet, surface string) func(io.Writer) (writePolicy, bool) {
+// returns their resolver, which takes the --root ceiling the waivers must lie inside (none means no
+// containment check). The flag help is the operator's consent for runs a caller requests later, so it
+// is defined once for both surfaces.
+func registerWritePolicyFlags(fs *flag.FlagSet, surface string) func(errw io.Writer, ceiling []string) (writePolicy, bool) {
 	var cmds setFlags
-	fs.Var(&cmds, "verify-cmd", "your project's own build/test `command`, run on the CONTAINMENT COPY and RECORDED for every review this "+surface+" runs (repeatable, max "+strconv.Itoa(runmgr.MaxVerifyCommands)+"). YOU are agreeing to this in advance, for runs a caller will request later: a caller can neither name a command nor cause one to run, because a peer that could would have arbitrary code execution here. Nothing model-authored is ever executed. The result GATES NOTHING — it is reported with a note saying so.")
+	fs.Var(&cmds, "verify-cmd", "your project's own build/test `command`, run on the CONTAINMENT COPY and RECORDED for every review this "+surface+" runs (repeatable, max "+strconv.Itoa(runmgr.MaxVerifyCommands)+"). YOU are agreeing to this in advance, for runs a caller will request later: a caller can neither name a command nor cause one to run, because a peer that could would have arbitrary code execution here. On patch/apply the second pass runs it on the EDITED copy, so it can execute model-authored code there (a remediated test, for example). The result GATES NOTHING — it is reported with a note saying so.")
 	timeout := fs.Duration("verify-timeout", runmgr.DefaultVerifyTimeout, "per-command wall-clock budget for --verify-cmd.")
 	baseline := fs.Bool("verify-baseline", false, "run --verify-cmd on report runs too (they write nothing, so there is no 'after' — you pay the full cost of your suite for one baseline fact).")
-	allowProtected := fs.Bool("allow-protected-paths", false, "permit reviews and writes inside a tree that is, or sits under, a protected configuration path — .git, .claude, .cursor, .codex, .gemini, .vscode, .idea, .windsurf. YOU are agreeing to this in advance, for runs a caller will request later, and it is the sharpest of these grants: .git/hooks/** and .vscode/mcp.json execute code on the next command, so a caller that could grant itself this could arrange to run its own code on your machine later. It does NOT unlock secrets — .env*, .ssh, .aws, .netrc and key material stay refused for reading as well as writing. `.aimesh` is NOT on this list: run artifacts are readable without any flag.")
-	return func(errw io.Writer) (writePolicy, bool) {
+	var waiverPaths setFlags
+	fs.Var(&waiverPaths, waiverFlagName, waiverHelp("every review this "+surface+" runs",
+		"YOU are agreeing to this in advance, for runs a caller will request later; a caller can never name a waiver, because a caller that could would be arranging to run its own code on your machine later. It must lie inside the --root ceiling when one is set, and applies to a call only inside the paths that call declares. ~ and environment variables are expanded as for --root."))
+	return func(errw io.Writer, ceiling []string) (writePolicy, bool) {
+		prefix := "aimesh review " + surface
 		out, err := runmgr.ValidateVerifyCommands(cmds)
 		if err != nil {
-			fmt.Fprintf(errw, "aimesh review %s: %v\n", surface, err)
+			fmt.Fprintf(errw, "%s: %v\n", prefix, err)
 			return writePolicy{}, false
 		}
 		if len(out) == 0 && (*baseline || *timeout != runmgr.DefaultVerifyTimeout) {
-			fmt.Fprintf(errw, "aimesh review %s: --verify-baseline / --verify-timeout need at least one --verify-cmd\n", surface)
+			fmt.Fprintf(errw, "%s: --verify-baseline / --verify-timeout need at least one --verify-cmd\n", prefix)
 			return writePolicy{}, false
 		}
+		expanded := make([]string, 0, len(waiverPaths))
+		for _, w := range waiverPaths {
+			p, xerr := pathexpand.Expand(strings.TrimSpace(w), pathexpand.OS())
+			if xerr != nil {
+				fmt.Fprintf(errw, "%s: %s %q cannot be expanded: %v\n", prefix, scope.WaiverFlag, w, xerr)
+				return writePolicy{}, false
+			}
+			expanded = append(expanded, p)
+		}
+		waivers, werr := runmgr.ValidateWaivers(expanded, ceiling)
+		if werr != nil {
+			fmt.Fprintf(errw, "%s: %v\n", prefix, werr)
+			return writePolicy{}, false
+		}
+		announceWaivers(errw, prefix, waivers)
 		return writePolicy{
 			VerifyCommands: out, VerifyTimeout: *timeout, VerifyBaseline: *baseline,
-			AllowProtectedPaths: *allowProtected,
+			ProtectedWaivers: waivers,
 		}, true
 	}
 }
@@ -1337,6 +1482,55 @@ func (s *setFlags) String() string { return strings.Join(*s, ",") }
 func (s *setFlags) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+// workspaceSetPrefix starts a --set key that names the `workspace` configuration section rather than a
+// role.
+const workspaceSetPrefix = "workspace."
+
+// splitWorkspaceSets takes the `workspace.include=PATH` and `workspace.exclude=PATH` values out of the
+// --set list and returns the rest. Each value adds one workspace-relative path, and a key given with an
+// empty value (`workspace.include=`) sets an empty list; a key given at all replaces the configured list
+// for this run. The overrides are nil when neither key is given. Each entry's form is checked here and
+// its existence by the run.
+func splitWorkspaceSets(sets []string) (rest []string, ov *workspace.Overrides, err error) {
+	for _, s := range sets {
+		key, val, ok := strings.Cut(s, "=")
+		if !strings.HasPrefix(key, workspaceSetPrefix) {
+			rest = append(rest, s)
+			continue
+		}
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid --set %q (want workspace.include=PATH or workspace.exclude=PATH)", s)
+		}
+		if ov == nil {
+			ov = &workspace.Overrides{}
+		}
+		var list *[]string
+		switch strings.TrimPrefix(key, workspaceSetPrefix) {
+		case "include":
+			list = &ov.Include
+		case "exclude":
+			list = &ov.Exclude
+		default:
+			return nil, nil, fmt.Errorf("invalid --set key %q (want workspace.include or workspace.exclude)", key)
+		}
+		if *list == nil {
+			*list = []string{}
+		}
+		if val != "" {
+			*list = append(*list, val)
+		}
+	}
+	if ov != nil {
+		// Normalization keeps an empty list, so a key given with no path still replaces the configured one.
+		n, cerr := runmgr.CheckWorkspaceOverrides(*ov)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		ov = &n
+	}
+	return rest, ov, nil
 }
 
 // parseSets turns --set values ("role.adapter=NAME" or "role.model=NAME") into the per-role override
@@ -1397,7 +1591,12 @@ func parseAuthority(paths, hashes []string, manifestPath string) ([]review.Autho
 		if len(kv) != 2 || strings.TrimSpace(kv[0]) == "" || strings.TrimSpace(kv[1]) == "" {
 			return nil, fmt.Errorf("invalid --authority-hash %q (want <name>=<sha256>, where <name> is the authority document's name — by default its file base name)", h)
 		}
-		pins[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+		name, pin := strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1])
+		// Two different pins for one document cannot both hold; keeping either would discard the other.
+		if prev, dup := pins[name]; dup && !strings.EqualFold(prev, pin) {
+			return nil, fmt.Errorf("--authority-hash pins %q twice with different hashes (%s and %s); a document has one content, so give one pin", name, prev, pin)
+		}
+		pins[name] = pin
 	}
 	docs := make([]review.AuthorityDoc, 0, len(paths))
 	used := map[string]bool{}
@@ -1434,6 +1633,11 @@ func readAuthorityManifest(path string) ([]review.AuthorityDoc, error) {
 	}
 	abs, derr := res.ResolveRead(path)
 	if derr != nil {
+		// A denylist refusal is a containment halt (M6, exit 6), as for the workspace path.
+		if scope.ReasonOf(derr) == scope.ReasonReadDenied {
+			return nil, fault.Wrap(fault.Containment, "--authority-manifest refused by workspace scope policy", derr).
+				WithHalt(runmgr.ScopeHaltClass).WithReason(string(scope.ReasonReadDenied))
+		}
 		return nil, fmt.Errorf("--authority-manifest: %w", derr)
 	}
 	// Read through the resolved root rather than reopening the path string, so the file cannot be swapped
@@ -1450,20 +1654,35 @@ func readAuthorityManifest(path string) ([]review.AuthorityDoc, error) {
 		}
 		return docs, nil
 	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, fmt.Errorf("--authority-manifest %q must be a JSON array of declarations or an object with an `authority` array", path)
+	}
+	// A pointer distinguishes an absent or null `authority` from an explicit empty array: an explicitly
+	// requested manifest that declares nothing by accident must not become a run with no authority.
 	var wrapper struct {
-		Authority []review.AuthorityDoc `json:"authority"`
+		Authority *[]review.AuthorityDoc `json:"authority"`
 	}
 	if jerr := decodeStrict(trimmed, &wrapper); jerr != nil {
 		return nil, fmt.Errorf("--authority-manifest %q is not a valid authority manifest: %w", path, jerr)
 	}
-	return wrapper.Authority, nil
+	if wrapper.Authority == nil {
+		return nil, fmt.Errorf("--authority-manifest %q has no `authority` array (an absent or null field declares nothing; write \"authority\": [] to declare no documents on purpose)", path)
+	}
+	return *wrapper.Authority, nil
 }
 
-// decodeStrict decodes JSON refusing unknown fields.
+// decodeStrict decodes exactly one JSON value, refusing unknown fields and any content after it: a
+// second value would otherwise be dropped with every declaration it carries.
 func decodeStrict(s string, v any) error {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("unexpected content after the JSON value")
+	}
+	return nil
 }
 
 // diagSuffix appends the diagnostic halt code (for example " (Class E)") to a user-facing error.
@@ -1528,15 +1747,11 @@ func runACP(args []string, out, errw io.Writer) int {
 	// An over-broad --root is refused unless the operator opts in; the read denylist always applies.
 	allowBroadRoot := fs.Bool("allow-broad-root", false, "permit a --root that is normally refused as over-broad (/, a home directory, a system/shared tree)")
 	// The turn budget stops model CLIs spending after the host stops waiting.
-	turnTimeout := fs.Duration("turn-timeout", acp.DefaultTurnTimeout, "total wall-clock budget for one prompt/review turn")
-	// Bounded execution and the protected-path waiver are operator launch flags; a peer cannot set them.
+	turnTimeout := fs.Duration("turn-timeout", acp.DefaultTurnTimeout, "total wall-clock budget for one prompt/review turn. A prompt's per-call limit (callTimeoutSeconds) may not exceed it")
+	// Bounded execution and the protected-path waivers are operator launch flags; a peer cannot set them.
 	resolveWritePolicy := registerWritePolicyFlags(fs, "acp")
-	if err := fs.Parse(args); err != nil {
-		return int(fault.Usage)
-	}
-	policy, pok := resolveWritePolicy(errw)
-	if !pok {
-		return int(fault.Usage)
+	if exit, stop := cliflags.Parse(fs, args, out); stop {
+		return exit
 	}
 	set, aerr := adapters.Resolve(pathexpand.OS())
 	if aerr != nil {
@@ -1552,6 +1767,11 @@ func runACP(args []string, out, errw io.Writer) int {
 	if rerr != nil {
 		fmt.Fprintln(errw, "aimesh review acp: "+rerr.Error())
 		return int(fault.CodeOf(rerr))
+	}
+	// The waivers are judged against the ceiling, so the policy resolves after it.
+	policy, pok := resolveWritePolicy(errw, ceiling)
+	if !pok {
+		return int(fault.Usage)
 	}
 	a, err := app.New(app.Options{Launch: &app.LaunchConfig{Adapters: set}})
 	if err != nil {
@@ -1578,13 +1798,10 @@ func runACP(args []string, out, errw io.Writer) int {
 		},
 		DegradeWhenModeUnavailable: degrade,
 		TurnTimeout:                *turnTimeout,
-		// Set only by validation harnesses that spawn the agent; otherwise no synthetic adjudication probe
-		// runs.
-		ValidateHostAdjudication: os.Getenv("REVIEWMESH_ACP_VALIDATE_HOSTADJ") == "1",
-		VerifyCommands:           policy.VerifyCommands,
-		VerifyTimeout:            policy.VerifyTimeout,
-		VerifyBaseline:           policy.VerifyBaseline,
-		AllowProtectedPaths:      policy.AllowProtectedPaths,
+		VerifyCommands:             policy.VerifyCommands,
+		VerifyTimeout:              policy.VerifyTimeout,
+		VerifyBaseline:             policy.VerifyBaseline,
+		ProtectedWaivers:           policy.ProtectedWaivers,
 	}
 	// A durable session store enables session/resume across restarts. Without a home directory, resume is
 	// unsupported.

@@ -13,16 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tim-Butterfield/aimesh/internal/audit"
+	"github.com/Tim-Butterfield/aimesh/internal/fake"
+	"github.com/Tim-Butterfield/aimesh/internal/fault"
+	"github.com/Tim-Butterfield/aimesh/internal/jsonschema"
 	"github.com/Tim-Butterfield/aimesh/internal/launchflags"
+	proto "github.com/Tim-Butterfield/aimesh/internal/mcp"
 	"github.com/Tim-Butterfield/aimesh/internal/review"
 	"github.com/Tim-Butterfield/aimesh/internal/review/manager/run"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/acp"
 	"github.com/Tim-Butterfield/aimesh/internal/review/surface/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/audit"
-	"github.com/Tim-Butterfield/aimesh/meshcore/fault"
-	"github.com/Tim-Butterfield/aimesh/meshcore/jsonschema"
-	proto "github.com/Tim-Butterfield/aimesh/meshcore/mcp"
-	"github.com/Tim-Butterfield/aimesh/meshcore/model/fake"
 )
 
 // These tests drive the server with a hand-rolled JSON-RPC client and cover the reviewmesh contract:
@@ -222,6 +222,27 @@ func (f *fakeReviewer) ReadDecisionSetByID(workspace, runID string) (*run.Stored
 	return nil, "", fault.New(fault.Usage, "no decision set: "+runID).WithReason(run.ReasonRunHandleUnknown)
 }
 
+// ReviewedBasis answers from the last run's workspace as it stands, since the fake runs no panel; when
+// the basis is captured is tested in the run package.
+func (f *fakeReviewer) ReviewedBasis(runDir string) (map[string]string, run.WorkspaceIdentity, error) {
+	f.mu.Lock()
+	ws, mode, outcome := f.lastRun.Workspace, f.lastRun.Mode, f.outcome
+	f.mu.Unlock()
+	o := cannedOutcome(mode)
+	if outcome != nil {
+		o = *outcome
+	}
+	var files []string
+	for _, fd := range o.Findings {
+		files = append(files, fd.File)
+	}
+	id, err := run.CaptureWorkspaceIdentity(ws)
+	if err != nil {
+		return nil, run.WorkspaceIdentity{}, err
+	}
+	return run.BaseHashes(ws, files), id, nil
+}
+
 func (f *fakeReviewer) counts() (int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -323,6 +344,7 @@ func serve(t *testing.T, s *mcp.Server) *client {
 	go func() { _ = s.Serve(sr, sw); close(done) }()
 	t.Cleanup(func() {
 		_ = cw.Close()
+		_ = cr.Close() // a disconnected client reads nothing more
 		<-done
 		_ = sw.Close()
 	})
@@ -690,6 +712,25 @@ func TestInlineWorkspace_ReviewableButNeverRemediable(t *testing.T) {
 	}
 	if _, rem := rv.counts(); rem != 0 {
 		t.Fatalf("nothing may be written: %d remediation(s)", rem)
+	}
+}
+
+// An explicit empty inlineWorkspace is present, not absent: beside a workspace it is ambiguous, and
+// alone it names nothing to review. Neither reviews the workspace path instead.
+func TestInlineWorkspace_ExplicitEmptyIsRefused(t *testing.T) {
+	ws := workspaceFixture(t)
+	rv := &fakeReviewer{}
+	c := serve(t, newServer(t, rv, func(s *mcp.Server) { s.Ceiling = []string{ws} }))
+	both := c.tool(t, "review_report", map[string]any{"workspace": ws, "inlineWorkspace": map[string]any{}})
+	if both.rpc == nil || !strings.Contains(both.rpc.Message, "never both") {
+		t.Fatalf("workspace beside an empty inlineWorkspace must be refused as ambiguous, got %+v", both)
+	}
+	alone := c.tool(t, "review_report", map[string]any{"inlineWorkspace": map[string]any{}})
+	if alone.rpc == nil || !strings.Contains(alone.rpc.Message, "inlineWorkspace") {
+		t.Fatalf("an empty inlineWorkspace must be refused, got %+v", alone)
+	}
+	if runs, _ := rv.counts(); runs != 0 {
+		t.Fatalf("a refused call ran the reviewer %d time(s)", runs)
 	}
 }
 
@@ -1261,6 +1302,9 @@ func TestRemediate_FromRunRefusesRunFormingParameters(t *testing.T) {
 		{"authority", map[string]any{"authority": []any{map[string]any{"name": "spec.md", "path": "spec.md"}}}, "`authority`"},
 		{"dryRun", map[string]any{"dryRun": true}, "`dryRun`"},
 		{"verifyReadiness", map[string]any{"verifyReadiness": true}, "`verifyReadiness`"},
+		{"paths", map[string]any{"paths": []any{"sample.go"}}, "`paths`"},
+		{"changedSince", map[string]any{"changedSince": "2h"}, "`changedSince`"},
+		{"changedVs", map[string]any{"changedVs": "diff"}, "`changedVs`"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

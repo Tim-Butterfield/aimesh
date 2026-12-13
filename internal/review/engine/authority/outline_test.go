@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+// TestOutline_IgnoresHashLinesInCodeFences: a shell comment in a fenced block is code, not a heading.
+func TestOutline_IgnoresHashLinesInCodeFences(t *testing.T) {
+	doc := "## Setup\nrun:\n```sh\n# install deps\nmake\n```\nmore setup\n~~~\n# also code\n~~~\n## Usage\nuse it\n"
+	secs := outline(doc)
+	if len(secs) != 2 || secs[0].Title != "Setup" || secs[1].Title != "Usage" {
+		t.Fatalf("outline = %+v, want Setup and Usage", secs)
+	}
+	start, end, err := SectionRange(doc, "Setup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := doc[start:end]; !strings.Contains(got, "more setup") || strings.Contains(got, "Usage") {
+		t.Errorf("Setup section = %q", got)
+	}
+}
+
 const outlineDoc = `# Alpha
 one
 # Beta

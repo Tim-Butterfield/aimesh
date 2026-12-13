@@ -1,10 +1,12 @@
 {
   "presentation": {
     "order": [
-      "canon-0",
-      "canon-1"
+      "canon-3",
+      "canon-1",
+      "canon-2",
+      "canon-0"
     ],
-    "seed": "493c4ad931c5dbb2aa42d847fb0983643a6b3f0d3d173d8e5633d9d110da1340",
+    "seed": "08e05726fae06d0bb15a656804c0062ad1edcc5370877c60e3ab2846de62e49f",
     "ruleVersion": "host-confirmation-rule@v1"
   },
   "challenges": null,
@@ -64,32 +66,46 @@
               "effort": "high"
             },
             "envelopeRef": "envelope#0",
-            "singleSource": false
-          },
+            "singleSource": true
+          }
+        ],
+        "singleSource": true
+      },
+      {
+        "canonicalId": "canon-2",
+        "name": "MySQL",
+        "members": [
           {
-            "canonicalId": "canon-1",
-            "rawNomination": "SQLite",
+            "canonicalId": "canon-2",
+            "rawNomination": "MySQL",
             "sourceExplorer": {
               "adapter": "fake",
               "model": "fake-b",
               "effort": "medium"
             },
             "envelopeRef": "envelope#1",
-            "singleSource": false
-          },
+            "singleSource": true
+          }
+        ],
+        "singleSource": true
+      },
+      {
+        "canonicalId": "canon-3",
+        "name": "candidate-C",
+        "members": [
           {
-            "canonicalId": "canon-1",
-            "rawNomination": "SQLite",
+            "canonicalId": "canon-3",
+            "rawNomination": "candidate-C",
             "sourceExplorer": {
               "adapter": "fake",
               "model": "fake-c",
               "effort": "low"
             },
             "envelopeRef": "envelope#2",
-            "singleSource": false
+            "singleSource": true
           }
         ],
-        "singleSource": false
+        "singleSource": true
       }
     ],
     "proposedDimensions": [
@@ -97,7 +113,31 @@
       "operational-complexity"
     ],
     "coverageNotes": "canonicalizer A: fake canonicalizer: clustered nominations by exact name match.\ncanonicalizer B: fake canonicalizer: clustered nominations by exact name match.",
-    "partitionRevisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+    "coverageNotesBy": [
+      {
+        "by": {
+          "call": "canonicalizer-a:canonicalize",
+          "identity": {
+            "adapter": "fake",
+            "model": "fake-collator",
+            "effort": "high"
+          }
+        },
+        "notes": "fake canonicalizer: clustered nominations by exact name match."
+      },
+      {
+        "by": {
+          "call": "canonicalizer-b:canonicalize",
+          "identity": {
+            "adapter": "fake",
+            "model": "fake-a",
+            "effort": "high"
+          }
+        },
+        "notes": "fake canonicalizer: clustered nominations by exact name match."
+      }
+    ],
+    "partitionRevisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
     "ledger": {
       "rows": [
         {
@@ -237,8 +277,8 @@
           "revision": 2
         },
         {
-          "rawNomination": "SQLite",
-          "canonicalId": "canon-1",
+          "rawNomination": "MySQL",
+          "canonicalId": "canon-2",
           "sourceExplorer": {
             "adapter": "fake",
             "model": "fake-b",
@@ -271,8 +311,8 @@
           "revision": 2
         },
         {
-          "rawNomination": "SQLite",
-          "canonicalId": "canon-1",
+          "rawNomination": "candidate-C",
+          "canonicalId": "canon-3",
           "sourceExplorer": {
             "adapter": "fake",
             "model": "fake-c",
@@ -305,9 +345,9 @@
           "revision": 2
         }
       ],
-      "revisionHash": "ba09510bfaa19ebcf636f278574dcccd6eb479e3bc5613c3e221b5464f11614b",
+      "revisionHash": "37b1e22126f8252a33d656a279cd4cda9362f4c2cd3a997904139ddbbed770b5",
       "revision": 2,
-      "priorRevisionHash": "1ebda2ad33766c229a76d2474dc612c645ef60fe65cc22f40387f365e2e08f12"
+      "priorRevisionHash": "f91a1d9c59e211e7fbb60a67cfe3f6561ff49e4bfc9888d35c5b400361446d76"
     },
     "canonicalizers": [
       {
@@ -327,7 +367,7 @@
         }
       }
     ],
-    "agreementRuleVersion": "host-confirmation-rule@v1",
+    "agreementRuleVersion": "host-dual-merge-agreement@v1",
     "nominations": [
       {
         "raw": "Postgres",
@@ -357,7 +397,7 @@
         "envelopeRef": "envelope#1"
       },
       {
-        "raw": "SQLite",
+        "raw": "MySQL",
         "sourceExplorer": {
           "adapter": "fake",
           "model": "fake-b",
@@ -375,7 +415,7 @@
         "envelopeRef": "envelope#2"
       },
       {
-        "raw": "SQLite",
+        "raw": "candidate-C",
         "sourceExplorer": {
           "adapter": "fake",
           "model": "fake-c",
@@ -385,7 +425,7 @@
       }
     ]
   },
-  "priorRevisionHash": "1ebda2ad33766c229a76d2474dc612c645ef60fe65cc22f40387f365e2e08f12",
+  "priorRevisionHash": "f91a1d9c59e211e7fbb60a67cfe3f6561ff49e4bfc9888d35c5b400361446d76",
   "contested": null,
   "ruleVersion": "host-confirmation-rule@v1"
 }
