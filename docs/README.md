@@ -6,7 +6,8 @@ A map of the docs for the [`aimesh`](../README.md) monorepo: the two application
 
 1. [`../README.md`](../README.md) — what the monorepo is, the three components, quick start, repository layout.
 2. [`architecture.md`](architecture.md) — components, the modelcall import boundary, layering, the halt taxonomy, and exit codes.
-3. `aimesh agents-md` ([source](../internal/agentguide/AGENTS.md)) — the guide for an agent *driving* aimesh, also served by the `agents_md` MCP tool: composing a panel per call, pricing it with a dry run, reading results honestly. Most usage arrives this way.
+3. [`examples.md`](examples.md) — runs you can reproduce with no model and no cost, and [`case-studies/`](case-studies/README.md) — records of real runs, with what their numbers do and do not show.
+4. `aimesh agents-md` ([source](../internal/agentguide/AGENTS.md)) — the guide for an agent *driving* aimesh, also served by the `agents_md` MCP tool: composing a panel per call, pricing it with a dry run, reading results honestly. Most usage arrives this way.
 
 ## Cross-cutting (all components)
 

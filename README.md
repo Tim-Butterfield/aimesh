@@ -26,6 +26,15 @@ Governance guarantees that hold across every component:
 
 See **[docs/architecture.md](docs/architecture.md)** for how these are enforced across the monorepo.
 
+## See it work
+
+- **[docs/examples.md](docs/examples.md)** — review and exploration runs you can reproduce with no
+  model and no cost, including runs that fail on purpose.
+- **[docs/case-studies/](docs/case-studies/README.md)** — records of real runs: one bug traced from
+  two blind reviewers to a verified fix, two models disagreeing in an exploration, a 19-run review
+  of this repository (what its 318 accepted findings do and do not mean), and how each kind of
+  failure stops a run.
+
 ## Repository layout
 
 ```
@@ -60,7 +69,9 @@ one module the static check is the only thing holding that last rule, which is w
 Requires **Go 1.26+**.
 
 Both domains run real model CLIs you have installed and authenticated yourself (Claude Code, Codex,
-Ollama, …); there is no demo adapter. A shell adapter finds its CLI on `PATH` by name and needs no
+Ollama, …) or [hosted APIs](docs/adapters.md#hosted-api-adapters) reached with your own API key;
+there is no demo adapter for real use (to see the pipeline without a model, use
+[docs/examples.md](docs/examples.md)). A shell adapter finds its CLI on `PATH` by name and needs no
 configuration to be used. **Most runs are composed in the call itself** — a person at a shell, or an
 agent driving `aimesh` over MCP or ACP, names the panel per run and never touches a config file. On
 the CLI a saved profile is the optional shortcut that lets a no-flag run mean something; a fresh
@@ -92,12 +103,14 @@ behaviour, so skip it freely on a fresh clone.
 `aimesh --version`:
 
 ```bash
-# macOS / Linux (bash, zsh) — add to your shell profile to make it permanent
+# macOS / Linux (bash, zsh) — add to your shell profile to make it permanent.
+# If you set GOBIN, use "$(go env GOBIN)" instead.
 export PATH="$PATH:$(go env GOPATH)/bin"
 ```
 
 ```powershell
-# Windows (PowerShell) — for the current session; use the Environment Variables UI to persist it
+# Windows (PowerShell) — for the current session; use the Environment Variables UI to persist it.
+# If you set GOBIN, use "$(go env GOBIN)" instead.
 $env:Path += ";$(go env GOPATH)\bin"
 ```
 
@@ -119,7 +132,7 @@ aimesh explore run "evaluate approach X" --criteria "correctness,risk" --dry-run
   --collator adapter=claude-code,model=opus
 ```
 
-The adapter must be one aimesh defines (a shell recipe, or an ACP instance you added); a model that is
+The adapter must be one aimesh defines (a shell recipe, a hosted-API recipe, or an ACP instance you added); a model that is
 not a catalog key is handed to the adapter verbatim and reported as `passthrough`. Over MCP the same
 composition is the `panel` argument; over ACP it is `_meta.<domain>.panel` — see
 [docs/mcp.md](docs/mcp.md) and [docs/acp.md](docs/acp.md). Drop `--dry-run` to run.
@@ -266,7 +279,7 @@ stdio spec permits a host to discard a server's stderr, so a message printed at 
 
 reviewmesh runs an ordered **blind reviewer panel** (1..16 seats, host-computed agreement), judges an artifact against declared **authority documents**, and confines every path to the roots a call declares or a person types. exploremesh has app-owned **exploration modes** selected with `--mode`, and on the CLI, named **profiles** (ordered explorers + a collator + a default mode, with `--profile` / `--count` subset selection). Adapter binary paths and user-defined ACP instances are shared between the apps through `~/.aimesh/adapters.yaml`.
 
-**Stated limitations.** CI is minimal on purpose: one workflow runs `make gate` on every push to `main` and every pull request, and the release workflow runs it again before cutting artifacts — the same command contributors run locally, so the two cannot drift. Nothing runs on a Windows or macOS runner. Windows support is coded for (drive-letter-agnostic root rules, reparse-point detection, NTFS stream stripping) and there is a `make windows-build` cross-compile target, but **Windows is untested against real CLIs and against a real filesystem**: it is not part of the standard gate, no adapter has been exercised against a real CLI there, and no containment assertion on this page or in [docs/security.md](docs/security.md) has ever been executed on a real NTFS volume. The Windows-conditional code paths are exercised *as branches* on any platform (by substituting the variable that selects them), which tests the decision the code makes — not the answer the filesystem gives it. Two guarantees are genuinely **weaker or absent** there rather than merely untested: the hardlink rule does not fire (Windows cannot report a link count through the API used), and there is no `O_NOFOLLOW` equivalent, so no-follow rests on the reparse-point checks alone. [docs/security.md → Platform matrix](docs/security.md#7-platform-matrix--where-each-guarantee-actually-holds) gives the per-guarantee answer. The per-adapter status legend in [docs/adapters.md](docs/adapters.md#status-legend) says which adapters are confirmed against a real CLI and which are not; [docs/security.md](docs/security.md) states plainly what containment does and does not stop.
+**Stated limitations.** CI is minimal on purpose: one workflow runs `make gate` on every push to `main` and every pull request, and the release workflow runs it again before cutting artifacts — the same command contributors run locally, so the two cannot drift. Nothing runs on a Windows or macOS runner. Windows support is coded for (drive-letter-agnostic root rules, reparse-point detection, NTFS stream stripping) and there is a `make windows-build` cross-compile target, but **Windows is not tested continuously and is untested against real CLIs**: it is not part of the standard gate or CI, and no adapter has been exercised against a real CLI there. The full test suite was run once on a Windows machine (local NTFS disk) before the v0.3.0 release and passed. On every change, the Windows-conditional code paths are exercised only *as branches* on any platform (by substituting the variable that selects them), which tests the decision the code makes — not the answer the filesystem gives it. One guarantee is genuinely **weaker** there rather than merely untested: there is no `O_NOFOLLOW` equivalent, so no-follow rests on the reparse-point checks alone. [docs/security.md → Platform matrix](docs/security.md#7-platform-matrix--where-each-guarantee-actually-holds) gives the per-guarantee answer. The per-adapter status legend in [docs/adapters.md](docs/adapters.md#status-legend) says which adapters are confirmed against a real CLI and which are not; [docs/security.md](docs/security.md) states plainly what containment does and does not stop.
 
 A generic, experimental **ACP adapter** (`modelcall/acpagent`) additionally drives any [ACP](https://agentclientprotocol.com/)-capable model CLI (`devin`, `gemini`, `copilot`, `opencode`, `qwen`, …) over one protocol. A requested model the agent does not offer is refused before the prompt is sent; a selection the agent confirms is recorded as `accepted` (it echoes our own choice, so it is never `verified`). There is **no fixed ACP catalog**: each ACP adapter is a user-defined instance under `acpAdapters` in `~/.aimesh/adapters.yaml`, added by hand or with `setup --acp add` (CLI only). See [modelcall README](https://github.com/Tim-Butterfield/modelcall/blob/main/README.md#what-each-built-in-adapter-can-establish) and [docs/adapters.md](docs/adapters.md).
 
