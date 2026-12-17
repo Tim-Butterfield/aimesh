@@ -76,6 +76,8 @@ The five high-severity findings:
 
 Report mode writes nothing, so all 19 runs applied zero changes. The follow-up worked through
 **103** of the 318: every high and medium finding, plus the low ones both reviewers reported.
+The counts below were tallied from the notes kept during that follow-up, not from aimesh's run
+records, which end at the report.
 
 | Outcome for the 103 | Count |
 |---|---:|
